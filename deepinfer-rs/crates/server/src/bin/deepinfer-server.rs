@@ -22,7 +22,7 @@ use deepinfer_core::json::Json;
 use deepinfer_core::tokenizer::{ByteTokenizer, Tokenizer};
 use deepinfer_runtime::{DeepSeekModel, DeviceModel, ModelConfig, Precision};
 use deepinfer_server::config::ServerConfig;
-use deepinfer_server::engine::{CpuTokenEngine, GpuTokenEngine};
+use deepinfer_server::engine::{CpuTokenEngine, GpuTokenEngine, TokenEngine};
 use deepinfer_server::metrics;
 use deepinfer_server::Server;
 
@@ -74,7 +74,7 @@ fn main() {
 
     if !tiny && model_dir.is_none() {
         eprintln!("error: pass --tiny (random weights self-check) or --model <dir> (checkpoint)");
-        eprintln!("usage: deepinfer-server [--tiny | --model DIR] [--gpu] [--config F] [--host H] [--port P] [--seed N] [--tokenizer auto|byte]");
+        eprintln!("usage: deepinfer-server [--tiny | --model DIR] [--gpu] [--config F] [--host H] [--port P] [--seed N] [--tokenizer auto|byte] [--pd-role monolithic|prefill|decode] [--pd-listen ADDR] [--pd-peer ADDR] [--pd-max-inflight N]");
         std::process::exit(2);
     }
 
@@ -94,6 +94,23 @@ fn main() {
     }
     if let Some(p) = value("--port").and_then(|v| v.parse::<u16>().ok()) {
         cfg.port = p;
+    }
+    // P/D disaggregation role (docs/PD.md): --pd-role prefill binds
+    // --pd-listen; --pd-role decode connects to --pd-peer.
+    if let Some(r) = value("--pd-role") {
+        cfg.pd_role = r;
+    }
+    if let Some(a) = value("--pd-listen") {
+        cfg.pd_listen = Some(a);
+    }
+    if let Some(a) = value("--pd-peer") {
+        cfg.pd_peer = Some(a);
+    }
+    if let Some(a) = value("--pd-peers") {
+        cfg.pd_peers = Some(a);
+    }
+    if let Some(n) = value("--pd-max-inflight").and_then(|v| v.parse::<usize>().ok()) {
+        cfg.pd_max_inflight = n;
     }
     if tiny || model_dir.is_none() {
         // Self-check defaults: low caps, fast deadlines.
@@ -236,15 +253,92 @@ fn main() {
         }
     };
 
+    // ---- P/D role setup --------------------------------------------------------
+    let role = match deepinfer_server::pd::PdRole::parse(&cfg.pd_role) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let pd_startup = |geometry: Option<deepinfer_pd::EngineGeometry>| -> Option<deepinfer_server::engine::PdStartup> {
+        if role == deepinfer_server::pd::PdRole::Monolithic {
+            return None;
+        }
+        let Some(geometry) = geometry else {
+            eprintln!("error: this engine cannot disaggregate (no P/D geometry)");
+            std::process::exit(2);
+        };
+        match role {
+            deepinfer_server::pd::PdRole::Decode => {
+                // The peer fleet: --pd-peers (comma list, multi-peer
+                // routing) or the single --pd-peer.
+                let fleet = cfg
+                    .pd_peers
+                    .clone()
+                    .or_else(|| cfg.pd_peer.clone())
+                    .unwrap_or_else(|| {
+                        eprintln!("error: --pd-role decode needs --pd-peer <addr> or --pd-peers <a,b,...>");
+                        std::process::exit(2);
+                    });
+                let clients = match deepinfer_server::pd::connect_clients(
+                    &fleet,
+                    &geometry,
+                    cfg.pd_max_inflight,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("error: cannot connect to the prefill peers {fleet}: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                println!(
+                    "pd: decode role, {} prefill peer(s) [{}]",
+                    clients.len(),
+                    fleet
+                );
+                Some(deepinfer_server::engine::PdStartup {
+                    clients,
+                    service_conns: None,
+                    geometry,
+                    max_inflight: cfg.pd_max_inflight,
+                })
+            }
+            deepinfer_server::pd::PdRole::Prefill => {
+                let listen = cfg.pd_listen.clone().unwrap_or_else(|| {
+                    eprintln!("error: --pd-role prefill needs --pd-listen <addr>");
+                    std::process::exit(2);
+                });
+                let service = match deepinfer_server::pd::start_service(&listen, &geometry) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: cannot bind the P/D listener {listen}: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                println!("pd: prefill role, listening on {listen}");
+                Some(deepinfer_server::engine::PdStartup {
+                    clients: Vec::new(),
+                    service_conns: Some(service.conns),
+                    geometry: service.geometry,
+                    max_inflight: cfg.pd_max_inflight,
+                })
+            }
+            deepinfer_server::pd::PdRole::Monolithic => None,
+        }
+    };
+
     // ---- start the server -----------------------------------------------------
     let server = match loaded {
         Loaded::Cpu(model, tok, eos, vocab_bytes) => {
             let engine = CpuTokenEngine::new(*model);
-            Server::start(cfg, Box::new(engine), tok, eos, vocab_bytes, m, "cpu")
+            let pd = pd_startup(engine.pd_geometry());
+            Server::start(cfg, Box::new(engine), tok, eos, vocab_bytes, m, "cpu", pd)
         }
         Loaded::Gpu(model, tok, eos, vocab_bytes) => {
             let engine = GpuTokenEngine::new(*model).with_prefix_tokens(cfg.prefix_cache_tokens);
-            Server::start(cfg, Box::new(engine), tok, eos, vocab_bytes, m, "gpu")
+            let pd = pd_startup(engine.pd_geometry());
+            Server::start(cfg, Box::new(engine), tok, eos, vocab_bytes, m, "gpu", pd)
         }
     };
     let mut server = match server {

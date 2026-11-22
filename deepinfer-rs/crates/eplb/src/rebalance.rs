@@ -692,7 +692,11 @@ mod tests {
 /// [`deepinfer_core::Error::InvalidArgument`] when `phy2log.len()` is not
 /// a multiple of `world` (uneven physical slots per GPU) or a logical id
 /// is out of range.
-pub fn ep_routing(phy2log: &[u32], num_logical: usize, world: usize) -> Result<(Vec<i32>, Vec<Vec<i32>>)> {
+pub fn ep_routing(
+    phy2log: &[u32],
+    num_logical: usize,
+    world: usize,
+) -> Result<(Vec<i32>, Vec<Vec<i32>>)> {
     ensure!(
         world >= 1,
         InvalidArgument,
@@ -772,8 +776,7 @@ mod ep_routing_tests {
         let weight: Vec<f64> = (0..32).map(|e| 1.0 + (e % 7) as f64).collect();
         let maps = rebalance_experts(&weight, &c).unwrap();
         assert!(maps.is_consistent(&c));
-        let (rank_map, slot_maps) =
-            ep_routing(&maps.phy2log, c.num_logical, c.num_gpus).unwrap();
+        let (rank_map, slot_maps) = ep_routing(&maps.phy2log, c.num_logical, c.num_gpus).unwrap();
         for e in 0..c.num_logical {
             let r = rank_map[e] as usize;
             assert!(r < c.num_gpus);
@@ -781,7 +784,10 @@ mod ep_routing_tests {
             let slot = slot_maps[r][e] as usize;
             assert!(slot < c.num_physical() / c.num_gpus);
             // The canonical target's slot really hosts e.
-            assert_eq!(maps.phy2log[r * (c.num_physical() / c.num_gpus) + slot] as usize, e);
+            assert_eq!(
+                maps.phy2log[r * (c.num_physical() / c.num_gpus) + slot] as usize,
+                e
+            );
         }
     }
 
@@ -789,7 +795,7 @@ mod ep_routing_tests {
     fn ep_routing_rejects_uneven_and_unplaced() {
         assert!(ep_routing(&[0u32, 1, 2], 3, 2).is_err()); // 3 % 2 != 0
         assert!(ep_routing(&[7u32], 3, 1).is_err()); // logical id out of range
-        // A logical expert with no physical placement.
+                                                     // A logical expert with no physical placement.
         assert!(ep_routing(&[0u32, 1], 3, 2).is_err());
     }
 }

@@ -161,7 +161,10 @@ where
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(Error::internal("loader worker panicked"))))
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::internal("loader worker panicked")))
+            })
             .collect()
     });
     // First failing chunk wins (the serial order's error for any

@@ -61,11 +61,12 @@ pub use elementwise::CacheFormat;
 pub use gemm::GemmDType;
 pub use peer::{build_send_plan, PeerMesh, SendPlan};
 pub use peer_ll::{
-    default_rank_map, default_slot_map, experts_per_rank, FusedBuffers, SymmetricEp,
-    SymmetricHeap,
+    default_rank_map, default_slot_map, experts_per_rank, FusedBuffers, SymmetricEp, SymmetricHeap,
 };
-pub use serve::{mega_shared, mega_tile_n, mega_wdtype, ServeCellIn, SERVE_CELL_FIELDS, SERVE_PAGE};
 pub use sampler::SampleParams;
+pub use serve::{
+    mega_shared, mega_tile_n, mega_wdtype, ServeCellIn, SERVE_CELL_FIELDS, SERVE_PAGE,
+};
 
 /// Embedded kernel sources (one translation unit per group).
 pub mod source {

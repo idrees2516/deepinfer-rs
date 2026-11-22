@@ -571,20 +571,27 @@ impl GpuPrefixTree {
 /// five pools for every self layer, the `k_sf` segment, the block's
 /// tokens (the collision guard) and — for match endpoints — the SWA-ring
 /// snapshots. Owned by [`L2Tier`]; keyed by the block's chained hash.
+///
+/// The same shape is the **P/D transfer unit** (P2-11):
+/// [`crate::device_model::DeviceModel::serve_pd_export`] produces it
+/// and [`crate::device_model::DeviceModel::serve_pd_import`] consumes
+/// it, so the L2 spill format, the wire format and the radix-node
+/// payload stay one layout. Public as [`PrefixBlock`] for the server
+/// layer's disaggregation glue.
 #[derive(Clone)]
-pub(crate) struct L2Blob {
+pub struct L2Blob {
     /// The block's tokens (exact-match guard against hash collisions).
-    pub(crate) block: Vec<u32>,
+    pub block: Vec<u32>,
     /// Scale bytes completing inside this block (see [`ksf_seg_range`]).
-    pub(crate) k_sf: Vec<u8>,
+    pub k_sf: Vec<u8>,
     /// Pool content, layer-major: `[layer][kind]` with `kind` in
     /// `{kv, k_raw, k_norm, k_u8, feat}` order (the spill code's layout).
-    pub(crate) pools: Vec<Vec<u8>>,
+    pub pools: Vec<Vec<u8>>,
     /// Ring snapshot bytes per cross layer (`None` = walk-through node;
     /// empty vec per layer is a valid zero-cross-layer endpoint).
-    pub(crate) rings: Option<Vec<Vec<u8>>>,
-    /// LRU stamp.
-    pub(crate) last_used: u64,
+    pub rings: Option<Vec<Vec<u8>>>,
+    /// LRU stamp (internal to the tier; transfers set 0).
+    pub last_used: u64,
 }
 
 /// The host-memory (L2) tier of the hierarchical prefix cache (P1-6,
@@ -638,17 +645,16 @@ impl L2Tier {
                 .map(|r| r.iter().map(|v| v.len()).sum::<usize>())
                 .unwrap_or(0);
         if let Some(old) = self.map.remove(&hash) {
-            self.bytes = self.bytes
-                .saturating_sub(
-                    old.pools.iter().map(|p| p.len()).sum::<usize>()
-                        + old.k_sf.len()
-                        + old.block.len() * 4
-                        + old
-                            .rings
-                            .as_ref()
-                            .map(|r| r.iter().map(|v| v.len()).sum::<usize>())
-                            .unwrap_or(0),
-                );
+            self.bytes = self.bytes.saturating_sub(
+                old.pools.iter().map(|p| p.len()).sum::<usize>()
+                    + old.k_sf.len()
+                    + old.block.len() * 4
+                    + old
+                        .rings
+                        .as_ref()
+                        .map(|r| r.iter().map(|v| v.len()).sum::<usize>())
+                        .unwrap_or(0),
+            );
         }
         if add > self.budget {
             return; // a blob larger than the whole tier: never store

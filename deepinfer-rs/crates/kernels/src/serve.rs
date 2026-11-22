@@ -1058,7 +1058,6 @@ pub fn mega_shared(hidden: usize, q_lora: usize, hd: usize, wdtype: i32) -> usiz
     fused * 4 + 512 + pad + 2 * tile_n * (128 * elt + 16)
 }
 
-
 impl Kernels {
     /// P1-7 phase 1: the persistent self-layer block — ONE launch for
     /// rmsnorm -> GEMV(fused_qkv) -> latent-norm -> rope(kv) -> paged KV
@@ -1106,9 +1105,21 @@ impl Kernels {
             1 => 2,
             _ => 1,
         };
-        ensure!(hidden >= 1 && q_lora >= 1 && hd >= 32, InvalidArgument, "mega: degenerate dims");
-        ensure!(latent % 2 == 0, InvalidArgument, "mega: latent must be even");
-        ensure!(hd % 32 == 0, InvalidArgument, "mega: hd must be a multiple of 32");
+        ensure!(
+            hidden >= 1 && q_lora >= 1 && hd >= 32,
+            InvalidArgument,
+            "mega: degenerate dims"
+        );
+        ensure!(
+            latent % 2 == 0,
+            InvalidArgument,
+            "mega: latent must be even"
+        );
+        ensure!(
+            hd % 32 == 0,
+            InvalidArgument,
+            "mega: hd must be a multiple of 32"
+        );
         ensure!(half >= 1, InvalidArgument, "mega: rope_dim must be >= 2");
         // 16-byte cp.async alignment of the weight rows.
         ensure!(
@@ -1230,7 +1241,7 @@ mod tests {
         assert_eq!(pipe_rows_per_stage(528), 20); // 3*20*528 = 31680 B
         assert_eq!(pipe_rows_per_stage(2048), 5); // 3*5*2048 = 30720 B
         assert_eq!(pipe_rows_per_stage(288), 37); // 3*37*288 = 31968 B
-        // 16-byte chunks per staged row (mirror of the kernel's `chunks`).
+                                                  // 16-byte chunks per staged row (mirror of the kernel's `chunks`).
         for rb in [2048usize, 528, 288] {
             assert_eq!(rb >> 4, rb / 16);
         }
@@ -1252,5 +1263,3 @@ mod tests {
         std::env::remove_var("DEEPINFER_SERVE_VEC");
     }
 }
-
-

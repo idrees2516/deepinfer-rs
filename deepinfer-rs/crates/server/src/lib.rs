@@ -47,6 +47,7 @@ pub mod config;
 pub mod engine;
 pub mod http;
 pub mod metrics;
+pub mod pd;
 pub mod prefix;
 pub mod spec;
 
@@ -89,6 +90,7 @@ impl Server {
         vocab_bytes: Vec<Vec<u8>>,
         metrics: SharedMetrics,
         engine_kind: &str,
+        pd: Option<engine::PdStartup>,
     ) -> Result<Server> {
         cfg.validate()?;
         let listener = TcpListener::bind(cfg.bind_addr())
@@ -108,19 +110,35 @@ impl Server {
                 0
             }
         };
-        let handle = engine::start(
-            engine,
-            eos_id,
-            sched_cfg,
-            Arc::clone(&metrics),
-            engine::ServeTuning {
-                spec_draft_len,
-                spec_adaptive,
-                prefix_cache_tokens,
-                sample_vocab_cap,
-                spec_greedy: false,
-            },
-        )?;
+        let handle = match pd {
+            Some(pd) => engine::start_pd(
+                engine,
+                eos_id,
+                sched_cfg,
+                Arc::clone(&metrics),
+                engine::ServeTuning {
+                    spec_draft_len,
+                    spec_adaptive,
+                    prefix_cache_tokens,
+                    sample_vocab_cap,
+                    spec_greedy: false,
+                },
+                pd,
+            )?,
+            None => engine::start(
+                engine,
+                eos_id,
+                sched_cfg,
+                Arc::clone(&metrics),
+                engine::ServeTuning {
+                    spec_draft_len,
+                    spec_adaptive,
+                    prefix_cache_tokens,
+                    sample_vocab_cap,
+                    spec_greedy: false,
+                },
+            )?,
+        };
         let ctx = Arc::new(ApiCtx::new(
             cfg.clone(),
             handle.clone(),

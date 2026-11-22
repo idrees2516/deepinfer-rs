@@ -408,6 +408,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepinfer-pd"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+]
+
+[[package]]
 name = "deepinfer-runtime"
 version = "0.1.0"
 dependencies = [
@@ -448,6 +455,7 @@ dependencies = [
  "deepinfer-grammar",
  "deepinfer-kernels",
  "deepinfer-mtp",
+ "deepinfer-pd",
  "deepinfer-runtime",
  "deepinfer-sampler",
  "deepinfer-scheduler",

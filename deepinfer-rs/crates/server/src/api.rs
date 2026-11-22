@@ -170,6 +170,22 @@ pub fn route(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> Op
         }
     }
 
+    // P/D prefill role: this process produces KV transfers, not
+    // tokens — generation endpoints answer 503 with the role hint
+    // (health, metrics and admin stay fully live).
+    if matches!(
+        crate::pd::PdRole::parse(&ctx.cfg.pd_role).unwrap_or_default(),
+        crate::pd::PdRole::Prefill
+    ) && matches!(
+        (req.method.as_str(), req.path.as_str()),
+        ("POST", "/v1/chat/completions") | ("POST", "/v1/completions")
+    ) {
+        ctx.metrics.failures[route_idx].add(1);
+        return Some(unavailable(
+            "this server runs the P/D prefill role; route generation to the decode-role peer",
+        ));
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => Some(health(ctx)),
         ("GET", "/v1/models") => Some(list_models(ctx)),

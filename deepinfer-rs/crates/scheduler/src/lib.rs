@@ -148,6 +148,10 @@ pub enum StopReason {
     Eos,
     /// Aborted externally.
     Aborted,
+    /// P/D disaggregation: the prompt was prefilled and its KV state
+    /// transferred to the decode-role peer (prefill-role requests end
+    /// here instead of generating).
+    Transferred,
 }
 
 /// Per-request execution phase.
@@ -271,6 +275,25 @@ impl Scheduler {
             reason: StopReason::Aborted,
         };
         self.finished.push((id, StopReason::Aborted));
+        true
+    }
+
+    /// Finishes a request as transferred (P/D prefill role): the
+    /// prompt was prefilled and shipped to the decode peer; the slot
+    /// and budget free immediately, exactly like an abort but reported
+    /// under [`StopReason::Transferred`]. Returns `true` when the
+    /// request was active.
+    pub fn finish_transferred(&mut self, id: u64) -> bool {
+        let Some(state) = self.states.iter_mut().find(|s| s.req.id == id) else {
+            return false;
+        };
+        if matches!(state.phase, Phase::Finished { .. }) {
+            return false;
+        }
+        state.phase = Phase::Finished {
+            reason: StopReason::Transferred,
+        };
+        self.finished.push((id, StopReason::Transferred));
         true
     }
 

@@ -47,6 +47,7 @@ impl TestServer {
             vocab_bytes,
             metrics::shared(),
             "cpu",
+            None,
         )
         .expect("server start");
         let port = server.local_addr().port();
@@ -786,4 +787,47 @@ fn config_file_round_trip() {
     assert_eq!(cfg.port, 9311);
     assert_eq!(cfg.model_name, "cfg-model");
     assert_eq!(cfg.max_tokens_cap, 32);
+}
+
+/// The P/D prefill role gates generation endpoints (503 with the role
+/// hint) while health and metrics stay live.
+#[test]
+fn prefill_role_gates_generation() {
+    let mut ts = TestServer::start_with(|mut cfg| {
+        cfg.pd_role = "prefill".to_string();
+        cfg
+    });
+    let (code, body) = post_json(
+        &ts,
+        "/v1/chat/completions",
+        r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#,
+    );
+    assert_eq!(code, 503, "generation gated in the prefill role: {body}");
+    assert!(
+        body.contains("prefill role"),
+        "the error names the role: {body}"
+    );
+    let (code, _body) = post_json(
+        &ts,
+        "/v1/completions",
+        r#"{"model":"deepinfer-rs","prompt":"hi","max_tokens":4}"#,
+    );
+    assert_eq!(code, 503);
+    // Ops endpoints stay live.
+    let mut stream = ts.connect();
+    let resp = roundtrip(
+        &mut stream,
+        "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    );
+    assert!(resp.contains("200"), "health stays up: {resp}");
+    let mut stream = ts.connect();
+    let resp = roundtrip(
+        &mut stream,
+        "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        resp.contains("deepinfer_pd_submissions_total"),
+        "pd series exported: {resp}"
+    );
+    ts.stop();
 }

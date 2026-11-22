@@ -79,7 +79,9 @@ pub struct SampledStep {
 /// are launched at.
 fn moe_prefill_bound(rows: usize, ki: usize, e: usize, align: usize) -> usize {
     let pairs = rows * ki;
-    (pairs + 127 * pairs.min(e)).next_multiple_of(align).max(align)
+    (pairs + 127 * pairs.min(e))
+        .next_multiple_of(align)
+        .max(align)
 }
 
 /// One pool: `[total_pages, PAGE, row_bytes]`.
@@ -395,9 +397,7 @@ impl DeviceModel {
                 .self_layers
                 .iter()
                 .all(|(w, _)| w.fused_qkv.dtype == w.q_b.dtype);
-            let geo_ok = (hd - cfg.rope_dim) % 2 == 0
-                && hd % 32 == 0
-                && cfg.rope_dim >= 2;
+            let geo_ok = (hd - cfg.rope_dim) % 2 == 0 && hd % 32 == 0 && cfg.rope_dim >= 2;
             if dt >= 0 && uniform && geo_ok {
                 let elt: usize = match dt {
                     0 => 4,
@@ -405,12 +405,8 @@ impl DeviceModel {
                     _ => 1,
                 };
                 let align_ok = (hidden * elt) % 16 == 0 && (cfg.q_lora_rank * elt) % 16 == 0;
-                let smem_ok = deepinfer_kernels::mega_shared(
-                    hidden,
-                    cfg.q_lora_rank,
-                    hd,
-                    dt,
-                ) <= self.dev.props().max_shared as usize;
+                let smem_ok = deepinfer_kernels::mega_shared(hidden, cfg.q_lora_rank, hd, dt)
+                    <= self.dev.props().max_shared as usize;
                 if align_ok && smem_ok {
                     dt
                 } else {
@@ -434,10 +430,24 @@ impl DeviceModel {
         let mut t_pool = Vec::with_capacity(l_cnt);
         for (w, _) in &self.self_layers {
             t_norm.push(w.attn_norm.ptr());
-            t_qkv.push(w.fused_qkv.raw.as_ref().map(|b| b.ptr()).or_else(|| w.fused_qkv.q.as_ref().map(|b| b.ptr())).unwrap_or(0));
+            t_qkv.push(
+                w.fused_qkv
+                    .raw
+                    .as_ref()
+                    .map(|b| b.ptr())
+                    .or_else(|| w.fused_qkv.q.as_ref().map(|b| b.ptr()))
+                    .unwrap_or(0),
+            );
             t_qkv_sf.push(w.fused_qkv.sf.as_ref().map(|b| b.ptr()).unwrap_or(0));
             t_kvn.push(w.kv_norm.ptr());
-            t_qb.push(w.q_b.raw.as_ref().map(|b| b.ptr()).or_else(|| w.q_b.q.as_ref().map(|b| b.ptr())).unwrap_or(0));
+            t_qb.push(
+                w.q_b
+                    .raw
+                    .as_ref()
+                    .map(|b| b.ptr())
+                    .or_else(|| w.q_b.q.as_ref().map(|b| b.ptr()))
+                    .unwrap_or(0),
+            );
             t_qb_sf.push(w.q_b.sf.as_ref().map(|b| b.ptr()).unwrap_or(0));
         }
         for pools in &self.paged.layers {
@@ -862,6 +872,29 @@ impl DeviceModel {
         self.paged.graphs.len()
     }
 
+    /// The paged-serve pool geometry for P/D link handshakes (P2-11):
+    /// `(layers, row_bytes per pool kind layer-major, ring_bytes,
+    /// cross_layers)` — `None` before [`Self::serve_configure`]. The
+    /// page size is [`PAGE`] (`deepinfer_kernels::SERVE_PAGE`).
+    pub fn serve_pool_geometry(&self) -> Option<(usize, Vec<usize>, usize, usize)> {
+        let lp = self.paged.layers.first()?;
+        let mut row_bytes = Vec::with_capacity(self.paged.layers.len() * 5);
+        for l in &self.paged.layers {
+            for pool in [&l.kv, &l.k_raw, &l.k_norm, &l.k_u8, &l.feat] {
+                row_bytes.push(pool.row_bytes);
+            }
+        }
+        let ring_bytes = self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
+        let cross = self
+            .paged
+            .seqs
+            .values()
+            .next()
+            .map_or_else(|| self.cfg.n_cross_layers, |s| s.rings.len());
+        let _ = lp;
+        Some((self.paged.layers.len(), row_bytes, ring_bytes, cross))
+    }
+
     /// Match and adopt a cached prefix for a **fresh** sequence: shares
     /// the radix path's pages (bumping their leases), uploads the page
     /// table, restores the `k_sf` scale prefix and copies the ring
@@ -1171,11 +1204,7 @@ impl DeviceModel {
                             break;
                         }
                     };
-                    if self
-                        .stream
-                        .write_async(&self.dev, &view, bytes)
-                        .is_err()
-                    {
+                    if self.stream.write_async(&self.dev, &view, bytes).is_err() {
                         ok = false;
                         break;
                     }
@@ -1228,6 +1257,348 @@ impl DeviceModel {
             restored = b + 1;
         }
         restored
+    }
+
+    /// **P2-11 (P/D disaggregation): export** the first
+    /// `tokens.len() / PAGE` blocks of an attached sequence as
+    /// transferable [`PrefixBlock`]s — the page content of all five
+    /// pools per layer, the `k_sf` scale segment closing inside each
+    /// block, and (for the final block, the restore endpoint) the
+    /// SWA-ring snapshot bytes. Called by the prefill-role engine
+    /// after a prompt's chunks complete; the bytes cross a
+    /// `deepinfer-pd` link as `KvUnit::PagedBlock` payloads.
+    ///
+    /// Endpoint rings come from the radix node the insert path
+    /// snapshotted at the block's completion when it still exists,
+    /// else from the live sequence rings when the prompt is exactly
+    /// block-aligned (the live window is then the endpoint window);
+    /// otherwise the final block ships ring-less and the importing
+    /// side restores fewer blocks (correct, just less reuse).
+    ///
+    /// # Errors
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or
+    /// short sequence; [`deepinfer_core::Error::Io`] on readback.
+    pub fn serve_pd_export(
+        &mut self,
+        seq: u32,
+        tokens: &[u32],
+    ) -> Result<Vec<crate::prefix_cache::L2Blob>> {
+        self.serve_pd_export_from(seq, tokens, 0)
+    }
+
+    /// **On-the-fly streaming twin of [`Self::serve_pd_export`]**
+    /// (P2-11 follow-up): exports blocks `[from_block,
+    /// tokens.len() / PAGE)` only. The prefill-role engine calls this
+    /// as each chunk finalizes new complete blocks, shipping every
+    /// range exactly once and passing the returned block count along
+    /// as the next call's `from_block` — block N's bytes cross the
+    /// link while chunk N+1 is still computing. The final block
+    /// (endpoint rings included) is whatever call's range ends at
+    /// `tokens.len() / PAGE`, so a chunk-by-chunk stream and a
+    /// transfer-at-completion export produce byte-identical units.
+    ///
+    /// # Errors
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or
+    /// short sequence; [`deepinfer_core::Error::Io`] on readback.
+    pub fn serve_pd_export_from(
+        &mut self,
+        seq: u32,
+        tokens: &[u32],
+        from_block: usize,
+    ) -> Result<Vec<crate::prefix_cache::L2Blob>> {
+        let (len, pages, n_rings, ksf_len) = {
+            let Some(s) = self.paged.seqs.get(&seq) else {
+                return Err(Error::invalid(format!(
+                    "serve_pd_export: sequence {seq} is not attached"
+                )));
+            };
+            (s.len, s.pages.clone(), s.rings.len(), s.k_sf.len())
+        };
+        let nb = tokens.len() / PAGE;
+        ensure!(
+            from_block <= nb,
+            InvalidArgument,
+            "serve_pd_export: from_block {from_block} beyond {nb} blocks"
+        );
+        ensure!(
+            nb * PAGE <= len,
+            InvalidArgument,
+            "serve_pd_export: sequence {seq} holds {len} rows, needs {}",
+            nb * PAGE
+        );
+        ensure!(
+            tokens.len() <= {
+                let Some(s) = self.paged.seqs.get(&seq) else {
+                    return Err(Error::invalid("sequence vanished"));
+                };
+                s.tokens.len()
+            },
+            InvalidArgument,
+            "serve_pd_export: token history shorter than the requested blocks"
+        );
+        self.stream.synchronize()?;
+        let qb = self.cfg.dsa.quant_block;
+        let ring_bytes = self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
+        let mut out = Vec::with_capacity(nb - from_block);
+        for b in from_block..nb {
+            let page = pages[b] as usize;
+            let mut pools = Vec::with_capacity(self.paged.layers.len() * 5);
+            for lp in &self.paged.layers {
+                for pool in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat] {
+                    let bytes = PAGE * pool.row_bytes;
+                    let view = pool.buf.slice(page * bytes, bytes)?;
+                    let mut dst = vec![0u8; bytes];
+                    self.dev.read(&view, &mut dst)?;
+                    pools.push(dst);
+                }
+            }
+            let (s0, s1) = ksf_seg_range(b, qb);
+            let mut k_sf = Vec::new();
+            if s1 > s0 && s1 <= ksf_len {
+                let view = self.paged.seqs[&seq].k_sf.slice(s0, s1 - s0)?;
+                k_sf = vec![0u8; s1 - s0];
+                self.dev.read(&view, &mut k_sf)?;
+            }
+            // Endpoint rings for the final exported block.
+            let rings = if b + 1 == nb {
+                let block_aligned = tokens.len() == nb * PAGE;
+                if let Some(node) = self.paged.prefix.endpoint_rings(tokens, nb) {
+                    let mut rs = Vec::with_capacity(node.len());
+                    for buf in node {
+                        let mut dst = vec![0u8; buf.len()];
+                        self.dev.read(buf, &mut dst)?;
+                        rs.push(dst);
+                    }
+                    Some(rs)
+                } else if block_aligned && n_rings > 0 {
+                    let s = &self.paged.seqs[&seq];
+                    let mut rs = Vec::with_capacity(s.rings.len());
+                    for buf in &s.rings {
+                        let mut dst = vec![0u8; buf.len().max(ring_bytes)];
+                        if buf.len() >= ring_bytes {
+                            self.dev.read(buf, &mut dst)?;
+                        }
+                        rs.push(dst);
+                    }
+                    Some(rs)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            out.push(crate::prefix_cache::L2Blob {
+                block: tokens[b * PAGE..(b + 1) * PAGE].to_vec(),
+                k_sf,
+                pools,
+                rings,
+                last_used: 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// **P2-11 (P/D disaggregation): import** a remotely prefilled
+    /// block chain into the (empty, attached) sequence `seq`: every
+    /// block gets a fresh page with its pool content uploaded, the
+    /// blocks become radix-tree nodes (so other sequences share them),
+    /// and the sequence adopts the chain exactly as
+    /// [`Self::serve_prefix_restore`] would — either fully (a
+    /// block-aligned prompt whose final block carries rings: the
+    /// caller then continues from the transferred anchor with zero
+    /// local prefill) or partially (the caller prefills the remaining
+    /// suffix locally). Returns the imported row count.
+    ///
+    /// # Errors
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or
+    /// non-empty sequence, a block/tokens mismatch or pool-geometry
+    /// mismatch; [`deepinfer_core::Error::CapacityExceeded`] when no
+    /// page is free.
+    pub fn serve_pd_import(
+        &mut self,
+        seq: u32,
+        tokens: &[u32],
+        blocks: &[crate::prefix_cache::L2Blob],
+    ) -> Result<usize> {
+        ensure!(
+            !blocks.is_empty(),
+            InvalidArgument,
+            "serve_pd_import: empty block chain"
+        );
+        {
+            let Some(s) = self.paged.seqs.get(&seq) else {
+                return Err(Error::invalid(format!(
+                    "serve_pd_import: sequence {seq} is not attached"
+                )));
+            };
+            ensure!(
+                s.len == 0 && s.pages.is_empty(),
+                InvalidArgument,
+                "serve_pd_import needs an empty sequence (seq {seq} holds {} rows)",
+                s.len
+            );
+        }
+        let nb = blocks.len();
+        ensure!(
+            nb * PAGE <= tokens.len(),
+            InvalidArgument,
+            "serve_pd_import: {nb} blocks cover {} rows, prompt holds {}",
+            nb * PAGE,
+            tokens.len()
+        );
+        let ring_bytes = self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
+        let full = nb * PAGE == tokens.len();
+        // Leading blocks already cached in this engine's tree (another
+        // import or a live sequence) skip their upload — the content
+        // is identical (chained-hash + exact-token keyed).
+        let start = self.paged.prefix.shared_blocks(tokens).min(nb);
+        let mut pages: Vec<u32> = Vec::with_capacity(nb - start);
+        let mut ksf: Vec<u8> = Vec::new();
+        let mut endpoint_rings: Option<Vec<Vec<u8>>> = None;
+        for (b, blob) in blocks.iter().enumerate().skip(start) {
+            ensure!(
+                blob.block == tokens[b * PAGE..(b + 1) * PAGE],
+                InvalidArgument,
+                "serve_pd_import: block {b} tokens disagree with the prompt"
+            );
+            // Pool-geometry check before any allocation.
+            for (li, lp) in self.paged.layers.iter().enumerate() {
+                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let want = PAGE * pool.row_bytes;
+                    let got = blob.pools.get(li * 5 + ki).map(|v| v.len()).unwrap_or(0);
+                    ensure!(
+                        got == want,
+                        InvalidArgument,
+                        "serve_pd_import: pool section {li}/{ki} is {got} bytes, want {want}"
+                    );
+                }
+            }
+            let page = self.serve_alloc_page()?;
+            let mut ok = true;
+            for (li, lp) in self.paged.layers.iter().enumerate() {
+                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let bytes = PAGE * pool.row_bytes;
+                    let view = pool.buf.slice(page as usize * bytes, bytes)?;
+                    let src = &blob.pools[li * 5 + ki];
+                    if self.stream.write_async(&self.dev, &view, src).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                self.release_page(page);
+                for &p in &pages {
+                    self.release_page(p);
+                }
+                return Err(Error::Io("serve_pd_import: pool upload failed".into()));
+            }
+            if b + 1 == nb {
+                if let Some(rs) = &blob.rings {
+                    endpoint_rings = Some(rs.clone());
+                }
+            }
+            pages.push(page);
+            ksf.extend_from_slice(&blob.k_sf);
+        }
+        // Ring buffers for the endpoint (device allocs, H2D) — only
+        // when the final block was freshly uploaded (an already-cached
+        // endpoint keeps its own snapshot).
+        let n_rings = endpoint_rings.as_ref().map_or(0, |r| r.len());
+        let mut ring_bufs: Option<Vec<Buffer>> = if n_rings > 0 && nb > start {
+            let bufs: Result<Vec<Buffer>> =
+                (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
+            match bufs {
+                Ok(dst) => {
+                    let rs = endpoint_rings.as_ref().expect("checked");
+                    for (d, bytes) in dst.iter().zip(rs.iter()) {
+                        if bytes.len() == ring_bytes
+                            && self.stream.write_async(&self.dev, d, bytes).is_err()
+                        {
+                            for &p in &pages {
+                                self.release_page(p);
+                            }
+                            return Err(Error::Io("serve_pd_import: ring upload failed".into()));
+                        }
+                    }
+                    Some(dst)
+                }
+                Err(_) => None, // VRAM pressure: walk-through import
+            }
+        } else if n_rings == 0 && endpoint_rings.is_some() {
+            Some(Vec::new()) // a valid zero-cross-layer endpoint
+        } else {
+            None
+        };
+        // Insert the fresh blocks as radix nodes (block order; the
+        // tree takes the page leases). Failure rolls the pages back.
+        for (i, b) in (start..nb).enumerate() {
+            let rings = if b + 1 == nb { ring_bufs.take() } else { None };
+            if self
+                .paged
+                .prefix
+                .insert_block(tokens, b, pages[i], blocks[b].k_sf.clone(), rings)
+                .is_err()
+            {
+                for &p in &pages {
+                    self.release_page(p);
+                }
+                return Err(Error::internal("serve_pd_import: tree insert failed"));
+            }
+        }
+        self.serve_prefix_evict_to_budget()?;
+        // Full adoption when the chain covers a block-aligned prompt
+        // and the tree holds a ring-bearing endpoint at depth `nb`;
+        // otherwise the standard restore path matches what it can and
+        // the caller prefills the suffix.
+        let endpoint_ok = self.paged.prefix.endpoint_rings(tokens, nb).is_some();
+        if full && endpoint_ok {
+            let (all_pages, all_ksf) = self.paged.prefix.restore_payload(tokens, nb);
+            if all_pages.len() == nb {
+                for &p in &all_pages {
+                    self.paged.refs[p as usize] += 1; // the sequence lease
+                }
+                let rows = nb * PAGE;
+                let tbl_words: Vec<i32> = all_pages.iter().map(|&p| p as i32).collect();
+                {
+                    let s = self
+                        .paged
+                        .seqs
+                        .get_mut(&seq)
+                        .ok_or_else(|| Error::invalid("sequence vanished"))?;
+                    s.pages = all_pages;
+                    s.tokens = tokens[..rows].to_vec();
+                    s.shared = rows;
+                    s.inserted = rows;
+                    s.len = rows;
+                }
+                let view = self.paged.seqs[&seq].tbl.slice(0, tbl_words.len() * 4)?;
+                self.stream.write_async(&self.dev, &view, &tbl_words)?;
+                if !all_ksf.is_empty() {
+                    let sf = self.paged.seqs[&seq].k_sf.slice(0, all_ksf.len())?;
+                    self.stream.write_async(&self.dev, &sf, &all_ksf)?;
+                }
+                if let Some(src) = self.paged.prefix.endpoint_rings(tokens, nb) {
+                    let s = &self.paged.seqs[&seq];
+                    for (l, ring) in s.rings.iter().enumerate() {
+                        if let Some(from) = src.get(l) {
+                            self.dev.memcpy_dtod_async(ring, from, &self.stream)?;
+                        }
+                    }
+                }
+                return Ok(rows);
+            }
+        }
+        self.serve_prefix_restore(seq, tokens)
     }
 
     /// Copy-on-write guard: appends starting at `pos0` that would
@@ -1792,8 +2163,7 @@ impl DeviceModel {
         }
         let b = slots.len();
         // Params follow the deduplicated slot order (one row per sequence).
-        let mut slot_params: Vec<deepinfer_kernels::SampleParams> =
-            Vec::with_capacity(b);
+        let mut slot_params: Vec<deepinfer_kernels::SampleParams> = Vec::with_capacity(b);
         for (seq, _) in &slots {
             let idx = batch.iter().position(|&(s, _)| s == *seq).expect("present");
             slot_params.push(params[idx]);
@@ -1847,7 +2217,8 @@ impl DeviceModel {
             for p in &slot_params {
                 words.extend_from_slice(&p.words());
             }
-            self.stream.write_async(&self.dev, &ws.samp_params, &words)?;
+            self.stream
+                .write_async(&self.dev, &ws.samp_params, &words)?;
             deepinfer_kernels::sampler::sample_topp(
                 &self.k,
                 &ws.logits,
@@ -1911,8 +2282,7 @@ impl DeviceModel {
                 }
                 2 => {
                     return Err(Error::Numerical(
-                        "serve_decode_sampled: filtered distribution has no positive mass"
-                            .into(),
+                        "serve_decode_sampled: filtered distribution has no positive mass".into(),
                     ))
                 }
                 3 => {
@@ -2119,77 +2489,77 @@ impl DeviceModel {
                 // The megakernel already produced ws.q and the paged KV
                 // rows for this layer; continue with the DSA indexer.
             } else {
-            self.k
-                .rmsnorm(&ws.h, &w.attn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
-            self.gemm(&w.fused_qkv, &ws.x, &ws.fused, rows)?;
-            self.k.copy_cols(
-                &ws.fused,
-                &ws.qa,
-                rows,
-                cfg.q_lora_rank + hd,
-                cfg.q_lora_rank,
-                0,
-                0,
-                cfg.q_lora_rank,
-                s,
-            )?;
-            self.k.copy_cols(
-                &ws.fused,
-                &ws.kv_rows,
-                rows,
-                cfg.q_lora_rank + hd,
-                hd,
-                cfg.q_lora_rank,
-                0,
-                hd,
-                s,
-            )?;
-            self.k.rmsnorm_latent(
-                &ws.kv_rows,
-                &w.kv_norm,
-                rows,
-                hd,
-                latent,
-                crate::weights::V41_RMS_EPS,
-                s,
-            )?;
-            self.k.rope(
-                &self.root.rope_cs,
-                &ws.pos_kv,
-                &ws.kv_rows,
-                rows,
-                hd,
-                latent,
-                half,
-                false,
-                s,
-            )?;
-            self.gemm(&w.q_b, &ws.qa, &ws.q, rows)?;
-            self.k.rope(
-                &self.root.rope_cs,
-                &ws.pos_q,
-                &ws.q,
-                rows * cfg.n_heads,
-                hd,
-                latent,
-                half,
-                false,
-                s,
-            )?;
-            // Paged cache writes.
-            self.k.serve_kv_encode(
-                &ws.kv_rows,
-                &pools.kv.buf,
-                &ws.tbl_ptrs,
-                &ws.cells,
-                hd,
-                fmt,
-                sq,
-                b,
-                s,
-            )?;
+                self.k
+                    .rmsnorm(&ws.h, &w.attn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
+                self.gemm(&w.fused_qkv, &ws.x, &ws.fused, rows)?;
+                self.k.copy_cols(
+                    &ws.fused,
+                    &ws.qa,
+                    rows,
+                    cfg.q_lora_rank + hd,
+                    cfg.q_lora_rank,
+                    0,
+                    0,
+                    cfg.q_lora_rank,
+                    s,
+                )?;
+                self.k.copy_cols(
+                    &ws.fused,
+                    &ws.kv_rows,
+                    rows,
+                    cfg.q_lora_rank + hd,
+                    hd,
+                    cfg.q_lora_rank,
+                    0,
+                    hd,
+                    s,
+                )?;
+                self.k.rmsnorm_latent(
+                    &ws.kv_rows,
+                    &w.kv_norm,
+                    rows,
+                    hd,
+                    latent,
+                    crate::weights::V41_RMS_EPS,
+                    s,
+                )?;
+                self.k.rope(
+                    &self.root.rope_cs,
+                    &ws.pos_kv,
+                    &ws.kv_rows,
+                    rows,
+                    hd,
+                    latent,
+                    half,
+                    false,
+                    s,
+                )?;
+                self.gemm(&w.q_b, &ws.qa, &ws.q, rows)?;
+                self.k.rope(
+                    &self.root.rope_cs,
+                    &ws.pos_q,
+                    &ws.q,
+                    rows * cfg.n_heads,
+                    hd,
+                    latent,
+                    half,
+                    false,
+                    s,
+                )?;
+                // Paged cache writes.
+                self.k.serve_kv_encode(
+                    &ws.kv_rows,
+                    &pools.kv.buf,
+                    &ws.tbl_ptrs,
+                    &ws.cells,
+                    hd,
+                    fmt,
+                    sq,
+                    b,
+                    s,
+                )?;
             } // end of the non-mega block
-            // DSA indexer.
+              // DSA indexer.
             self.gemm(&w.wq, &ws.h, &ws.q_idx, rows)?;
             self.gemm(&w.wk, &ws.h, &ws.k_new, rows)?;
             self.k.serve_append_rows(

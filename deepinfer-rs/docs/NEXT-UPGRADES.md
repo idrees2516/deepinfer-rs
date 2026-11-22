@@ -62,7 +62,7 @@ FlashMemory/LSA report sketches a *neural memory indexer* beyond DSA
 | Attention kernels | FlashInfer/FA4 | FlashInfer/FA4/TRT | cp.async 3-stage pipelined KV walk (bit-identical) + vectorized DSA scores | parity → P1-8 **done** |
 | MoE comms | DeepEP v2, Mooncake EP | DeepEP v2, MegaMoE, wide-EP + EPLB | symmetric-buffer LL EP + **fused heap-resident masked GEMM + completion-table combine + EPLB routing** | parity → P1-9 **done** |
 | Hierarchical KV (host/SSD tier) | LMCache/Mooncake connectors | HiCache L2/L3 native | none | gap → P1-6 |
-| P/D disaggregation | NIXL/Mooncake | NIXL, on-the-fly role switch | none (single-process by design) | P2 watch |
+| P/D disaggregation | NIXL/Mooncake | NIXL, on-the-fly role switch | **`deepinfer-pd` protocol + prefill/decode roles with local fallback** (see docs/PD.md) | parity (v1: transfer-at-completion; streaming is the follow-up) |
 | LoRA | yes | on quantized MoE (FP8/NVFP4) | none | P2 |
 | Batch invariance | (deterministic modes) | DeepEP-v2 BF16 batch-invariant | deterministic by construction (fixed trees/launches) | document + pin → P2 |
 | Structured output | xgrammar | xgrammar + others | EBNF→DFA, byte-safe, in-house | parity |
@@ -322,12 +322,16 @@ second stream; keep the deterministic weight-hash check at the end.
 
 ### P2 watch list (do not implement yet)
 
-- **P2-11 P/D disaggregation.** The paged pools + block-radix tree
-  are the right substrate (page-granular KV transfer = NIXL/
-  Mooncake's model); a first cut could be two processes of our own
-  server with a shared-memory page transfer channel. Only worth it
-  once P0-1/2/5 land (the market data says monolithic colocation is
-  still fine below rack scale).
+- **P2-11 P/D disaggregation — IMPLEMENTED (Nov 2026)** as
+  `deepinfer-pd` + role wiring (see `docs/PD.md`): the
+  geometry-checked KV-transfer protocol over TCP/Unix/in-memory
+  carriers, decode-role parking with local-prefill fallback on every
+  failure path, prefill-role export through the normal
+  continuous-batching loop (`StopReason::Transferred`), CPU-snapshot
+  and GPU-paged-block units (the L2-blob layout), transferred anchors
+  feeding sampling and DSpark. Remaining follow-ups: on-the-fly
+  streaming (units as chunks complete), multi-peer routing, and a
+  GPUDirect-class transport behind the `PdStream` split seam.
 - **P2-12 DeepSeek-V4 LSA / neural memory indexer** (FlashMemory
   report): a new model family beyond DSA — needs published kernels;
   track FlashMLA releases.
@@ -414,6 +418,7 @@ Everything in the P0/P1 plan above is now implemented:
 | P1-8 pipelined attention/DSA | done | pipe + vec kernel families (this batch) |
 | P1-9 EP fusion + EPLB feedback | done | heap-resident masked workspace, completion table, `ep_routing` (this batch) |
 | P1-10 parallel loader | done | `parallel_map` decode |
+| P2-11 P/D disaggregation | done | `crates/pd`, `runtime::pd_wire`, `serve_pd_export/import`, server roles (this batch) |
 
 Also landed with this batch: the **offline CUDA compile gate**
 (`scripts/check-cuda.py`: NVRTC + ptxas over sm_80/90/100/100a/103a — it
@@ -423,8 +428,7 @@ header-free `NAN`/`INFINITY`, `ATT_WARPS` missing from serve.cu's
 translation unit, and the AMD block-size mismatch in the serve attention
 launchers).
 
-Remaining watch items: P2-11 P/D disaggregation (the completion-table
-protocol is the substrate), P2-12 DeepSeek-V4 LSA, P2-13 multi-LoRA,
+Remaining watch items: P2-12 DeepSeek-V4 LSA, P2-13 multi-LoRA,
 P2-15 batch-invariance golden pin, and the tcgen05 `mxf4nvf4` NVFP4
 variant. The mma-fragment MQA-logits form of the DSA dots (the DeepGEMM
 structure) remains the follow-up to the vec family — needs

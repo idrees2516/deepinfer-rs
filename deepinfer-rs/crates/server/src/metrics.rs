@@ -136,6 +136,25 @@ pub struct Metrics {
     pub prefix_cache_tokens_gauge: Counter,
     /// Prefix-cache entries evicted (LRU or allocation pressure).
     pub prefix_cache_evictions: Counter,
+    /// P/D: prompts submitted to the remote prefill link.
+    pub pd_submissions: Counter,
+    /// P/D: remote prefills that completed and were imported.
+    pub pd_transfers: Counter,
+    /// P/D: prompt tokens served from imported remote chains.
+    pub pd_transfer_tokens: Counter,
+    /// P/D: prompts that fell back to a local prefill (reject,
+    /// abort, link death, decode failure).
+    pub pd_fallbacks: Counter,
+    /// P/D: KV units shipped on-the-fly (while the producing prefill
+    /// chunk was still mid-prompt).
+    pub pd_stream_units: Counter,
+    /// P/D: requests re-routed from a failed peer to a surviving one
+    /// (multi-peer routing) instead of falling back locally.
+    pub pd_reroutes: Counter,
+    /// P/D: prefill-role link connections accepted.
+    pub pd_links: Counter,
+    /// P/D: prompts currently parked on the remote link (gauge).
+    pub pd_inflight: Counter,
     /// Time to first token.
     pub ttft: Histogram,
     /// Whole-request latency.
@@ -181,6 +200,14 @@ impl Default for Metrics {
             prefix_cache_entries: Counter::default(),
             prefix_cache_tokens_gauge: Counter::default(),
             prefix_cache_evictions: Counter::default(),
+            pd_submissions: Counter::default(),
+            pd_transfers: Counter::default(),
+            pd_transfer_tokens: Counter::default(),
+            pd_fallbacks: Counter::default(),
+            pd_stream_units: Counter::default(),
+            pd_reroutes: Counter::default(),
+            pd_links: Counter::default(),
+            pd_inflight: Counter::default(),
             ttft: Histogram::latency(),
             request_latency: Histogram::latency(),
             connections: Counter::default(),
@@ -347,6 +374,46 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             "deepinfer_prefix_cache_evictions_total",
             "Prefix-cache entries evicted (LRU or pressure).",
             &m.prefix_cache_evictions,
+        ),
+        (
+            "deepinfer_pd_submissions_total",
+            "Prompts submitted to the remote prefill link.",
+            &m.pd_submissions,
+        ),
+        (
+            "deepinfer_pd_transfers_total",
+            "Remote prefills completed and imported.",
+            &m.pd_transfers,
+        ),
+        (
+            "deepinfer_pd_transfer_tokens_total",
+            "Prompt tokens served from imported remote chains.",
+            &m.pd_transfer_tokens,
+        ),
+        (
+            "deepinfer_pd_fallbacks_total",
+            "Prompts that fell back to a local prefill (reject, abort, link death).",
+            &m.pd_fallbacks,
+        ),
+        (
+            "deepinfer_pd_stream_units_total",
+            "KV units shipped on-the-fly (while the producing prefill chunk was mid-prompt).",
+            &m.pd_stream_units,
+        ),
+        (
+            "deepinfer_pd_reroutes_total",
+            "Requests re-routed from a failed peer to a surviving one.",
+            &m.pd_reroutes,
+        ),
+        (
+            "deepinfer_pd_links_total",
+            "Prefill-role P/D link connections accepted.",
+            &m.pd_links,
+        ),
+        (
+            "deepinfer_pd_inflight",
+            "Prompts currently parked on the remote link.",
+            &m.pd_inflight,
         ),
         (
             "deepinfer_connections_total",

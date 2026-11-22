@@ -46,6 +46,21 @@ pub struct ServerConfig {
     /// prefix reuse): the maximum number of prompt tokens covered by
     /// live snapshots; 0 disables the feature.
     pub prefix_cache_tokens: usize,
+    /// P/D disaggregation role: `monolithic` (default), `prefill` or
+    /// `decode` (see `docs/PD.md`).
+    pub pd_role: String,
+    /// Prefill role: the P/D listener address
+    /// (`tcp://host:port` / `unix:///path`).
+    pub pd_listen: Option<String>,
+    /// Decode role: the prefill peer address to connect.
+    pub pd_peer: Option<String>,
+    /// Decode role: the comma-separated prefill **fleet** (multiple
+    /// peers; routed least-loaded-first with re-route on failure).
+    /// Takes precedence over `pd_peer` when set.
+    pub pd_peers: Option<String>,
+    /// Decode role: maximum prompts parked on the remote link
+    /// (admission cap on top of the prefill side's own).
+    pub pd_max_inflight: usize,
     /// Maximum prompt tokens per request (token-budget admission
     /// control): requests whose prompt encodes longer are rejected
     /// with a `400` before they reach the scheduler.
@@ -76,6 +91,11 @@ impl Default for ServerConfig {
             spec_adaptive: true,
             prefix_cache_tokens: 4096,
             max_prompt_tokens: 32768,
+            pd_role: "monolithic".to_string(),
+            pd_listen: None,
+            pd_peer: None,
+            pd_peers: None,
+            pd_max_inflight: 32,
         }
     }
 }
@@ -132,6 +152,14 @@ impl ServerConfig {
                 "max_prompt_tokens" => {
                     cfg.max_prompt_tokens =
                         usize::try_from(u64_val(val, "max_prompt_tokens")?).map_err(bad)?
+                }
+                "pd_role" => cfg.pd_role = str_val(val, "pd_role")?.to_string(),
+                "pd_listen" => cfg.pd_listen = Some(str_val(val, "pd_listen")?.to_string()),
+                "pd_peer" => cfg.pd_peer = Some(str_val(val, "pd_peer")?.to_string()),
+                "pd_peers" => cfg.pd_peers = Some(str_val(val, "pd_peers")?.to_string()),
+                "pd_max_inflight" => {
+                    cfg.pd_max_inflight =
+                        usize::try_from(u64_val(val, "pd_max_inflight")?).map_err(bad)?
                 }
                 "scheduler" => {
                     let Json::Obj(spairs) = val else {
@@ -253,6 +281,23 @@ impl ServerConfig {
         if let Some(v) = get("DEEPINFER_SERVER_PREFIX_CACHE_TOKENS") {
             if let Ok(n) = v.parse::<usize>() {
                 self.prefix_cache_tokens = n;
+            }
+        }
+        if let Some(v) = get("DEEPINFER_PD_ROLE") {
+            self.pd_role = v;
+        }
+        if let Some(v) = get("DEEPINFER_PD_LISTEN") {
+            self.pd_listen = Some(v);
+        }
+        if let Some(v) = get("DEEPINFER_PD_PEER") {
+            self.pd_peer = Some(v);
+        }
+        if let Some(v) = get("DEEPINFER_PD_PEERS") {
+            self.pd_peers = Some(v);
+        }
+        if let Some(v) = get("DEEPINFER_PD_MAX_INFLIGHT") {
+            if let Ok(n) = v.parse::<usize>() {
+                self.pd_max_inflight = n;
             }
         }
         if let Some(v) = get("DEEPINFER_SERVER_MAX_PROMPT_TOKENS") {

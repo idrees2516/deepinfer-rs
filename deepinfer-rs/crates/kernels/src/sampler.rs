@@ -168,9 +168,7 @@ pub fn draft_pick(
     const SLAB: usize = 256;
     let slabs = vocab.div_ceil(SLAB).max(1);
     ensure!(
-        part_max.len() >= slabs * 4
-            && part_idx.len() >= slabs * 4
-            && part_sum.len() >= slabs * 4,
+        part_max.len() >= slabs * 4 && part_idx.len() >= slabs * 4 && part_sum.len() >= slabs * 4,
         InvalidArgument,
         "draft_pick: partial buffers too small for {slabs} slabs"
     );

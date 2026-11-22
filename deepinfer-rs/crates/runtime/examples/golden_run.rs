@@ -537,11 +537,7 @@ fn main() {
         // via the hash difference count only (logits already flowed through
         // argmax; the serve tolerance contract is checked by 5/5b/5c which
         // run with the same defaults as the vec path).
-        let vec_diffs = piped
-            .iter()
-            .zip(&piped_vec)
-            .filter(|(a, b)| a != b)
-            .count();
+        let vec_diffs = piped.iter().zip(&piped_vec).filter(|(a, b)| a != b).count();
         let ok = bit_exact;
         checks.push(Check {
             name,
@@ -645,7 +641,8 @@ fn main() {
             ep.reset_all(&kern[0]).unwrap();
             for r in 0..devs.len() {
                 let (xq, xsf, idx, ..) = &bufs[r];
-                ep.dispatch(&kern[r], r, xq, xsf, idx, tokens, e, None).unwrap();
+                ep.dispatch(&kern[r], r, xq, xsf, idx, tokens, e, None)
+                    .unwrap();
             }
             for r in 0..devs.len() {
                 let (_, _, _, _, counters, meta2, drops, aq, asf, _, _) = &bufs[r];
@@ -715,10 +712,9 @@ fn main() {
                 .iter()
                 .map(|d| deepinfer_kernels::Kernels::new(d).unwrap())
                 .collect();
-            let ep = deepinfer_kernels::SymmetricEp::new_with_experts(
-                mesh, k, cap, tokens, hidden, per,
-            )
-            .unwrap();
+            let ep =
+                deepinfer_kernels::SymmetricEp::new_with_experts(mesh, k, cap, tokens, hidden, per)
+                    .unwrap();
             let mut topk_idx = Vec::new();
             for t in 0..tokens {
                 for kk in 0..k {
@@ -761,8 +757,7 @@ fn main() {
             let rank_map = deepinfer_kernels::default_rank_map(devs.len(), e);
             for r in 0..devs.len() {
                 let fused = ep.fused_buffers(r).unwrap();
-                let s_map =
-                    deepinfer_kernels::default_slot_map(devs.len(), e, r);
+                let s_map = deepinfer_kernels::default_slot_map(devs.len(), e, r);
                 let mut y_host = vec![0.0f32; per * cap * hidden];
                 for ex in 0..e {
                     if rank_map[ex] as usize != r {
@@ -771,8 +766,7 @@ fn main() {
                     let slot = s_map[ex] as usize;
                     for row in 0..cap {
                         for d in 0..hidden {
-                            y_host[(slot * cap + row) * hidden + d] =
-                                (slot as f32 + 1.0) * 0.5;
+                            y_host[(slot * cap + row) * hidden + d] = (slot as f32 + 1.0) * 0.5;
                         }
                     }
                 }
@@ -785,8 +779,7 @@ fn main() {
             }
             for r in 0..devs.len() {
                 let (_, _, idx, w, _, out) = &bufs[r];
-                ep.reduce_remote(&kern[r], r, w, idx, out, tokens)
-                    .unwrap();
+                ep.reduce_remote(&kern[r], r, w, idx, out, tokens).unwrap();
             }
             let mut worst = 0.0f64;
             for r in 0..devs.len() {

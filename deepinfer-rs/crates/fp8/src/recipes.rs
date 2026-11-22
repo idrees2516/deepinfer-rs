@@ -395,13 +395,8 @@ pub fn dequantize_weight_nvfp4(
     for r in 0..n {
         for c in 0..k {
             let byte = values[r * stride_q + c / 2];
-            let nib = if c % 2 == 0 {
-                byte & 0x0F
-            } else {
-                byte >> 4
-            };
-            out[r * k + c] =
-                e2m1_to_f32(nib) * e4m3_to_f32(scales[r * stride_s + c / NVFP4_BLOCK]);
+            let nib = if c % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+            out[r * k + c] = e2m1_to_f32(nib) * e4m3_to_f32(scales[r * stride_s + c / NVFP4_BLOCK]);
         }
     }
     Ok(out)
@@ -643,7 +638,6 @@ mod tests {
         let rel = (num / den).sqrt();
         assert!(rel < 0.12, "nvfp4 relative error {rel} exceeds 12%");
     }
-
 
     use super::*;
     use deepinfer_core::prop::{prop, random_vec};

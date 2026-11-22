@@ -105,6 +105,16 @@ impl SwaRingCache {
         self.rows.iter().cloned().collect()
     }
 
+    /// The retention window this cache was created with.
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// The row width this cache was created with.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
     /// Absolute position of the oldest retained row, given `newest_pos` —
     /// the absolute position of the newest retained row:
     /// `newest_pos + 1 - len`.

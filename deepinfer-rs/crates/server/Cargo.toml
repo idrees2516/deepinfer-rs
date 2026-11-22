@@ -20,6 +20,7 @@ deepinfer-sampler = { workspace = true }
 deepinfer-grammar = { workspace = true }
 deepinfer-mtp = { workspace = true }
 deepinfer-kernels = { path = "../kernels" }
+deepinfer-pd = { workspace = true }
 
 [[bin]]
 name = "deepinfer-server"

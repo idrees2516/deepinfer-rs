@@ -25,6 +25,7 @@ cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 | Structured outputs | `deepinfer-grammar` | EBNF / JSON Schema / Regex → byte-level Thompson NFA → capped DFA → **XGrammar-style adaptive token masks** (liveness-pruned, per-state cached), strict UTF-8 + surrogate rules, `so_args = {"schema_type": ..., "schema": ...}` |
 | Asynchronous scheduling | `deepinfer-scheduler` | Continuous batching, chunked prefill, decode-priority budgets, preemption (recompute), two-thread zero-overlap engine (`EngineOps` boundary, std::mpsc lock-free fast paths, one-step overlap window), batch-invariant determinism |
 | Model runtime | `deepinfer-runtime` | V4.1-Flash model (YOCO split: DSA+MLA self-decoder → cross-attn + SWA cross-decoder, MoE FFNs), HF-style `config.json`, safetensors checkpoint loading with full validation, BPE/byte tokenizers, MTP-integrated `generate()`, structured-output-constrained decoding, `examples/offline_inference.rs` (mirrors upstream `offline_inference.py`) |
+| P/D disaggregation | `deepinfer-pd` | Prefill/decode disaggregation (the NIXL/Mooncake layer): page-granular KV transfer protocol with geometry-checked handshake, session state machines, TCP/Unix/in-memory transports; decode-role parking with local-prefill fallback on every failure path; prefill-role KV export through the normal continuous-batching loop (`StopReason::Transferred`); CPU-snapshot and GPU-paged-block KV units; transferred anchors feed sampling and DSpark at the decode side (see `docs/PD.md`) |
 
 ## Workspace layout
 
@@ -45,6 +46,7 @@ crates/
 ├── sampler    deterministic batch-invariant sampling
 ├── grammar    EBNF/JSON-Schema/Regex → DFA → adaptive token masks
 ├── scheduler  continuous batching + zero-overlap async engine
+├── pd         P/D disaggregation: KV-transfer protocol, sessions, transports
 ├── runtime    the DeepSeek-V4.1-Flash model + generate + checkpoint + example
 │              (+ DeviceModel: the GPU forward path, decode graphs, paged serve)
 ├── gpu        dlopen CUDA/HIP driver + NVRTC/hipRTC JIT layer
@@ -172,6 +174,27 @@ reference-counted page sharing, copy-on-write on deep rollbacks, and
 an allocation pressure valve (see `docs/GPU.md`) — metrics land on the
 same `deepinfer_prefix_cache_*` family plus
 `deepinfer_prefix_cache_evictions_total`.
+
+**Prefill/decode disaggregation** (SGLang/vLLM's P/D connectors, the
+NIXL/Mooncake shape — see `docs/PD.md`): the same binary runs three
+roles. `--pd-role prefill --pd-listen tcp://host:port` binds a KV
+producer: prompts arrive over the P/D link, prefill under the normal
+continuous-batching loop (its own radix cache included), and the KV
+state ships back as block-granular units plus the final anchor; the
+request ends `Transferred` instead of generating (generation
+endpoints answer 503; health/metrics stay live). `--pd-role decode
+--pd-peer tcp://host:port` parks eligible prompts on the link,
+imports the transferred chain page-granularly (radix-tree-shared, so
+later requests reuse it even after the link dies), samples the first
+token from the transferred logits with the local sampler and grammar,
+and decodes normally. Every remote failure — capacity rejection,
+mid-transfer abort, link death — falls back to a local prefill, so a
+disaggregated deployment is never less available than the monolith;
+the CPU-oracle parity test pins the disaggregated stream
+**bit-identical to the monolithic engine**, including under DSpark
+speculation. Observability:
+`deepinfer_pd_{submissions,transfers,transfer_tokens,fallbacks,links}_total`
+and the `deepinfer_pd_inflight` gauge.
 
 **Adaptive speculative depth** (vLLM dynamic-speculative-decoding-style):
 each request tracks an acceptance EMA and retargets its draft depth

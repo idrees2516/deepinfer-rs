@@ -208,8 +208,7 @@ fn upload_grouped_gemm(
             let mut q_all = Vec::with_capacity(g * n * k.div_ceil(2));
             let mut sf_all = Vec::with_capacity(g * n * k.div_ceil(16));
             for e in 0..g {
-                let (q, sf) =
-                    deepinfer_fp8::quantize_weight_nvfp4(&w[e * nk..(e + 1) * nk], n, k)?;
+                let (q, sf) = deepinfer_fp8::quantize_weight_nvfp4(&w[e * nk..(e + 1) * nk], n, k)?;
                 q_all.extend_from_slice(&q);
                 sf_all.extend_from_slice(&sf);
             }
@@ -1255,14 +1254,12 @@ impl DeviceModel {
             GemmDType::Nvfp4 => {
                 // Weight-only FP4: the activation stays f32, the weight
                 // decodes from nibbles + per-16 E4M3 scales in-kernel.
-                let q = w
-                    .q
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
-                let sf = w
-                    .sf
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
+                let q =
+                    w.q.as_ref()
+                        .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
+                let sf =
+                    w.sf.as_ref()
+                        .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
                 self.k
                     .gemm_nvfp4_nt(a_f32, q, sf, None, d, m, n, kk, &self.stream)
             }
@@ -2073,15 +2070,16 @@ impl DeviceModel {
                                 GemmDType::Fp8 => unreachable!(),
                                 GemmDType::Nvfp4 => {
                                     let q0 = ex * (2 * inter) * hidden / 2;
-                                    let q = gw.q.as_ref().unwrap().slice(
-                                        q0,
-                                        (2 * inter) * hidden / 2,
-                                    )?;
+                                    let q =
+                                        gw.q.as_ref()
+                                            .unwrap()
+                                            .slice(q0, (2 * inter) * hidden / 2)?;
                                     let sf0 = ex * (2 * inter) * hidden.div_ceil(16);
-                                    let sf = gw.sf.as_ref().unwrap().slice(
-                                        sf0,
-                                        (2 * inter) * hidden.div_ceil(16),
-                                    )?;
+                                    let sf = gw
+                                        .sf
+                                        .as_ref()
+                                        .unwrap()
+                                        .slice(sf0, (2 * inter) * hidden.div_ceil(16))?;
                                     self.k.gemm_nvfp4_nt(
                                         &a,
                                         &q,
@@ -2167,11 +2165,7 @@ impl DeviceModel {
                                 GemmDType::Fp8 => unreachable!(),
                                 GemmDType::Nvfp4 => {
                                     let q0 = ex * hidden * inter / 2;
-                                    let q = dw
-                                        .q
-                                        .as_ref()
-                                        .unwrap()
-                                        .slice(q0, hidden * inter / 2)?;
+                                    let q = dw.q.as_ref().unwrap().slice(q0, hidden * inter / 2)?;
                                     let sf0 = ex * hidden * inter.div_ceil(16);
                                     let sf = dw
                                         .sf
@@ -4059,6 +4053,123 @@ mod tests {
         std::env::remove_var("DEEPINFER_PREFIX_L2_BYTES");
     }
 
+    /// P2-11 P/D export/import: a block-aligned prompt transfers whole
+    /// (full adoption, zero local prefill) and a non-aligned prompt
+    /// transfers its full blocks with the tail prefilled locally —
+    /// both must reproduce the cold-prefill logits and continue
+    /// decoding identically.
+    #[test]
+    fn serve_pd_export_import_roundtrip() {
+        let Some(dev) = gpu_device() else { return };
+        let cfg = ModelConfig::v41_tiny();
+        let mut gpu = DeviceModel::random_init(&cfg, 42, &dev, Precision::F32).unwrap();
+        gpu.serve_configure(3, 256, 8).unwrap();
+        gpu.serve_prefix_configure(1 << 18).unwrap();
+
+        // Block-aligned prompt: 128 tokens = 2 pages.
+        let a: Vec<u32> = (0..128u32).map(|t| (t * 37 + 5) % 250).collect();
+        gpu.serve_attach(1).unwrap();
+        let cold_a = gpu.serve_prefill(1, &a).unwrap();
+        let blocks = gpu.serve_pd_export(1, &a).unwrap();
+        assert_eq!(blocks.len(), 2, "two full blocks");
+        assert!(
+            blocks.last().unwrap().rings.is_some(),
+            "the block-aligned endpoint carries rings"
+        );
+        gpu.serve_attach(2).unwrap();
+        let rows = gpu.serve_pd_import(2, &a, &blocks).unwrap();
+        assert_eq!(rows, 128, "full adoption of the block-aligned prompt");
+        assert_eq!(gpu.serve_len(2), 128);
+        // The transferred prefix reproduces the anchor logits: decode
+        // one token on each sequence and compare.
+        let d1 = gpu.serve_decode(&[(1, 7)]).unwrap();
+        let d2 = gpu.serve_decode(&[(2, 7)]).unwrap();
+        let e = rel_err(&d1[0], &d2[0]);
+        assert!(e < 5e-2, "imported decode rel err {e}");
+
+        // Import into a non-empty sequence must refuse.
+        let err = gpu.serve_pd_import(1, &a, &blocks);
+        assert!(err.is_err(), "import into a non-empty sequence refused");
+
+        // Non-aligned prompt: 130 tokens = 2 full blocks + 2-row tail.
+        let b: Vec<u32> = (0..130u32).map(|t| (t * 53 + 11) % 250).collect();
+        gpu.serve_attach(3).unwrap();
+        let cold_b = gpu.serve_prefill(3, &b).unwrap();
+        let blocks_b = gpu.serve_pd_export(3, &b).unwrap();
+        assert_eq!(blocks_b.len(), 2);
+        // Reset the tree and re-import into a fresh sequence: the
+        // shared-prefix walk finds nothing cached, so every block is
+        // uploaded from the transferred bytes (the wire path).
+        gpu.serve_prefix_reset();
+        gpu.serve_detach(3).unwrap();
+        gpu.serve_attach(3).unwrap();
+        let rows_b = gpu.serve_pd_import(3, &b, &blocks_b).unwrap();
+        assert_eq!(rows_b, 128, "partial adoption: full blocks restored");
+        assert_eq!(gpu.serve_len(3), 128);
+        // The 2-row tail prefills locally and reproduces the cold
+        // prompt's final logits (the anchor-equivalence contract).
+        let warm_b = gpu.serve_prefill(3, &b[128..]).unwrap();
+        let e = rel_err(&cold_b, &warm_b);
+        assert!(e < 5e-2, "tail-prefill logits rel err {e}");
+        let d3 = gpu.serve_decode(&[(3, 7)]).unwrap();
+        assert!(d3[0].iter().all(|v| v.is_finite()));
+        let _ = cold_a;
+    }
+
+    /// On-the-fly streaming (P2-11 follow-up): a block-by-block
+    /// `serve_pd_export_from` walk produces **byte-identical** units
+    /// to the transfer-at-completion export (the streaming contract
+    /// the prefill-role engine relies on), and the streamed chain
+    /// imports exactly like the whole-prompt one.
+    #[test]
+    fn serve_pd_streamed_export_matches_whole() {
+        let Some(dev) = gpu_device() else { return };
+        let cfg = ModelConfig::v41_tiny();
+        let mut gpu = DeviceModel::random_init(&cfg, 42, &dev, Precision::F32).unwrap();
+        gpu.serve_configure(3, 256, 8).unwrap();
+        gpu.serve_prefix_configure(1 << 18).unwrap();
+
+        // 192 tokens = 3 full blocks (the final one carries rings).
+        let a: Vec<u32> = (0..192u32).map(|t| (t * 37 + 5) % 250).collect();
+        gpu.serve_attach(1).unwrap();
+        let _ = gpu.serve_prefill(1, &a).unwrap();
+        let whole = gpu.serve_pd_export(1, &a).unwrap();
+        assert_eq!(whole.len(), 3);
+
+        // Stream one block at a time from a fresh sequence.
+        gpu.serve_detach(1).unwrap();
+        gpu.serve_attach(2).unwrap();
+        let _ = gpu.serve_prefill(2, &a).unwrap();
+        let mut streamed = Vec::new();
+        let mut from = 0usize;
+        while from < 3 {
+            let part = gpu.serve_pd_export_from(2, &a, from).unwrap();
+            assert!(!part.is_empty(), "each range ships at least one block");
+            from += part.len();
+            streamed.extend(part);
+        }
+        // The exhausted range ships nothing; beyond it is an error.
+        assert!(gpu.serve_pd_export_from(2, &a, 3).unwrap().is_empty());
+        assert!(gpu.serve_pd_export_from(2, &a, 4).is_err());
+
+        assert_eq!(streamed.len(), whole.len());
+        for (i, (s, w)) in streamed.iter().zip(&whole).enumerate() {
+            assert_eq!(s.block, w.block, "block {i} tokens");
+            assert_eq!(s.k_sf, w.k_sf, "block {i} scale segment");
+            assert_eq!(s.pools, w.pools, "block {i} pool bytes");
+            assert_eq!(s.rings, w.rings, "block {i} endpoint rings");
+        }
+
+        // The streamed chain imports identically.
+        gpu.serve_prefix_reset();
+        gpu.serve_attach(3).unwrap();
+        let rows = gpu.serve_pd_import(3, &a, &streamed).unwrap();
+        assert_eq!(rows, 192, "full adoption of the streamed chain");
+        assert_eq!(gpu.serve_len(3), 192);
+        let d_streamed = gpu.serve_decode(&[(3, 7)]).unwrap();
+        assert!(d_streamed[0].iter().all(|v| v.is_finite()));
+    }
+
     /// The NVSHMEM-style symmetric-buffer EP against a host-computed
     /// reference (world = 1: the full dispatch -> group -> combine ->
     /// reduce protocol over one rank; multi-rank needs the multi-GPU
@@ -4152,13 +4263,11 @@ mod tests {
         let cap = tokens;
         let world = 1usize;
         let per = deepinfer_kernels::experts_per_rank(world, e);
-        let mesh =
-            deepinfer_kernels::PeerMesh::new(std::slice::from_ref(&dev)).unwrap();
+        let mesh = deepinfer_kernels::PeerMesh::new(std::slice::from_ref(&dev)).unwrap();
         let kern = deepinfer_kernels::Kernels::new(&dev).unwrap();
-        let ep = deepinfer_kernels::SymmetricEp::new_with_experts(
-            mesh, k, cap, tokens, hidden, per,
-        )
-        .unwrap();
+        let ep =
+            deepinfer_kernels::SymmetricEp::new_with_experts(mesh, k, cap, tokens, hidden, per)
+                .unwrap();
         let mut rng = deepinfer_core::rng::Philox::new(7, 9);
         let xq: Vec<u8> = (0..tokens * hidden)
             .map(|_| (rng.next_u64_from_two() & 0xff) as u8)
@@ -4245,7 +4354,8 @@ mod tests {
         let idx_b = dev.alloc_from(&topk_idx).unwrap();
         let hist = dev.alloc(e * 4).unwrap();
         dev.write(&hist, &vec![0i32; e]).unwrap();
-        kern.topk_histogram(&idx_b, &hist, tokens, k, e, &s).unwrap();
+        kern.topk_histogram(&idx_b, &hist, tokens, k, e, &s)
+            .unwrap();
         s.synchronize().unwrap();
         let mut got = vec![0i32; e];
         dev.read(&hist, &mut got).unwrap();
@@ -4260,7 +4370,10 @@ mod tests {
         let u64s: Vec<u64> = got.iter().map(|&c| c as u64).collect();
         let mut stats = deepinfer_eplb::ExpertStats::new(e, 4);
         stats.record(&u64s);
-        assert_eq!(stats.average(), u64s.iter().map(|&c| c as f64).collect::<Vec<_>>());
+        assert_eq!(
+            stats.average(),
+            u64s.iter().map(|&c| c as f64).collect::<Vec<_>>()
+        );
     }
 
     /// Multi-rank symmetric EP (needs >= 2 same-backend devices; skipped

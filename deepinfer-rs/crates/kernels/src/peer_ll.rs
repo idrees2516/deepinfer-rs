@@ -117,7 +117,13 @@ pub fn default_slot_map(world: usize, num_experts: usize, rank: usize) -> Vec<i3
     let lo = (rank * num_experts).div_ceil(world.max(1));
     let hi = ((rank + 1) * num_experts).div_ceil(world.max(1));
     (0..num_experts)
-        .map(|e| if e >= lo && e < hi { (e - lo) as i32 } else { -1 })
+        .map(|e| {
+            if e >= lo && e < hi {
+                (e - lo) as i32
+            } else {
+                -1
+            }
+        })
         .collect()
 }
 
@@ -131,13 +137,7 @@ fn fused_y_off(k: usize, cap: usize, tokens_max: usize, hidden: usize, e: usize)
 }
 
 /// Byte offset of the completion table inside the fused heap.
-fn fused_ctab_off(
-    k: usize,
-    cap: usize,
-    tokens_max: usize,
-    hidden: usize,
-    e: usize,
-) -> usize {
+fn fused_ctab_off(k: usize, cap: usize, tokens_max: usize, hidden: usize, e: usize) -> usize {
     fused_y_off(k, cap, tokens_max, hidden, e) + e * cap * hidden * 4
 }
 
@@ -1073,9 +1073,8 @@ mod fused_tests {
                 let per = experts_per_rank(world, e);
                 let rmap = default_rank_map(world, e);
                 assert_eq!(rmap.len(), e);
-                let mut slots: Vec<Vec<i32>> = (0..world)
-                    .map(|r| default_slot_map(world, e, r))
-                    .collect();
+                let mut slots: Vec<Vec<i32>> =
+                    (0..world).map(|r| default_slot_map(world, e, r)).collect();
                 for (ex, &dst) in rmap.iter().enumerate() {
                     let dst = dst as usize;
                     assert!(dst < world, "rank out of range");

@@ -215,6 +215,67 @@ pub trait TokenEngine: Send {
     fn prefix_stats(&self) -> Option<deepinfer_runtime::PrefixCacheStats> {
         None
     }
+
+    // ---- P/D disaggregation surface (defaults: unsupported) ----
+
+    /// The engine's KV-transfer geometry for link handshakes: the
+    /// exact cache layout a peer must match before any unit flows.
+    /// `None` = this engine cannot take part in disaggregation.
+    fn pd_geometry(&self) -> Option<deepinfer_pd::EngineGeometry> {
+        None
+    }
+    /// Exports the KV state of `seq`'s first `prompt.len()` tokens for
+    /// a remote decode peer (prefill role, called right after the
+    /// prompt's prefill completes). `Ok(None)` = unsupported.
+    ///
+    /// # Errors
+    /// Engine failures (unknown sequence, readback errors).
+    fn pd_export(&mut self, _seq: u32, _prompt: &[u32]) -> Result<Option<crate::pd::PdChain>> {
+        Ok(None)
+    }
+    /// Imports a remotely prefilled [`crate::pd::PdChain`] into the
+    /// **empty** sequence `seq`; returns the imported row count
+    /// (`prompt.len()` when the whole prompt transferred).
+    ///
+    /// # Errors
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unsupported
+    /// chain kind, a non-empty sequence or a payload mismatch.
+    fn pd_import(
+        &mut self,
+        _seq: u32,
+        _prompt: &[u32],
+        _chain: &crate::pd::PdChain,
+    ) -> Result<usize> {
+        Err(Error::invalid("this engine cannot import P/D chains"))
+    }
+    /// Whether this engine exports KV blocks **incrementally** as
+    /// prefill chunks finalize them (on-the-fly streaming). Engines
+    /// returning `true` must implement [`TokenEngine::pd_export_from`]
+    /// and their [`TokenEngine::pd_geometry`] must be paged.
+    fn pd_streams_blocks(&self) -> bool {
+        false
+    }
+    /// Exports the block range `[from_block, prompt.len() / PAGE)` —
+    /// the on-the-fly streaming half of [`TokenEngine::pd_export`].
+    /// The default delegates a full-range request (`from_block == 0`)
+    /// to [`TokenEngine::pd_export`] and answers `None` for
+    /// incremental ranges: snapshot engines transfer at completion,
+    /// exactly as before.
+    ///
+    /// # Errors
+    /// Engine failures (unknown sequence, readback errors).
+    fn pd_export_from(
+        &mut self,
+        seq: u32,
+        prompt: &[u32],
+        from_block: u32,
+    ) -> Result<Option<crate::pd::PdChain>> {
+        if from_block == 0 {
+            self.pd_export(seq, prompt)
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// Re-exported forward result (next-position logits + residual hidden
@@ -273,6 +334,36 @@ impl TokenEngine for CpuTokenEngine {
     }
     fn restore_prefix(&mut self, seq: u32, snap: &PrefixState) -> Result<()> {
         self.model.restore_prefix(seq, snap)
+    }
+    fn pd_geometry(&self) -> Option<deepinfer_pd::EngineGeometry> {
+        let cfg = self.model.config();
+        Some(deepinfer_pd::EngineGeometry::Snapshot {
+            n_self: cfg.n_self_layers,
+            n_cross: cfg.n_cross_layers,
+            head_dim: cfg.head_dim,
+            hidden: cfg.hidden_size,
+            swa_window: cfg.swa_window,
+        })
+    }
+    fn pd_export(&mut self, seq: u32, prompt: &[u32]) -> Result<Option<crate::pd::PdChain>> {
+        let snap = self.model.snapshot_prefix(seq, prompt.len())?;
+        Ok(Some(crate::pd::PdChain::Snapshot(Arc::new(snap))))
+    }
+    fn pd_import(&mut self, seq: u32, prompt: &[u32], chain: &crate::pd::PdChain) -> Result<usize> {
+        let crate::pd::PdChain::Snapshot(snap) = chain else {
+            return Err(Error::invalid(
+                "the CPU golden engine imports snapshot chains only",
+            ));
+        };
+        ensure!(
+            snap.len == prompt.len(),
+            InvalidArgument,
+            "snapshot covers {} tokens, prompt is {}",
+            snap.len,
+            prompt.len()
+        );
+        self.model.restore_prefix(seq, snap)?;
+        Ok(snap.len)
     }
 }
 
@@ -394,6 +485,42 @@ impl TokenEngine for GpuTokenEngine {
     fn prefix_stats(&self) -> Option<deepinfer_runtime::PrefixCacheStats> {
         Some(self.model.serve_prefix_stats())
     }
+    fn pd_geometry(&self) -> Option<deepinfer_pd::EngineGeometry> {
+        let (layers, row_bytes, ring_bytes, cross_layers) = self.model.serve_pool_geometry()?;
+        Some(deepinfer_pd::EngineGeometry::Paged {
+            page_tokens: deepinfer_kernels::SERVE_PAGE,
+            layers,
+            row_bytes,
+            ring_bytes,
+            cross_layers,
+        })
+    }
+    fn pd_export(&mut self, seq: u32, prompt: &[u32]) -> Result<Option<crate::pd::PdChain>> {
+        let blocks = self.model.serve_pd_export(seq, prompt)?;
+        Ok(Some(crate::pd::PdChain::Blocks(blocks)))
+    }
+    fn pd_streams_blocks(&self) -> bool {
+        true
+    }
+    fn pd_export_from(
+        &mut self,
+        seq: u32,
+        prompt: &[u32],
+        from_block: u32,
+    ) -> Result<Option<crate::pd::PdChain>> {
+        let blocks = self
+            .model
+            .serve_pd_export_from(seq, prompt, from_block as usize)?;
+        Ok(Some(crate::pd::PdChain::Blocks(blocks)))
+    }
+    fn pd_import(&mut self, seq: u32, prompt: &[u32], chain: &crate::pd::PdChain) -> Result<usize> {
+        let crate::pd::PdChain::Blocks(blocks) = chain else {
+            return Err(Error::invalid(
+                "the GPU paged engine imports block chains only",
+            ));
+        };
+        self.model.serve_pd_import(seq, prompt, blocks)
+    }
 }
 /// Why a generation finished (the API-facing mapping of
 /// [`StopReason`] plus serving-specific outcomes).
@@ -478,8 +605,47 @@ enum Command {
 /// Coordinator-to-engine messages (strictly ordered on one channel).
 enum EngineMsg {
     Plan(BatchPlan),
-    NewReq { id: u64, seq: u32, submit: Submit },
+    NewReq {
+        id: u64,
+        seq: u32,
+        submit: Submit,
+        /// P/D payload: the imported chain + anchor (decode role) or
+        /// the link to answer after prefill (prefill role).
+        remote: Option<Box<RemoteReq>>,
+    },
     Free(u64),
+}
+
+/// The P/D side-channel a request carries into the engine.
+enum RemoteReq {
+    /// Decode role: a completed remote prefill. The first chunk
+    /// imports the chain instead of computing; when the chain covers
+    /// the whole prompt, the anchor's logits/hidden stand in for the
+    /// final forward (zero local prefill).
+    Import {
+        /// The transferred KV chain.
+        chain: crate::pd::PdChain,
+        /// The remote forward result at the prompt's end.
+        anchor: crate::pd::PdAnchor,
+    },
+    /// Prefill role: after the prompt's prefill completes, export the
+    /// chain and ship units + anchor + commit through this link. With
+    /// a block-streaming engine, units ship **as chunks finalize**
+    /// (on-the-fly): `shipped` tracks the blocks already on the wire
+    /// and the completion hook only sends the remainder + the seal.
+    Export {
+        /// The link request id.
+        req: u64,
+        /// The connection (liveness + admission checks).
+        conn: deepinfer_pd::PdConnHandle,
+        /// The background shipper (units, anchor, commit, aborts).
+        shipper: std::sync::Arc<deepinfer_pd::PdShipper>,
+        /// Blocks already shipped (unit indices are absolute).
+        shipped: u32,
+        /// A mid-stream export failure: the completion hook aborts
+        /// instead of sealing a partial chain.
+        poisoned: bool,
+    },
 }
 
 /// One decoded position's outcome.
@@ -491,6 +657,9 @@ enum TokOut {
     Dead,
     /// Sampling failed for this request only.
     Err(String),
+    /// P/D prefill role: the prompt was prefilled and its KV chain +
+    /// anchor shipped to the decode peer; the request ends here.
+    Transferred,
 }
 
 type StepResult = Result<Vec<(u64, TokOut)>>;
@@ -535,6 +704,9 @@ struct ReqCtx {
     /// Whether the first chunk's prefix-cache resolution already ran
     /// (restore or cold-start decision).
     cache_resolved: bool,
+    /// The P/D side-channel (import chain or export link); consumed by
+    /// the first prefill chunk / the prompt-completion hook.
+    remote: Option<Box<RemoteReq>>,
     /// DSpark acceptance EMA (tokens emitted per token billed),
     /// `None` until the first round completes.
     spec_ema: Option<f32>,
@@ -669,6 +841,63 @@ pub fn start<E: TokenEngine + 'static>(
     metrics: SharedMetrics,
     tuning: impl Into<ServeTuning>,
 ) -> Result<ServingHandle> {
+    start_impl(engine, eos_id, sched_cfg, metrics, tuning, None)
+}
+
+/// [`start`] with P/D disaggregation: the same two-thread engine with
+/// a role-tagged coordinator (see [`PdStartup`]). The decode role
+/// parks eligible prompts on the client link and imports their
+/// transferred chains; the prefill role serves remote prompts through
+/// the normal continuous-batching loop and ships their KV state.
+///
+/// # Errors
+/// As [`start`], plus a role/parameter disagreement (client without
+/// decode role, feed without prefill role).
+pub fn start_pd<E: TokenEngine + 'static>(
+    engine: E,
+    eos_id: u32,
+    sched_cfg: SchedulerConfig,
+    metrics: SharedMetrics,
+    tuning: impl Into<ServeTuning>,
+    pd: PdStartup,
+) -> Result<ServingHandle> {
+    if !pd.clients.is_empty() {
+        metrics.pd_links.add(pd.clients.len() as u64);
+        let coord = PdCoord::Decode {
+            peers: pd
+                .clients
+                .into_iter()
+                .map(|client| PdPeer { client, parked: 0 })
+                .collect(),
+            geometry: pd.geometry,
+            max_inflight: pd.max_inflight.max(1),
+            pending: HashMap::new(),
+            next_id: 1 << 40,
+            cursor: 0,
+        };
+        return start_impl(engine, eos_id, sched_cfg, metrics, tuning, Some(coord));
+    }
+    if let Some(feed) = pd.service_conns {
+        let coord = PdCoord::Prefill {
+            links: Vec::new(),
+            feed,
+            link_ids: HashMap::new(),
+        };
+        return start_impl(engine, eos_id, sched_cfg, metrics, tuning, Some(coord));
+    }
+    Err(Error::invalid(
+        "PdStartup needs at least one client (decode role) or a service feed (prefill role)",
+    ))
+}
+
+fn start_impl<E: TokenEngine + 'static>(
+    engine: E,
+    eos_id: u32,
+    sched_cfg: SchedulerConfig,
+    metrics: SharedMetrics,
+    tuning: impl Into<ServeTuning>,
+    pd: Option<PdCoord>,
+) -> Result<ServingHandle> {
     let tuning = tuning.into();
     ensure!(
         (eos_id as usize) < engine.vocab_size(),
@@ -744,6 +973,7 @@ pub fn start<E: TokenEngine + 'static>(
                 metrics,
                 coord_failed,
                 index,
+                pd,
             );
         })
         .expect("coordinator thread");
@@ -779,8 +1009,13 @@ fn engine_thread<E: TokenEngine>(
     };
     while let Ok(msg) = msg_rx.recv() {
         match msg {
-            EngineMsg::NewReq { id, seq, submit } => {
-                state.new_req(id, seq, submit, eos_id);
+            EngineMsg::NewReq {
+                id,
+                seq,
+                submit,
+                remote,
+            } => {
+                state.new_req(id, seq, submit, eos_id, remote);
             }
             EngineMsg::Free(id) => state.free_req(id),
             EngineMsg::Plan(plan) => {
@@ -788,6 +1023,11 @@ fn engine_thread<E: TokenEngine>(
                     continue;
                 }
                 let out = state.execute(&plan);
+                if let Err(ref e) = out {
+                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
+                        eprintln!("PROBE: engine execute error: {e}");
+                    }
+                }
                 match out {
                     Ok(toks) => {
                         if res_tx.send(Ok(toks)).is_err() {
@@ -825,7 +1065,14 @@ struct EngineState<E: TokenEngine> {
 }
 
 impl<E: TokenEngine> EngineState<E> {
-    fn new_req(&mut self, id: u64, seq: u32, submit: Submit, eos_id: u32) {
+    fn new_req(
+        &mut self,
+        id: u64,
+        seq: u32,
+        submit: Submit,
+        eos_id: u32,
+        remote: Option<Box<RemoteReq>>,
+    ) {
         // Structured-output setup (mirrors `generate_one`). Submission
         // already validated the grammar compiles, so failures here are
         // impossible by construction; the fallback keeps the engine
@@ -858,6 +1105,7 @@ impl<E: TokenEngine> EngineState<E> {
                 stochastic,
                 prefilled: 0,
                 cache_resolved: false,
+                remote,
                 spec_ema: None,
                 spec_k: self.spec_len,
             },
@@ -1032,22 +1280,21 @@ impl<E: TokenEngine> EngineState<E> {
                 }
             }
             if staged.is_none() && !pending.is_empty() {
-                let mut results: Vec<Option<ForwardOut>> =
-                    match self.engine.decode_batch(&batch) {
-                        Ok(rs) => rs.into_iter().map(Some).collect(),
-                        Err(e) if is_per_request(&e) => {
-                            let mut rs = Vec::with_capacity(batch.len());
-                            for &(seq, tok) in &batch {
-                                match self.engine.decode(seq, tok) {
-                                    Ok(o) => rs.push(Some(o)),
-                                    Err(e2) if is_per_request(&e2) => rs.push(None),
-                                    Err(e2) => return Err(e2),
-                                }
+                let mut results: Vec<Option<ForwardOut>> = match self.engine.decode_batch(&batch) {
+                    Ok(rs) => rs.into_iter().map(Some).collect(),
+                    Err(e) if is_per_request(&e) => {
+                        let mut rs = Vec::with_capacity(batch.len());
+                        for &(seq, tok) in &batch {
+                            match self.engine.decode(seq, tok) {
+                                Ok(o) => rs.push(Some(o)),
+                                Err(e2) if is_per_request(&e2) => rs.push(None),
+                                Err(e2) => return Err(e2),
                             }
-                            rs
                         }
-                        Err(e) => return Err(e),
-                    };
+                        rs
+                    }
+                    Err(e) => return Err(e),
+                };
                 for (p, res) in pending.iter().zip(results.drain(..)) {
                     let Some(fo) = res else {
                         out.push((
@@ -1103,6 +1350,81 @@ impl<E: TokenEngine> EngineState<E> {
                 if let Some(ctx) = self.ctxs.get_mut(&id) {
                     ctx.cache_resolved = true;
                 }
+            }
+
+            // (0) P/D remote prefill (decode role): the transferred
+            //     chain imports in place of the first chunk's compute.
+            //     A chain covering the whole prompt skips local compute
+            //     entirely — the anchor's logits/hidden stand in for
+            //     the final forward. Anything short (or an import that
+            //     restored less than promised) prefills the remaining
+            //     suffix in bounded slices, exactly like the reuse
+            //     path below, so a degraded transfer degrades to a
+            //     local prefill instead of failing.
+            if first_chunk
+                && self
+                    .ctxs
+                    .get(&id)
+                    .map(|c| matches!(c.remote.as_deref(), Some(RemoteReq::Import { .. })))
+                    .unwrap_or(false)
+            {
+                let Some(boxed) = self.ctxs.get_mut(&id).and_then(|c| c.remote.take()) else {
+                    continue;
+                };
+                let RemoteReq::Import { chain, anchor } = *boxed else {
+                    continue;
+                };
+                let rows = match self.engine.pd_import(seq, &prompt, &chain) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        out.push((id, TokOut::Err(format!("pd import failed: {e}"))));
+                        continue;
+                    }
+                };
+                let mut pos = rows.min(prompt_len);
+                if pos < cs + cl {
+                    // Local tail prefill in bounded slices.
+                    let end = cs + cl;
+                    let mut last: Option<ForwardOut> = None;
+                    let mut failed = false;
+                    while pos < end {
+                        let hi = (pos + deepinfer_runtime::model::MAX_PREFILL_TOKENS).min(end);
+                        match self.engine.prefill(seq, &prompt[pos..hi]) {
+                            Ok(f) => {
+                                last = Some(f);
+                                pos = hi;
+                            }
+                            Err(e) if is_per_request(&e) => {
+                                out.push((id, TokOut::Err(e.to_string())));
+                                failed = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
+                    if let Some(ctx) = self.ctxs.get_mut(&id) {
+                        ctx.prefilled = end;
+                    }
+                    let Some(fo) = last else { continue };
+                    if end >= prompt_len {
+                        self.prompt_complete(id, fo, last_prompt_tok, &mut out, &mut pending2)?;
+                    }
+                    continue;
+                }
+                // Full coverage: the anchor is the prompt's final
+                // forward result; no local compute at all.
+                if let Some(ctx) = self.ctxs.get_mut(&id) {
+                    ctx.prefilled = prompt_len;
+                }
+                let fo = ForwardOut {
+                    logits: anchor.logits,
+                    hidden: anchor.hidden,
+                };
+                self.prompt_complete(id, fo, last_prompt_tok, &mut out, &mut pending2)?;
+                continue;
             }
 
             // (a) First chunk at a prefix-reuse offset: restore the
@@ -1163,6 +1485,10 @@ impl<E: TokenEngine> EngineState<E> {
                 if let Some(ctx) = self.ctxs.get_mut(&id) {
                     ctx.prefilled = end;
                 }
+                // On-the-fly streaming: the slice loop just finalized
+                // more complete blocks — ship them before the next
+                // chunk computes (no-op outside the prefill role).
+                self.pd_stream_hook(id)?;
                 let Some(fo) = last else { continue };
                 if end >= prompt_len {
                     self.prompt_complete(id, fo, last_prompt_tok, &mut out, &mut pending2)?;
@@ -1207,6 +1533,13 @@ impl<E: TokenEngine> EngineState<E> {
             if let Some(ctx) = self.ctxs.get_mut(&id) {
                 ctx.prefilled = cs + cl;
             }
+            // On-the-fly streaming: this chunk finalized more
+            // complete blocks — ship them while the next chunk
+            // computes (no-op outside the prefill role; the final
+            // chunk is sealed by prompt_complete instead).
+            if cs + cl < prompt_len {
+                self.pd_stream_hook(id)?;
+            }
             if cs + cl >= prompt_len {
                 self.prompt_complete(id, fo, last_prompt_tok, &mut out, &mut pending2)?;
             }
@@ -1220,22 +1553,21 @@ impl<E: TokenEngine> EngineState<E> {
                 .iter()
                 .map(|p| (self.ctxs.get(&p.id).map(|c| c.seq).unwrap_or(0), p.token))
                 .collect();
-            let mut results: Vec<Option<ForwardOut>> =
-                match self.engine.decode_batch(&batch) {
-                    Ok(rs) => rs.into_iter().map(Some).collect(),
-                    Err(e) if is_per_request(&e) => {
-                        let mut rs = Vec::with_capacity(batch.len());
-                        for &(seq, tok) in &batch {
-                            match self.engine.decode(seq, tok) {
-                                Ok(o) => rs.push(Some(o)),
-                                Err(e2) if is_per_request(&e2) => rs.push(None),
-                                Err(e2) => return Err(e2),
-                            }
+            let mut results: Vec<Option<ForwardOut>> = match self.engine.decode_batch(&batch) {
+                Ok(rs) => rs.into_iter().map(Some).collect(),
+                Err(e) if is_per_request(&e) => {
+                    let mut rs = Vec::with_capacity(batch.len());
+                    for &(seq, tok) in &batch {
+                        match self.engine.decode(seq, tok) {
+                            Ok(o) => rs.push(Some(o)),
+                            Err(e2) if is_per_request(&e2) => rs.push(None),
+                            Err(e2) => return Err(e2),
                         }
-                        rs
                     }
-                    Err(e) => return Err(e),
-                };
+                    rs
+                }
+                Err(e) => return Err(e),
+            };
             for (p, res) in pending2.iter().zip(results.drain(..)) {
                 let Some(fo) = res else {
                     out.push((
@@ -1282,10 +1614,7 @@ impl<E: TokenEngine> EngineState<E> {
                 }
                 Err(e) if is_per_request(&e) => {
                     for p in &pending {
-                        out.push((
-                            p.id,
-                            TokOut::Err(format!("sampled decode failed: {e}")),
-                        ));
+                        out.push((p.id, TokOut::Err(format!("sampled decode failed: {e}"))));
                     }
                 }
                 Err(e) => return Err(e),
@@ -1333,6 +1662,43 @@ impl<E: TokenEngine> EngineState<E> {
                 }
             }
         }
+        // P/D prefill role: seal the streaming transfer instead of
+        // generating (the request ends with StopReason::Transferred).
+        // Blocks already shipped by the chunk hook (on-the-fly) are
+        // not re-exported; the completion ships only the remainder,
+        // then the anchor and the commit.
+        if self
+            .ctxs
+            .get(&id)
+            .map(|c| matches!(c.remote.as_deref(), Some(RemoteReq::Export { .. })))
+            .unwrap_or(false)
+        {
+            let Some(boxed) = self.ctxs.get_mut(&id).and_then(|c| c.remote.take()) else {
+                return Ok(());
+            };
+            let RemoteReq::Export {
+                req,
+                conn,
+                shipper,
+                shipped,
+                poisoned,
+            } = *boxed
+            else {
+                return Ok(());
+            };
+            let (seq, prompt) = match self.ctxs.get(&id) {
+                Some(ctx) => (ctx.seq, ctx.prompt.clone()),
+                None => return Ok(()),
+            };
+            match self.pd_seal(seq, &prompt, fo, req, &conn, &shipper, shipped, poisoned) {
+                Ok(()) => out.push((id, TokOut::Transferred)),
+                Err(e) if is_per_request(&e) => {
+                    out.push((id, TokOut::Err(format!("pd transfer failed: {e}"))));
+                }
+                Err(e) => return Err(e),
+            }
+            return Ok(());
+        }
         if self.spec_len > 0 {
             if let Some(ctx) = self.ctxs.get_mut(&id) {
                 ctx.anchor = Some(SpecAnchor {
@@ -1351,6 +1717,187 @@ impl<E: TokenEngine> EngineState<E> {
                 }
             }
             out.push((id, t));
+        }
+        Ok(())
+    }
+
+    /// **On-the-fly streaming hook** (prefill role): ships the KV
+    /// blocks finalized by the prefill progress so far — called after
+    /// every chunk that does **not** complete the prompt (the final
+    /// chunk's remainder is sealed by [`Self::pd_seal`]). Snapshot
+    /// engines never stream (`pd_streams_blocks` is false): their
+    /// whole-prefix unit ships at completion, exactly as before.
+    ///
+    /// A scheduler eviction that restarts the prefill below the
+    /// engine's progress rewinds and re-computes the surplus rows —
+    /// deterministically reproducing the same bytes — so previously
+    /// shipped blocks stay valid and only forward ranges ship.
+    ///
+    /// Per-request failures poison the request (the seal sends a
+    /// clean abort through the shipper instead of committing a
+    /// partial chain); enqueue failures mean the link is dying and
+    /// are ignored (the decode side falls back on EOF).
+    fn pd_stream_hook(&mut self, id: u64) -> Result<()> {
+        if !self
+            .ctxs
+            .get(&id)
+            .map(|c| matches!(c.remote.as_deref(), Some(RemoteReq::Export { .. })))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if !self.engine.pd_streams_blocks() {
+            return Ok(());
+        }
+        let (seq, prefilled, prompt_len) = match self.ctxs.get(&id) {
+            Some(c) => (c.seq, c.prefilled, c.prompt.len()),
+            None => return Ok(()),
+        };
+        let page = deepinfer_kernels::SERVE_PAGE;
+        let total = (prompt_len / page) as u32;
+        let finalized = (prefilled / page) as u32;
+        let Some(boxed) = self.ctxs.get_mut(&id).and_then(|c| c.remote.take()) else {
+            return Ok(());
+        };
+        let RemoteReq::Export {
+            req,
+            conn,
+            shipper,
+            shipped,
+            poisoned,
+        } = *boxed
+        else {
+            return Ok(());
+        };
+        let mut shipped = shipped;
+        let mut poisoned = poisoned;
+        if !poisoned && finalized > shipped && finalized <= total && conn.is_running(req) {
+            // (A cancelled request must not ship: unsolicited units
+            // would be a protocol violation on the decode side.)
+            let covered = &self.ctxs[&id].prompt[..finalized as usize * page];
+            match self.engine.pd_export_from(seq, covered, shipped) {
+                Ok(Some(chain)) => {
+                    if let crate::pd::PdChain::Blocks(blocks) = &chain {
+                        for (i, b) in blocks.iter().enumerate() {
+                            let unit = deepinfer_pd::KvUnit::PagedBlock {
+                                block: b.block.clone(),
+                                k_sf: b.k_sf.clone(),
+                                pools: b.pools.clone(),
+                                rings: b.rings.clone(),
+                            };
+                            if shipper.unit(req, shipped + i as u32, unit).is_err() {
+                                break; // link dying; the seal no-ops
+                            }
+                            self.metrics.pd_stream_units.add(1);
+                        }
+                        shipped = finalized;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if is_per_request(&e) => {
+                    // Abort through the shipper (ordered after every
+                    // unit already enqueued): the decode side falls
+                    // back for this request without losing the link.
+                    poisoned = true;
+                    shipper.abort(req, &format!("streaming export failed: {e}"));
+                }
+                Err(e) => {
+                    // Fatal: restore the side-channel and propagate.
+                    if let Some(ctx) = self.ctxs.get_mut(&id) {
+                        ctx.remote = Some(Box::new(RemoteReq::Export {
+                            req,
+                            conn,
+                            shipper,
+                            shipped,
+                            poisoned,
+                        }));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if let Some(ctx) = self.ctxs.get_mut(&id) {
+            ctx.remote = Some(Box::new(RemoteReq::Export {
+                req,
+                conn,
+                shipper,
+                shipped,
+                poisoned,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Seals one remotely prefilled request (prefill role): ships the
+    /// blocks the chunk hook has not streamed yet, then the anchor
+    /// and the commit. `shipped` is the block count already on the
+    /// wire; snapshot engines ship their single whole-prefix unit
+    /// here (their `pd_export_from(_, _, 0)` is `pd_export`). A link
+    /// that dies mid-transfer is not an error — the request still
+    /// ends (the decode side observes the EOF and falls back to a
+    /// local prefill), so availability never depends on the link. A
+    /// poisoned stream or a prompt shorter than one page aborts
+    /// instead of committing a chain the decode side could only
+    /// reject as a protocol violation.
+    fn pd_seal(
+        &mut self,
+        seq: u32,
+        prompt: &[u32],
+        fo: ForwardOut,
+        req: u64,
+        conn: &deepinfer_pd::PdConnHandle,
+        shipper: &std::sync::Arc<deepinfer_pd::PdShipper>,
+        shipped: u32,
+        poisoned: bool,
+    ) -> Result<()> {
+        if !conn.is_running(req) {
+            // The decode peer cancelled while the prefill was in
+            // flight: ship nothing (unsolicited units would be a
+            // protocol violation on its side).
+            return Ok(());
+        }
+        let page = deepinfer_kernels::SERVE_PAGE;
+        let total = (prompt.len() / page) as u32;
+        if poisoned || (self.engine.pd_streams_blocks() && total == 0) {
+            shipper.abort(
+                req,
+                if poisoned {
+                    "streaming export failed"
+                } else {
+                    "prompt shorter than one page; nothing to transfer"
+                },
+            );
+            return Ok(());
+        }
+        let Some(geometry) = self.engine.pd_geometry() else {
+            return Err(Error::invalid("engine reports no P/D geometry"));
+        };
+        // Paged engines export the un-shipped tail; snapshot engines
+        // (shipped == 0, `pd_export_from(_, _, 0) == pd_export`) ship
+        // their single whole-prefix unit here.
+        let Some(chain) = self.engine.pd_export_from(seq, prompt, shipped)? else {
+            return Err(Error::invalid("engine cannot export P/D chains"));
+        };
+        let units = chain.to_units(&geometry)?;
+        for (i, unit) in units.into_iter().enumerate() {
+            if shipper.unit(req, shipped + i as u32, unit).is_err() {
+                // Link dying: the shipper discards the rest; the
+                // decode side falls back on EOF.
+                return Ok(());
+            }
+        }
+        if shipper
+            .seal(
+                req,
+                crate::pd::PdAnchor {
+                    logits: fo.logits,
+                    hidden: fo.hidden,
+                },
+                prompt.len(),
+            )
+            .is_err()
+        {
+            return Ok(());
         }
         Ok(())
     }
@@ -1741,6 +2288,110 @@ fn so_type_name(t: &deepinfer_sampler::SchemaType) -> &'static str {
 // coordinator thread
 // ---------------------------------------------------------------------------
 
+/// Picks the peer for the next submission: the **least-parked** alive
+/// link with overall capacity, excluding `avoid` (the peer that just
+/// failed this request). Ties resolve through the round-robin cursor,
+/// so an idle fleet round-robins and a busy one levels out.
+/// Returns the chosen peer's index, or `None` when nothing is
+/// eligible (all dead, all excluded, or the inflight cap is hit).
+fn pick_peer(
+    peers: &mut [PdPeer],
+    max_inflight: usize,
+    avoid: Option<usize>,
+    cursor: &mut usize,
+) -> Option<usize> {
+    let total: usize = peers.iter().map(|p| p.parked).sum();
+    if total >= max_inflight {
+        return None;
+    }
+    let n = peers.len();
+    let mut best: Option<usize> = None;
+    for k in 0..n {
+        let i = (*cursor + k) % n;
+        if Some(i) == avoid || !peers[i].client.alive() {
+            continue;
+        }
+        if best.is_none_or(|b| peers[i].parked < peers[b].parked) {
+            best = Some(i);
+        }
+    }
+    if best.is_some() {
+        *cursor = (*cursor + 1) % n;
+    }
+    best
+}
+
+/// One prefill-role link: the drained connection plus its background
+/// shipper (units stream through it while chunks compute).
+struct PrefillLink {
+    /// The protocol connection (actions + admission).
+    conn: deepinfer_pd::PdServerConn,
+    /// The shipper the engine exports through.
+    shipper: std::sync::Arc<deepinfer_pd::PdShipper>,
+}
+
+/// The coordinator-side P/D state (one variant per disaggregated role).
+enum PdCoord {
+    /// Decode role: prompts are parked and submitted to the remote
+    /// prefill peers; `Ready` actions admit them with the imported
+    /// chain, `Fallback` actions re-route to a surviving peer when
+    /// one exists and admit locally otherwise. Routing is
+    /// least-parked-first with a round-robin cursor breaking ties.
+    Decode {
+        /// The peer links (clients).
+        peers: Vec<PdPeer>,
+        /// The negotiated geometry (unit decoding).
+        geometry: deepinfer_pd::EngineGeometry,
+        /// Maximum parked remote prefills (across all peers).
+        max_inflight: usize,
+        /// Parked requests awaiting a remote outcome: link id ->
+        /// (submission, event sender, peer index, hop count).
+        pending: HashMap<u64, (Box<Submit>, Sender<StreamEvent>, usize, u8)>,
+        /// Link-id allocator (high, to never collide with scheduler
+        /// ids).
+        next_id: u64,
+        /// Round-robin cursor over equally-loaded peers.
+        cursor: usize,
+    },
+    /// Prefill role: connections adopted from the service feed, their
+    /// `Run` actions admitted as local prefill-only requests and their
+    /// `Cancel` actions aborted. Every connection owns a background
+    /// shipper; the engine streams KV units through it as chunks
+    /// finalize (on-the-fly transfer) and seals at completion.
+    Prefill {
+        /// Live connections (drained here) with their shippers.
+        links: Vec<PrefillLink>,
+        /// The service's accepted-connection feed.
+        feed: Receiver<deepinfer_pd::PdServerConn>,
+        /// Link request id -> (scheduler id, ship-through handle,
+        /// shipper).
+        link_ids: HashMap<u64, (u64, deepinfer_pd::PdConnHandle, std::sync::Arc<deepinfer_pd::PdShipper>)>,
+    },
+}
+
+/// One decode-role peer link with its parked-request count (the
+/// routing weight).
+struct PdPeer {
+    /// The protocol client.
+    client: std::sync::Arc<deepinfer_pd::PdClient>,
+    /// Requests currently parked on this peer.
+    parked: usize,
+}
+
+/// P/D startup pieces for [`start_pd`] — built by the deployment
+/// glue (the binary or the test harness) from a role configuration.
+pub struct PdStartup {
+    /// The decode-role peer links (role = decode). Multiple peers are
+    /// routed least-loaded-first; an empty list is an error.
+    pub clients: Vec<std::sync::Arc<deepinfer_pd::PdClient>>,
+    /// The prefill-role connection feed (role = prefill).
+    pub service_conns: Option<Receiver<deepinfer_pd::PdServerConn>>,
+    /// The negotiated geometry (from the engine's `pd_geometry`).
+    pub geometry: deepinfer_pd::EngineGeometry,
+    /// Maximum parked remote prefills on the decode side.
+    pub max_inflight: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn coordinator(
     cmd_rx: Receiver<Command>,
@@ -1752,6 +2403,7 @@ fn coordinator(
     metrics: SharedMetrics,
     failed: Arc<AtomicBool>,
     index: Arc<Mutex<PrefixIndex>>,
+    mut pd: Option<PdCoord>,
 ) {
     let mut sched = Scheduler::new(cfg);
     // id -> (event sender, completion count)
@@ -1780,6 +2432,248 @@ fn coordinator(
     };
 
     loop {
+        // ---- 0. P/D role bookkeeping (before commands, every spin) ----
+        match pd.as_mut() {
+            Some(PdCoord::Decode {
+                peers,
+                geometry,
+                max_inflight,
+                pending,
+                cursor,
+                ..
+            }) => {
+                // Drain every peer: link ids are allocated by this
+                // coordinator, so a req id is globally unique and the
+                // events need no per-peer disambiguation.
+                for pi in 0..peers.len() {
+                    let events = crate::pd::client_events(peers[pi].client.drain(), geometry);
+                    for ev in events {
+                        match ev {
+                            crate::pd::PdClientEvent::Ready { req, chain, anchor } => {
+                                let Some((submit, reply, was_pi, _)) = pending.remove(&req)
+                                else {
+                                    continue;
+                                };
+                                peers[was_pi].parked = peers[was_pi].parked.saturating_sub(1);
+                                let mut rq =
+                                    Request::new(submit.prompt.clone(), submit.params.max_tokens)
+                                        .with_spec_len(spec_draft_len);
+                                rq.id = req; // non-zero: the scheduler preserves it
+                                let id = sched.add_request(rq);
+                                // The chain covers the prompt (minus the
+                                // mandatory final token the phase machine
+                                // schedules); the engine's first-chunk
+                                // branch imports it.
+                                let reuse = submit.prompt.len().saturating_sub(1);
+                                if reuse > 0 && sched.skip_prefill(id, reuse) {
+                                    metrics.pd_transfer_tokens.add(reuse as u64);
+                                }
+                                let seq = alloc_slot(&mut free_slots, &mut next_slot);
+                                slot_of.insert(id, seq);
+                                if msg_tx
+                                    .send(EngineMsg::NewReq {
+                                        id,
+                                        seq,
+                                        submit: *submit,
+                                        remote: Some(Box::new(RemoteReq::Import { chain, anchor })),
+                                    })
+                                    .is_err()
+                                {
+                                    let _ = reply.send(StreamEvent::Finish {
+                                        id,
+                                        reason: Finish::Error("engine failed".to_string()),
+                                        completion_tokens: 0,
+                                    });
+                                    failed.store(true, Ordering::Release);
+                                    continue;
+                                }
+                                let _ = reply.send(StreamEvent::Started { id });
+                                subs.insert(id, reply);
+                                completions.insert(id, 0);
+                                dead.remove(&id);
+                                metrics.pd_transfers.add(1);
+                            }
+                            crate::pd::PdClientEvent::Fallback { req, reason } => {
+                                let Some((submit, reply, was_pi, hops)) = pending.remove(&req)
+                                else {
+                                    continue;
+                                };
+                                peers[was_pi].parked = peers[was_pi].parked.saturating_sub(1);
+                                // Multi-peer availability: a failed peer
+                                // (rejection, abort, link death) hands the
+                                // request to a surviving one before ever
+                                // falling back to a local prefill. The
+                                // hop bound keeps routing acyclic.
+                                if (hops as usize) < peers.len() {
+                                    if let Some(npi) =
+                                        pick_peer(peers, *max_inflight, Some(was_pi), cursor)
+                                    {
+                                        if peers[npi].client.submit(req, &submit.prompt) {
+                                            peers[npi].parked += 1;
+                                            metrics.pd_reroutes.add(1);
+                                            pending.insert(req, (submit, reply, npi, hops + 1));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                metrics.pd_fallbacks.add(1);
+                                if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
+                                    eprintln!("PROBE: fallback reason: {reason}");
+                                }
+                                // Local admission, exactly like a fresh
+                                // HTTP submit (prefix lookup included).
+                                let req =
+                                    Request::new(submit.prompt.clone(), submit.params.max_tokens)
+                                        .with_spec_len(spec_draft_len);
+                                let id = sched.add_request(req);
+                                {
+                                    let mut ix = index.lock().expect("prefix index poisoned");
+                                    let hit = ix.lookup(&submit.prompt);
+                                    let reuse = hit.min(submit.prompt.len().saturating_sub(1));
+                                    if reuse > 0 && sched.skip_prefill(id, reuse) {
+                                        metrics.prefix_cache_hits.add(1);
+                                        metrics.prefix_cache_reused_tokens.add(reuse as u64);
+                                    }
+                                }
+                                let seq = alloc_slot(&mut free_slots, &mut next_slot);
+                                slot_of.insert(id, seq);
+                                if msg_tx
+                                    .send(EngineMsg::NewReq {
+                                        id,
+                                        seq,
+                                        submit: *submit,
+                                        remote: None,
+                                    })
+                                    .is_err()
+                                {
+                                    let _ = reply.send(StreamEvent::Finish {
+                                        id,
+                                        reason: Finish::Error("engine failed".to_string()),
+                                        completion_tokens: 0,
+                                    });
+                                    failed.store(true, Ordering::Release);
+                                    continue;
+                                }
+                                let _ = reply.send(StreamEvent::Started { id });
+                                subs.insert(id, reply);
+                                completions.insert(id, 0);
+                                dead.remove(&id);
+                                let _ = reason;
+                            }
+                        }
+                    }
+                }
+                // A dead link's reader flushes Fallback actions for
+                // every request it still held (handled above), so no
+                // separate liveness sweep is needed.
+                metrics.pd_inflight.set(pending.len() as u64);
+            }
+            Some(PdCoord::Prefill {
+                links,
+                feed,
+                link_ids,
+            }) => {
+                while let Ok(conn) = feed.try_recv() {
+                    metrics.pd_links.add(1);
+                    // One background shipper per connection: the
+                    // engine's chunk hook enqueues units, the drain
+                    // thread writes them while later chunks compute.
+                    let shipper = deepinfer_pd::PdShipper::spawn(conn.handle());
+                    links.push(PrefillLink { conn, shipper });
+                }
+                links.retain(|l| {
+                    if l.conn.alive() {
+                        true
+                    } else {
+                        if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
+                            eprintln!("PROBE: pp link died, stopping shipper");
+                        }
+                        l.shipper.stop(); // FIFO stop: pending items flush
+                        false
+                    }
+                });
+                let mut admissions: Vec<(
+                    u64,
+                    Vec<u32>,
+                    deepinfer_pd::PdConnHandle,
+                    std::sync::Arc<deepinfer_pd::PdShipper>,
+                )> = Vec::new();
+                for link in links.iter() {
+                    for action in link.conn.drain() {
+                        match action {
+                            deepinfer_pd::PrefillAction::Run { req, tokens } => {
+                                admissions.push((
+                                    req,
+                                    tokens,
+                                    link.conn.handle(),
+                                    link.shipper.clone(),
+                                ));
+                            }
+                            deepinfer_pd::PrefillAction::Cancel { req } => {
+                                // The decode peer cancelled: drop the
+                                // mapping first (so the reap hook sends
+                                // no abort for it), then abort locally.
+                                if let Some((sid, _conn, _shipper)) = link_ids.remove(&req) {
+                                    sched.abort_request(sid);
+                                }
+                            }
+                            deepinfer_pd::PrefillAction::Reject { req } => {
+                                // Over the session's concurrency cap:
+                                // the decode side falls back locally (or
+                                // re-routes to another of its peers).
+                                link.conn.reject(req, "prefill side at capacity");
+                            }
+                        }
+                    }
+                }
+                for (req, tokens, handle, shipper) in admissions {
+                    let mut rq = Request::new(
+                        tokens.clone(),
+                        1, // never decodes: transfer ends it
+                    );
+                    rq.id = req;
+                    let id = sched.add_request(rq);
+                    // The prefill role's own radix reuse.
+                    {
+                        let mut ix = index.lock().expect("prefix index poisoned");
+                        let hit = ix.lookup(&tokens);
+                        let reuse = hit.min(tokens.len().saturating_sub(1));
+                        if reuse > 0 && sched.skip_prefill(id, reuse) {
+                            metrics.prefix_cache_hits.add(1);
+                            metrics.prefix_cache_reused_tokens.add(reuse as u64);
+                        }
+                    }
+                    let seq = alloc_slot(&mut free_slots, &mut next_slot);
+                    slot_of.insert(id, seq);
+                    link_ids.insert(req, (id, handle.clone(), shipper.clone()));
+                    metrics.pd_submissions.add(1);
+                    if msg_tx
+                        .send(EngineMsg::NewReq {
+                            id,
+                            seq,
+                            submit: Submit {
+                                prompt: tokens,
+                                params: SamplingParams::default(),
+                            },
+                            remote: Some(Box::new(RemoteReq::Export {
+                                req,
+                                conn: handle,
+                                shipper,
+                                shipped: 0,
+                                poisoned: false,
+                            })),
+                        })
+                        .is_err()
+                    {
+                        failed.store(true, Ordering::Release);
+                        link_ids.remove(&req);
+                        continue;
+                    }
+                }
+            }
+            None => {}
+        }
+
         // ---- 1. drain commands (non-blocking) -----------------------------
         loop {
             match cmd_rx.try_recv() {
@@ -1792,6 +2686,50 @@ fn coordinator(
                             reason: Finish::Error(err),
                             completion_tokens: 0,
                         });
+                        continue;
+                    }
+                    // P/D decode role: park the prompt on a remote
+                    // prefill peer (least-loaded alive link with
+                    // capacity and a multi-token prompt). Anything
+                    // else admits locally — availability never depends
+                    // on the links.
+                    let mut parked: Option<(u64, usize)> = None;
+                    if let Some(PdCoord::Decode {
+                        peers,
+                        max_inflight,
+                        pending,
+                        next_id,
+                        cursor,
+                        ..
+                    }) = pd.as_mut()
+                    {
+                        if !peers.is_empty()
+                            && pending.len() < *max_inflight
+                            && submit.prompt.len() >= 2
+                        {
+                            for _ in 0..peers.len() {
+                                let Some(pi) =
+                                    pick_peer(peers, *max_inflight, None, cursor)
+                                else {
+                                    break;
+                                };
+                                let id = *next_id;
+                                *next_id += 1;
+                                if peers[pi].client.submit(id, &submit.prompt) {
+                                    peers[pi].parked += 1;
+                                    parked = Some((id, pi));
+                                    break;
+                                }
+                                // Dead-race: the pick's liveness check
+                                // missed the death; try the next peer.
+                            }
+                        }
+                    }
+                    if let Some((id, pi)) = parked {
+                        metrics.pd_submissions.add(1);
+                        if let Some(PdCoord::Decode { pending, .. }) = pd.as_mut() {
+                            pending.insert(id, (submit, reply, pi, 0));
+                        }
                         continue;
                     }
                     let req = Request::new(submit.prompt.clone(), submit.params.max_tokens)
@@ -1818,6 +2756,7 @@ fn coordinator(
                             id,
                             seq,
                             submit: *submit,
+                            remote: None,
                         })
                         .is_err()
                     {
@@ -1835,7 +2774,26 @@ fn coordinator(
                     dead.remove(&id);
                 }
                 Ok(Command::Abort(id)) => {
-                    sched.abort_request(id);
+                    // A parked (not yet admitted) remote prefill
+                    // cancels at its link; the peer stops prefilling.
+                    let mut was_parked = false;
+                    if let Some(PdCoord::Decode { peers, pending, .. }) = pd.as_mut() {
+                        if let Some((submit, reply, pi, _)) = pending.remove(&id) {
+                            peers[pi].parked = peers[pi].parked.saturating_sub(1);
+                            peers[pi].client.cancel(id);
+                            let _ = reply.send(StreamEvent::Finish {
+                                id,
+                                reason: Finish::Aborted,
+                                completion_tokens: 0,
+                            });
+                            metrics.aborted_requests.add(1);
+                            drop(submit);
+                            was_parked = true;
+                        }
+                    }
+                    if !was_parked {
+                        sched.abort_request(id);
+                    }
                 }
                 Ok(Command::Shutdown) => {
                     shutdown = true;
@@ -1869,6 +2827,9 @@ fn coordinator(
                     plan_in_flight = false;
                 }
                 Ok(Err(e)) => {
+                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
+                        eprintln!("PROBE: pp/dp coordinator sees fatal engine error: {e}");
+                    }
                     // Fatal engine error: fail every active request, degrade.
                     failed.store(true, Ordering::Release);
                     metrics.engine_errors.add(1);
@@ -1914,6 +2875,9 @@ fn coordinator(
                         StopReason::Eos => Finish::Stop,
                         StopReason::Length => Finish::Length,
                         StopReason::Aborted => Finish::Aborted,
+                        // Remote requests have no subscriber; the map
+                        // arm exists for exhaustiveness.
+                        StopReason::Transferred => Finish::Aborted,
                     }
                 };
                 let _ = sub.send(StreamEvent::Finish {
@@ -1929,12 +2893,45 @@ fn coordinator(
                 free_slots.push(seq);
                 let _ = msg_tx.send(EngineMsg::Free(id));
             }
+            // P/D bookkeeping on reap.
+            match pd.as_mut() {
+                Some(PdCoord::Decode { .. }) => {}
+                Some(PdCoord::Prefill { link_ids, .. }) => {
+                    // A remote request that ended without a transfer
+                    // (engine error, capacity, or a poisoned stream)
+                    // must tell the decode peer — otherwise it waits
+                    // forever. Cancelled requests already dropped
+                    // their mapping. The shipper orders the abort
+                    // after any units already enqueued, so the decode
+                    // side never sees a mid-stream gap as a protocol
+                    // violation: it observes a clean per-request
+                    // fallback.
+                    link_ids.retain(|link_id, (sid, _conn, shipper)| {
+                        if *sid == id {
+                            if reason != StopReason::Transferred {
+                                shipper.abort(
+                                    *link_id,
+                                    "request failed at the prefill role",
+                                );
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                None => {}
+            }
             metrics.engine_active.set(sched.num_active() as u64);
         }
         sched.reap_finished();
 
         // ---- 4. shutdown check ---------------------------------------------
-        if shutdown && sched.is_done() && subs.is_empty() {
+        let pd_idle = match pd.as_ref() {
+            Some(PdCoord::Decode { pending, .. }) => pending.is_empty(),
+            _ => true,
+        };
+        if shutdown && sched.is_done() && subs.is_empty() && pd_idle {
             return;
         }
 
@@ -2031,6 +3028,11 @@ fn fold_results(
             TokOut::Err(msg) => {
                 req_errors.insert(id, msg.clone());
                 sched.abort_request(id);
+            }
+            TokOut::Transferred => {
+                // Prefill role: the chain shipped; free the slot and
+                // budget without generating (no subscriber exists).
+                sched.finish_transferred(id);
             }
         }
     }
@@ -3168,5 +4170,685 @@ mod tests {
             toks.iter().all(|t| (*t as usize) < 200),
             "every emitted token must be inside the capped alphabet"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // P/D disaggregation (P2-11)
+    // ------------------------------------------------------------------
+
+    /// Drives one greedy request to completion, returning the token
+    /// stream.
+    fn run_greedy(handle: &ServingHandle, prompt: Vec<u32>, n: usize) -> Vec<u32> {
+        let rx = handle
+            .submit(Submit {
+                prompt,
+                params: greedy_params(n),
+            })
+            .expect("submit");
+        let mut got = Vec::new();
+        for ev in rx {
+            match ev {
+                StreamEvent::Token { token, .. } => got.push(token),
+                StreamEvent::Finish { reason, .. } => {
+                    assert_eq!(reason, Finish::Length, "greedy run must hit max_tokens");
+                }
+                _ => {}
+            }
+        }
+        got
+    }
+
+    /// The P/D contract at the CPU oracle: a decode-role engine fed by
+    /// a prefill-role engine over the in-memory duplex carrier
+    /// produces the **same greedy token stream** as the monolithic
+    /// engine on identical weights — the disaggregated path is
+    /// bit-identical to the collocated one.
+    #[test]
+    fn pd_disaggregated_matches_monolithic() {
+        use crate::pd;
+        let cfg = ModelConfig::v41_tiny();
+        let eos = 0u32;
+        let geometry = crate::pd::snapshot_geometry_of(&cfg);
+
+        // Prefill role: engine A + the service end of a duplex pair.
+        let pp_metrics = metrics::shared();
+        let (client, service_conns) = pd::duplex_pair(&geometry, 8).unwrap();
+        let tuning = crate::engine::ServeTuning {
+            spec_draft_len: 0,
+            spec_adaptive: false,
+            prefix_cache_tokens: 1 << 14,
+            sample_vocab_cap: 0,
+            spec_greedy: false,
+        };
+        let pp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 11).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            pp_metrics.clone(),
+            tuning,
+            crate::engine::PdStartup {
+                clients: Vec::new(),
+                service_conns: Some(service_conns),
+                geometry: geometry.clone(),
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+
+        // Decode role: engine B (same weights) + the client end.
+        let dp_metrics = metrics::shared();
+        let dp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 11).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            dp_metrics.clone(),
+            tuning,
+            crate::engine::PdStartup {
+                clients: vec![client],
+                service_conns: None,
+                geometry,
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+
+        // Monolithic reference: engine C.
+        let mono = start(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 11).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            tuning,
+        )
+        .unwrap();
+
+        let prompt: Vec<u32> = vec![9, 4, 9, 4, 7, 7, 2, 8, 5, 1, 6, 3];
+        let via_pd = run_greedy(&dp, prompt.clone(), 8);
+        let direct = run_greedy(&mono, prompt, 8);
+        assert_eq!(via_pd, direct, "disaggregated stream must match monolithic");
+        assert_eq!(via_pd.len(), 8);
+
+        // Metrics: one submission, one completed transfer, no fallback.
+        assert_eq!(dp_metrics.pd_submissions.get(), 1);
+        assert_eq!(dp_metrics.pd_transfers.get(), 1);
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 0);
+        assert_eq!(pp_metrics.pd_submissions.get(), 1);
+
+        // A second request through the same link (the PP radix-hits:
+        // only the 2-token suffix prefills remotely).
+        let prompt2: Vec<u32> = vec![9, 4, 9, 4, 7, 7, 2, 8, 5, 1, 6, 3, 5, 5];
+        let via_pd2 = run_greedy(&dp, prompt2.clone(), 6);
+        let direct2 = run_greedy(&mono, prompt2, 6);
+        assert_eq!(via_pd2, direct2, "second transfer stream matches");
+        assert_eq!(dp_metrics.pd_transfers.get(), 2);
+        assert!(
+            pp_metrics.prefix_cache_reused_tokens.get() >= 11,
+            "the prefill role radix-hit the repeated prefix"
+        );
+
+        dp.shutdown();
+        pp.shutdown();
+        mono.shutdown();
+    }
+
+    /// Rejection (a prefill side at zero capacity) falls back to a
+    /// local prefill transparently: correct tokens, fallback metric.
+    #[test]
+    fn pd_rejection_falls_back_locally() {
+        use crate::pd;
+        let cfg = ModelConfig::v41_tiny();
+        let eos = 0u32;
+        let geometry = crate::pd::snapshot_geometry_of(&cfg);
+        // Client-side cap 0 -> the server-side session admits nothing.
+        let (client, service_conns) = pd::duplex_pair(&geometry, 0).unwrap();
+        let pp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 13).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            0,
+            crate::engine::PdStartup {
+                clients: Vec::new(),
+                service_conns: Some(service_conns),
+                geometry: geometry.clone(),
+                max_inflight: 0,
+            },
+        )
+        .unwrap();
+        let dp_metrics = metrics::shared();
+        let dp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 13).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            dp_metrics.clone(),
+            0,
+            crate::engine::PdStartup {
+                clients: vec![client],
+                service_conns: None,
+                geometry,
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let mono = start(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 13).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            0,
+        )
+        .unwrap();
+        let prompt: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
+        let via_pd = run_greedy(&dp, prompt.clone(), 6);
+        let direct = run_greedy(&mono, prompt, 6);
+        assert_eq!(via_pd, direct, "fallback stream must match monolithic");
+        assert_eq!(dp_metrics.pd_submissions.get(), 1);
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 1);
+        assert_eq!(dp_metrics.pd_transfers.get(), 0);
+        dp.shutdown();
+        pp.shutdown();
+        mono.shutdown();
+    }
+
+    /// Link death after admission falls everything back; afterwards
+    /// new prompts admit locally (the link never resurrects).
+    #[test]
+    fn pd_link_death_falls_back_and_stays_local() {
+        use crate::pd;
+        let cfg = ModelConfig::v41_tiny();
+        let eos = 0u32;
+        let geometry = crate::pd::snapshot_geometry_of(&cfg);
+        let (client, service_conns) = pd::duplex_pair(&geometry, 8).unwrap();
+        let tuning = crate::engine::ServeTuning {
+            spec_draft_len: 0,
+            spec_adaptive: false,
+            prefix_cache_tokens: 1 << 14,
+            sample_vocab_cap: 0,
+            spec_greedy: false,
+        };
+        let pp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 17).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            tuning,
+            crate::engine::PdStartup {
+                clients: Vec::new(),
+                service_conns: Some(service_conns),
+                geometry: geometry.clone(),
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let dp_metrics = metrics::shared();
+        let dp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 17).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            dp_metrics.clone(),
+            tuning,
+            crate::engine::PdStartup {
+                clients: vec![client.clone()],
+                service_conns: None,
+                geometry,
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let mono = start(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 17).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            tuning,
+        )
+        .unwrap();
+        let prompt: Vec<u32> = vec![8, 6, 7, 5, 3, 0, 9];
+        // One healthy transfer first.
+        let via_pd = run_greedy(&dp, prompt.clone(), 5);
+        let direct = run_greedy(&mono, prompt.clone(), 5);
+        assert_eq!(via_pd, direct);
+        assert_eq!(dp_metrics.pd_transfers.get(), 1);
+        // Kill the link; the next request must fall back locally and
+        // still match the monolithic stream.
+        client.shutdown();
+        let via_pd2 = run_greedy(&dp, prompt, 5);
+        assert_eq!(via_pd2, direct, "post-link-death stream matches");
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 0, "no park on a dead link");
+        assert_eq!(dp_metrics.pd_transfers.get(), 1, "no new transfers");
+        assert!(
+            dp_metrics.prefix_cache_hits.get() >= 1,
+            "the imported prefix is locally reusable after the link died"
+        );
+        dp.shutdown();
+        pp.shutdown();
+        mono.shutdown();
+    }
+
+    /// Speculative decoding rides the disaggregated path: the anchor
+    /// seeds DSpark at the decode side exactly as a local prefill's
+    /// forward result would.
+    #[test]
+    fn pd_spec_decode_parity() {
+        use crate::pd;
+        let cfg = ModelConfig::v41_tiny();
+        let eos = 0u32;
+        let geometry = crate::pd::snapshot_geometry_of(&cfg);
+        let (client, service_conns) = pd::duplex_pair(&geometry, 8).unwrap();
+        let pp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 23).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            3,
+            crate::engine::PdStartup {
+                clients: Vec::new(),
+                service_conns: Some(service_conns),
+                geometry: geometry.clone(),
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let dp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 23).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            3,
+            crate::engine::PdStartup {
+                clients: vec![client],
+                service_conns: None,
+                geometry,
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let mono = start(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 23).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            3,
+        )
+        .unwrap();
+        let prompt: Vec<u32> = vec![2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5];
+        let via_pd = run_greedy(&dp, prompt.clone(), 8);
+        let direct = run_greedy(&mono, prompt, 8);
+        assert_eq!(via_pd, direct, "spec disaggregated stream matches");
+        dp.shutdown();
+        pp.shutdown();
+        mono.shutdown();
+    }
+
+    // ------------------------------------------------------------------
+    // P2-11 follow-ups: on-the-fly streaming + multi-peer routing
+    // ------------------------------------------------------------------
+
+    /// A test-only **block-streaming** engine: deterministic logits, a
+    /// paged P/D geometry, and shared recorders for every export and
+    /// import call — what makes the on-the-fly streaming contract
+    /// testable without a device.
+    struct StreamEngine {
+        vocab: usize,
+        log: std::sync::Arc<std::sync::Mutex<StreamLog>>,
+    }
+
+    /// Shared recorder (the engine thread owns the engine mutably).
+    #[derive(Default)]
+    struct StreamLog {
+        /// `(from_block, to_block)` per `pd_export_from` call.
+        exports: Vec<(u32, u32)>,
+        /// Block count per `pd_import` call.
+        imports: Vec<usize>,
+        /// Flattened pool payload bytes seen at import, in order.
+        imported: Vec<u8>,
+    }
+
+    impl StreamEngine {
+        fn new(vocab: usize, log: std::sync::Arc<std::sync::Mutex<StreamLog>>) -> StreamEngine {
+            StreamEngine { vocab, log }
+        }
+
+        /// Deterministic logits: one hot position keyed by the last
+        /// token and a position counter (greedy streams are stable
+        /// and identical across engine instances).
+        fn logits(&self, token: u32, pos: usize) -> Vec<f32> {
+            let mut v = vec![0.25f32; self.vocab];
+            let hot = ((token as usize) * 7 + pos * 13 + 5) % self.vocab;
+            v[hot] = 3.0;
+            v
+        }
+    }
+
+    impl TokenEngine for StreamEngine {
+        fn prefill(&mut self, _seq: u32, tokens: &[u32]) -> Result<ForwardOut> {
+            let pos = tokens.len();
+            Ok(ForwardOut {
+                logits: self.logits(tokens.last().copied().unwrap_or(0), pos),
+                hidden: vec![0.5; 8],
+            })
+        }
+        fn decode(&mut self, _seq: u32, token: u32) -> Result<ForwardOut> {
+            Ok(ForwardOut {
+                logits: self.logits(token, 1),
+                hidden: vec![0.5; 8],
+            })
+        }
+        fn detach(&mut self, _seq: u32) -> Result<()> {
+            Ok(())
+        }
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+        fn vocab_bytes(&self) -> Option<&[Vec<u8>]> {
+            None
+        }
+        fn pd_geometry(&self) -> Option<deepinfer_pd::EngineGeometry> {
+            Some(deepinfer_pd::EngineGeometry::Paged {
+                page_tokens: deepinfer_kernels::SERVE_PAGE,
+                layers: 1,
+                row_bytes: vec![4; 5],
+                ring_bytes: 4,
+                cross_layers: 1,
+            })
+        }
+        fn pd_streams_blocks(&self) -> bool {
+            true
+        }
+        fn pd_export_from(
+            &mut self,
+            _seq: u32,
+            prompt: &[u32],
+            from_block: u32,
+        ) -> Result<Option<crate::pd::PdChain>> {
+            let page = deepinfer_kernels::SERVE_PAGE;
+            let to = (prompt.len() / page) as u32;
+            if to <= from_block {
+                return Ok(Some(crate::pd::PdChain::Blocks(Vec::new())));
+            }
+            self.log.lock().unwrap().exports.push((from_block, to));
+            let blocks: Vec<deepinfer_runtime::PrefixBlock> = (from_block..to)
+                .map(|b| deepinfer_runtime::PrefixBlock {
+                    block: prompt[b as usize * page..(b as usize + 1) * page].to_vec(),
+                    k_sf: Vec::new(),
+                    // Five pool sections per layer (the wire geometry's
+                    // contract), 4 bytes each, block-tagged.
+                    pools: vec![vec![(b % 251) as u8; 4]; 5],
+                    rings: (b + 1 == to).then(|| vec![vec![(b % 251) as u8; 4]]),
+                    last_used: 0,
+                })
+                .collect();
+            Ok(Some(crate::pd::PdChain::Blocks(blocks)))
+        }
+        fn pd_import(
+            &mut self,
+            _seq: u32,
+            _prompt: &[u32],
+            chain: &crate::pd::PdChain,
+        ) -> Result<usize> {
+            let crate::pd::PdChain::Blocks(blocks) = chain else {
+                return Err(Error::invalid("stream engine imports block chains"));
+            };
+            let mut log = self.log.lock().unwrap();
+            log.imports.push(blocks.len());
+            for b in blocks {
+                log.imported.extend_from_slice(&b.pools[0]);
+            }
+            Ok(blocks.len() * deepinfer_kernels::SERVE_PAGE)
+        }
+    }
+
+    fn stream_sched_cfg() -> SchedulerConfig {
+        SchedulerConfig {
+            max_running_requests: 8,
+            max_batch_tokens: 512,
+            // One 128-token chunk per step over 64-token pages: the
+            // first chunk of a long prompt finalizes exactly two
+            // blocks mid-prompt — the streaming hook must ship them
+            // before the prompt completes.
+            chunked_prefill_size: 128,
+            batch_invariant: false,
+        }
+    }
+
+    fn stream_tuning() -> crate::engine::ServeTuning {
+        crate::engine::ServeTuning {
+            spec_draft_len: 0,
+            spec_adaptive: false,
+            prefix_cache_tokens: 1 << 14,
+            sample_vocab_cap: 0,
+            spec_greedy: false,
+        }
+    }
+
+    /// The on-the-fly contract: a paged prompt spanning multiple
+    /// chunks ships its blocks **while later chunks still compute**
+    /// (stream units counted mid-prompt), the exported ranges
+    /// partition `[0, total)` exactly once, the decode side imports
+    /// the same blocks in order, and the greedy stream matches a
+    /// monolithic run of the same engine.
+    #[test]
+    fn pd_on_the_fly_streams_blocks_as_chunks_complete() {
+        use crate::pd;
+        let page = deepinfer_kernels::SERVE_PAGE;
+        let pp_log = std::sync::Arc::new(std::sync::Mutex::new(StreamLog::default()));
+        let dp_log = std::sync::Arc::new(std::sync::Mutex::new(StreamLog::default()));
+        let geometry = StreamEngine::new(64, pp_log.clone())
+            .pd_geometry()
+            .unwrap();
+        let (client, service_conns) = pd::duplex_pair(&geometry, 8).unwrap();
+        let pp_metrics = metrics::shared();
+        let pp = start_pd(
+            StreamEngine::new(64, pp_log.clone()),
+            0,
+            stream_sched_cfg(),
+            pp_metrics.clone(),
+            stream_tuning(),
+            crate::engine::PdStartup {
+                clients: Vec::new(),
+                service_conns: Some(service_conns),
+                geometry: geometry.clone(),
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let dp_metrics = metrics::shared();
+        let dp = start_pd(
+            StreamEngine::new(64, dp_log.clone()),
+            0,
+            stream_sched_cfg(),
+            dp_metrics.clone(),
+            stream_tuning(),
+            crate::engine::PdStartup {
+                clients: vec![client],
+                service_conns: None,
+                geometry,
+                max_inflight: 8,
+            },
+        )
+        .unwrap();
+        let mono = start(
+            StreamEngine::new(64, std::sync::Arc::new(std::sync::Mutex::new(
+                StreamLog::default(),
+            ))),
+            0,
+            stream_sched_cfg(),
+            metrics::shared(),
+            stream_tuning(),
+        )
+        .unwrap();
+
+        // 3 pages + a 5-row tail: chunk 1 (128 rows) finalizes blocks
+        // 0-1 mid-prompt; chunk 2 completes and the seal ships block
+        // 2 + anchor + commit.
+        let prompt: Vec<u32> = (0..(3 * page + 5) as u32)
+            .map(|t| (t * 37 + 5) % 61)
+            .collect();
+        let via_pd = run_greedy(&dp, prompt.clone(), 6);
+        let direct = run_greedy(&mono, prompt, 6);
+        assert_eq!(via_pd, direct, "streamed transfer stream matches");
+
+        // Transfer accounting: one remote submission, one import.
+        assert_eq!(dp_metrics.pd_submissions.get(), 1);
+        assert_eq!(dp_metrics.pd_transfers.get(), 1);
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 0);
+
+        // Streaming: exactly the two mid-prompt blocks shipped through
+        // the chunk hook (counted on the prefill role's metrics); the
+        // third shipped at the seal.
+        assert_eq!(
+            pp_metrics.pd_stream_units.get(),
+            2,
+            "chunk 1's two blocks shipped on-the-fly"
+        );
+
+        // The exported ranges partition [0, 3) exactly once: the hook
+        // exported [0, 2) and the seal [2, 3).
+        let exports = pp_log.lock().unwrap().exports.clone();
+        assert_eq!(exports, vec![(0, 2), (2, 3)], "range partition");
+
+        // The decode side imported one chain of all three blocks, in
+        // order, with the endpoints' payload bytes intact.
+        {
+            let g = dp_log.lock().unwrap();
+            assert_eq!(g.imports, vec![3]);
+            assert_eq!(
+                g.imported,
+                vec![0u8, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
+                "blocks arrived in order with their payloads"
+            );
+        }
+
+        // A sub-page prompt aborts cleanly (per-request fallback, no
+        // units, no link death): the next proper request transfers.
+        let short = vec![3u32, 9, 1, 7];
+        let via_short = run_greedy(&dp, short.clone(), 4);
+        let direct_short = run_greedy(&mono, short, 4);
+        assert_eq!(via_short, direct_short, "short-prompt fallback stream");
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 1);
+        assert_eq!(dp_metrics.pd_transfers.get(), 2, "the link survived");
+
+        dp.shutdown();
+        pp.shutdown();
+        mono.shutdown();
+    }
+
+    /// Multi-peer routing: concurrent submissions spread across the
+    /// fleet (least-loaded), a peer death re-routes its parked request
+    /// to the survivor (no local fallback), and only an all-dead fleet
+    /// falls back locally.
+    #[test]
+    fn pd_multi_peer_routes_and_reroutes() {
+        use crate::pd;
+        let cfg = ModelConfig::v41_tiny();
+        let eos = 0u32;
+        let geometry = crate::pd::snapshot_geometry_of(&cfg);
+        let (clients, service_conns) = pd::duplex_pairs(&geometry, 8, 2).unwrap();
+        // Keep handle clones: the fleet must be killable from the test.
+        let fleet: Vec<_> = clients.iter().cloned().collect();
+        let tuning = crate::engine::ServeTuning {
+            spec_draft_len: 0,
+            spec_adaptive: false,
+            prefix_cache_tokens: 1 << 14,
+            sample_vocab_cap: 0,
+            spec_greedy: false,
+        };
+        // One prefill role drains both links.
+        let pp_metrics = metrics::shared();
+        let pp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 31).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            pp_metrics.clone(),
+            tuning,
+            crate::engine::PdStartup {
+                clients: Vec::new(),
+                service_conns: Some(service_conns),
+                geometry: geometry.clone(),
+                max_inflight: 16,
+            },
+        )
+        .unwrap();
+        let dp_metrics = metrics::shared();
+        let dp = start_pd(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 31).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            dp_metrics.clone(),
+            tuning,
+            crate::engine::PdStartup {
+                clients,
+                service_conns: None,
+                geometry,
+                max_inflight: 16,
+            },
+        )
+        .unwrap();
+        let mono = start(
+            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 31).unwrap()),
+            eos,
+            SchedulerConfig::default(),
+            metrics::shared(),
+            tuning,
+        )
+        .unwrap();
+
+        // Two overlapping submissions: the router must spread them
+        // (least-loaded, one each) and both must transfer.
+        let prompt_a: Vec<u32> = (0..24u32).map(|t| (t * 11 + 3) % 97).collect();
+        let prompt_b: Vec<u32> = (0..24u32).map(|t| (t * 17 + 9) % 97).collect();
+        let ra = dp
+            .submit(Submit {
+                prompt: prompt_a.clone(),
+                params: greedy_params(6),
+            })
+            .unwrap();
+        let rb = dp
+            .submit(Submit {
+                prompt: prompt_b.clone(),
+                params: greedy_params(6),
+            })
+            .unwrap();
+        let ta = collect(ra);
+        let tb = collect(rb);
+        let direct_a = run_greedy(&mono, prompt_a, 6);
+        let direct_b = run_greedy(&mono, prompt_b, 6);
+        assert_eq!(ta.0, direct_a, "peer-routed stream A matches");
+        assert_eq!(tb.0, direct_b, "peer-routed stream B matches");
+        assert_eq!(dp_metrics.pd_transfers.get(), 2);
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 0);
+        assert_eq!(pp_metrics.pd_submissions.get(), 2, "both peers served one");
+
+        // Re-route: park a request, kill its link before the prefill
+        // side can answer (the idle-fleet cursor puts the first
+        // submission on peer 0 deterministically) — the request must
+        // move to the survivor, not fall back locally.
+        let prompt_r: Vec<u32> = (0..22u32).map(|t| (t * 19 + 7) % 97).collect();
+        let rr = dp
+            .submit(Submit {
+                prompt: prompt_r.clone(),
+                params: greedy_params(5),
+            })
+            .unwrap();
+        fleet[0].shutdown();
+        let tr = collect(rr);
+        let direct_r = run_greedy(&mono, prompt_r, 5);
+        assert_eq!(tr.0, direct_r, "re-routed stream matches");
+        assert_eq!(dp_metrics.pd_reroutes.get(), 1, "exactly one re-route");
+        assert_eq!(dp_metrics.pd_transfers.get(), 3);
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 0, "no local fallback needed");
+
+        // Kill the LAST link: no peer remains, so the next request
+        // falls back locally (still correct, still available).
+        fleet[1].shutdown();
+        let prompt_c: Vec<u32> = (0..20u32).map(|t| (t * 23 + 1) % 97).collect();
+        let via_c = run_greedy(&dp, prompt_c.clone(), 5);
+        let direct_c = run_greedy(&mono, prompt_c, 5);
+        assert_eq!(via_c, direct_c, "all-peers-dead fallback stream matches");
+        assert!(dp_metrics.pd_fallbacks.get() >= 1);
+
+        dp.shutdown();
+        pp.shutdown();
+        mono.shutdown();
     }
 }
