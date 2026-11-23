@@ -7,8 +7,9 @@ NIXL/Mooncake and vLLM exposes through its P/D connectors,
 re-implemented as a zero-dependency Rust crate (`deepinfer-pd`) plus
 engine integration.
 
-Status: **implemented and tested** (CPU-golden parity pinned by tests;
-GPU paged-path hooks device-gated, hardware bring-up pending).
+Status: **implemented and tested, with on-the-fly streaming and
+multi-peer routing** (CPU-golden parity pinned by tests; GPU
+paged-path hooks device-gated, hardware bring-up pending).
 
 ---
 
@@ -45,6 +46,22 @@ failure path falls back to a local prefill.
  │  then normal decoding  │                 │     Transferred)        │
  └────────────────────────┘                 └─────────────────────────┘
 ```
+
+Two transfer timings exist:
+
+* **On-the-fly streaming** (the GPU paged engine, default): every
+  prefill chunk that finalizes complete 64-token blocks ships them
+  immediately — the engine thread enqueues units on a per-connection
+  **shipper** (a bounded FIFO + drain thread, `deepinfer_pd::PdShipper`),
+  so block N's socket write overlaps chunk N+1's compute — the
+  Mooncake/NIXL-style overlap. The prompt's completion seals whatever
+  remains plus the anchor and the commit. A block-by-block stream
+  produces **byte-identical units** to a transfer-at-completion export
+  (pinned by a device golden), so the two timings are interchangeable
+  on the wire.
+* **Transfer-at-completion** (the CPU snapshot engine, and any
+  non-streaming engine): the whole chain ships from the
+  prompt-completion hook, exactly as before.
 
 Layering (each layer is independently testable, no device needed):
 
@@ -100,13 +117,22 @@ prefills only the sub-block suffix locally.
 
 | Failure | Behavior |
 |---|---|
-| Prefill role at capacity | `Rejected` → decode side admits locally |
-| Worker/transfer failure | `Abort` → decode side admits locally |
-| Link death (EOF, reset) | every parked prompt falls back; the link never resurrects |
-| Request cancelled mid-prefill | decode side sends `Abort`; the prefill role skips the export (no unsolicited units) |
-| Prefill-role request fails without a transfer | the reap hook sends `Abort` so the decode side never waits forever |
+| Prefill role at capacity | `Rejected` → decode side **re-routes to a surviving peer** when the fleet has one, else admits locally |
+| Worker/transfer failure | `Abort` → re-route if a peer remains, else local admission |
+| Link death (EOF, reset) | the dead link's parked prompts re-route or fall back; the link never resurrects |
+| Whole fleet down at submit | the prompt is served locally (a counted fallback — availability never depends on the links) |
+| Request cancelled mid-prefill | decode side sends `Abort`; the prefill role stops shipping (no unsolicited units) |
+| Streaming export failure (per request) | the request is poisoned: the shipper sends a clean `Abort` **ordered after every unit already enqueued**; the link and other requests survive |
+| Prefill-role request fails without a transfer | the reap hook aborts through the shipper so the decode side never waits forever |
 | Protocol violation (duplicate unit, unknown request, ...) | the link dies cleanly; everything pending falls back |
-| Decode-role HTTP abort while parked | cancels at the link; the subscriber gets `Finish::Aborted` |
+| Decode-role HTTP abort while parked | cancels at its peer; the subscriber gets `Finish::Aborted` |
+
+Re-routing is bounded (at most one hop per peer) and idempotent — a
+request that has already visited every peer admits locally instead of
+ping-ponging. Link-local request ids may repeat across a fleet drained
+by one prefill role, so the role's scheduler assigns its own ids and
+joins them through its `link_ids` map (the re-routed twin of a
+mid-flight request coexists safely).
 
 ## 4. Deployment
 
@@ -121,16 +147,19 @@ deepinfer-server --tiny --port 8080
 deepinfer-server --tiny --port 8081 --pd-role prefill \
     --pd-listen tcp://10.0.0.2:9310
 
-# decode role: user-facing; parks prompts on the peer
+# decode role: user-facing; routes prompts across the prefill
+# fleet (comma-separated; least-loaded, re-route on failure)
 deepinfer-server --tiny --port 8080 --pd-role decode \
-    --pd-peer tcp://10.0.0.2:9310
+    --pd-peers tcp://10.0.0.2:9310,tcp://10.0.0.3:9310
 ```
 
-Configuration: `--pd-role/--pd-listen/--pd-peer/--pd-max-inflight`
-flags, the `pd_role`/`pd_listen`/`pd_peer`/`pd_max_inflight` config
-keys, or `DEEPINFER_PD_ROLE` / `DEEPINFER_PD_LISTEN` /
-`DEEPINFER_PD_PEER` / `DEEPINFER_PD_MAX_INFLIGHT` environment
-overrides.
+Configuration: `--pd-role/--pd-listen/--pd-peer/--pd-peers/--pd-max-inflight`
+flags, the `pd_role`/`pd_listen`/`pd_peer`/`pd_peers`/`pd_max_inflight`
+config keys, or `DEEPINFER_PD_ROLE` / `DEEPINFER_PD_LISTEN` /
+`DEEPINFER_PD_PEER` / `DEEPINFER_PD_PEERS` / `DEEPINFER_PD_MAX_INFLIGHT`
+environment overrides. A `--pd-peers` list takes precedence over
+`--pd-peer`; peers that refuse to connect are skipped with a warning —
+the fleet serves as long as one peer answers (zero peers is fatal).
 
 Transports: `tcp://host:port` (default), `unix:///path` (same-host
 fast path). The in-memory duplex carrier is the embedded topology —
@@ -141,6 +170,9 @@ two engines in one process — and the test harness.
 `deepinfer_pd_submissions_total`, `deepinfer_pd_transfers_total`,
 `deepinfer_pd_transfer_tokens_total` (prompt tokens served from
 imported chains), `deepinfer_pd_fallbacks_total`,
+`deepinfer_pd_stream_units_total` (KV units shipped on-the-fly while
+the producing chunk was mid-prompt), `deepinfer_pd_reroutes_total`
+(requests handed from a failed peer to a surviving one),
 `deepinfer_pd_links_total`, `deepinfer_pd_inflight` (gauge).
 
 ## 5. What the tests pin
@@ -151,23 +183,23 @@ imported chains), `deepinfer_pd_fallbacks_total`,
 | `pd_rejection_falls_back_locally` | zero-capacity prefill role → `Rejected` → local admission; identical output; `pd_fallbacks` counted |
 | `pd_link_death_falls_back_and_stays_local` | link shutdown → later prompts admit locally and match; imported prefixes remain locally reusable |
 | `pd_spec_decode_parity` | DSpark speculative decoding rides the transferred anchor; stream matches the monolithic spec path |
+| `pd_on_the_fly_streams_blocks_as_chunks_complete` | a mock block-streaming engine over a 3-page chunked prompt: units ship mid-prompt (`pd_stream_units` = the chunk's blocks), exported ranges partition `[0, total)` exactly once, blocks import in order, sub-page prompts abort cleanly per-request (the link survives), and the greedy stream matches the monolith |
+| `pd_multi_peer_routes_and_reroutes` | a two-peer fleet: concurrent submissions spread (one per peer), a link death mid-prefill re-routes the parked request to the survivor (`pd_reroutes` = 1, no fallback), and an all-dead fleet serves locally |
 | `prefill_role_gates_generation` | generation endpoints 503 in the prefill role; health/metrics live |
-| `deepinfer-pd` suite (30 tests) | codec roundtrips, hostile frames, geometry refusal, session protocol violations, cancel/reject/abort paths, TCP loopback link |
+| `deepinfer-pd` suite (35 tests) | codec roundtrips, hostile frames, geometry refusal, session protocol violations, cancel/reject/abort paths, TCP loopback link, **shipper ordering/flush/abort semantics** |
 | `runtime::pd_wire` | snapshot encode/decode restores bit-identically; every truncation of a valid payload fails closed |
 | `runtime::serve_pd_export_import_roundtrip` (device-gated) | GPU paged export/import: block-aligned prompts adopt fully, non-aligned prompts restore full blocks + local tail prefill reproduces cold-prefill logits |
+| `runtime::serve_pd_streamed_export_matches_whole` (device-gated) | a block-by-block `serve_pd_export_from` walk is **byte-identical** to the whole-prompt export (the streaming contract), and the streamed chain imports identically |
 
 ## 6. Follow-ups (tracked in `NEXT-UPGRADES.md`)
 
-* **Streaming transfer**: ship blocks as prefill chunks complete
-  (on-the-fly, LMCache-style) instead of at prompt completion — the
-  protocol already orders units by block index; the hook point is
-  `pd_transfer`.
-* **A second decode peer / replicated prefill**: the prefill-role
-  coordinator holds one connection per client already; needs a
-  routing policy and per-conn admission budgets.
 * **NVLink/NIXL-class transports**: the `PdStream` split halves are
   the seam; a GPUDirect-style carrier slots in without touching the
-  protocol or the roles.
+  protocol, the roles or the shipper (the drain thread is exactly
+  where a zero-copy path would replace the socket write).
 * **Transfer chunking for very long prompts on the CPU snapshot
   path** (today one unit per prompt; the paged path is already
-  block-granular).
+  block-granular and streams).
+* **Cost- and topology-aware routing**: the router is least-parked +
+  round-robin today; a fleet spanning hosts could weigh transfer
+  bytes and queue depth per peer.

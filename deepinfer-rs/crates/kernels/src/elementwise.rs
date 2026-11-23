@@ -23,6 +23,7 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_append_rows_kernel",
     "di_append_norm_rows_kernel",
     "di_copy_cols_kernel",
+    "di_quant_nvfp4_act_kernel",
 ];
 
 /// KV cache row format ids (attention.cu contract).
@@ -264,6 +265,52 @@ impl Kernels {
                 .i32(rows as i32)
                 .i32(cols as i32)
                 .i32(group as i32),
+            stream,
+        )
+    }
+
+    /// NVFP4 activation quantization (the tcgen05 `mxf4nvf4` A side):
+    /// `x [rows, cols]` f32 -> `q [rows, cols/2]` packed e2m1 nibbles
+    /// (even-low, matching `quantize_weight_nvfp4`) + `sf [rows,
+    /// cols/16]` E4M3 scales — the exact layouts
+    /// [`Kernels::gemm_nvfp4_nt_sm100`] consumes. Requires
+    /// `cols % 16 == 0`.
+    ///
+    /// # Errors
+    /// [`deepinfer_core::Error::InvalidArgument`] when `cols` is not a
+    /// multiple of 16 or `rows == 0`.
+    pub fn quant_nvfp4_act(
+        &self,
+        x: &Buffer,
+        q: &Buffer,
+        sf: &Buffer,
+        rows: usize,
+        cols: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        ensure!(
+            cols % 16 == 0,
+            InvalidArgument,
+            "nvfp4 activation quantization needs cols % 16 == 0 (got {cols})"
+        );
+        ensure!(rows > 0, InvalidArgument, "nvfp4 quantization needs rows > 0");
+        let warps_per_block = 256 / self.warp_size() as usize;
+        let total_warps = rows * (cols / 16);
+        let grid = total_warps.div_ceil(warps_per_block);
+        let f = self.f("di_quant_nvfp4_act_kernel")?;
+        f.launch(
+            self.device(),
+            deepinfer_gpu::Launch {
+                grid: (grid.max(1) as u32, 1, 1),
+                block: (256, 1, 1),
+                shared: 0,
+            },
+            &KernelArgs::new()
+                .ptr(x)
+                .ptr(q)
+                .ptr(sf)
+                .i32(rows as i32)
+                .i32(cols as i32),
             stream,
         )
     }

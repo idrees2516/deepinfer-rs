@@ -544,6 +544,16 @@ on-hardware validation on a Blackwell device before it replaces the
 scalar core (the AMD MFMA precedent: opt-in env until the first golden
 run).
 
+
+**tcgen05 follow-up (Nov 2026)**: `Precision::Nvfp4` now also carries a
+Blackwell fast path — `gemm_nvfp4_nt_sm100` runs the **full NVFP4
+recipe** on the 5th-gen tensor cores (`tcgen05.mma.kind::mxf4nvf4`
+`.scale_vec::4X`): the activation quantized to e2m1 + per-16 E4M3
+scales (`di_quant_nvfp4_act_kernel`), both operands 4 bits, ~2x the
+fp8 tensor-core rate. Sticky fallback to the portable weight-only
+kernel (f32 activations) on the first driver/JIT rejection; the
+grouped-MoE call sites stay portable for now (see the tcgen05 section
+below).
 ## Hierarchical KV — host-memory L2 tier (implemented)
 
 The radix tree's evictions now **spill** instead of dropping (P1-6, the
@@ -658,3 +668,67 @@ tolerance-goldens (`serve_megakernel_vs_unfused` in golden_run). The
 launcher validates the geometry (16 B row alignment, even latent,
 hd % 32, smem budget) and the engine falls back to the unfused chain
 whenever anything is unsupported.
+
+## tcgen05 NVFP4 dense GEMM — the full 4-bit recipe (implemented, hardware-gated)
+
+`kernels/gemm_sm100.cu` gains a second tcgen05 kernel:
+`di_gemm_nvfp4_nt_sm100a_kernel` (`gemm_nvfp4_nt_sm100` launcher,
+wired into the `DeviceModel` dense-GEMM dispatch for
+`Precision::Nvfp4`).
+
+* **Recipe**: `tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.
+  scale_vec::4X` — E2M1 operands (two nibbles per byte, no f8f6f4-style
+  padding) with **UE4M3 per-16-element scales on both sides**. The A
+  side is quantized on device by `di_quant_nvfp4_act_kernel`
+  (per-head-row amax → `e4m3(amax/6)` clamped to `[2^-9, 448]` →
+  `e2m1_rne(v/scale)`, the weight codec's exact policy); the B side is
+  `quantize_weight_nvfp4`'s payload.
+* **Layout**: BLOCK_M=128, BLOCK_N=256, BLOCK_K=256 elements (128 B
+  swizzled rows — the same SWIZZLE_128B atoms and smem descriptors as
+  the fp8 kernel), 3 stages, ~162 KiB SMEM, 400 TMEM columns (256
+  accumulator + 48 SFA + 96 SFB). At 4X the scale factors are four
+  **distinct** bytes per 32-bit TMEM word (one per 16-element group of
+  the 64-element MMA atom); the loader warp packs them into the same
+  512 B UTCCP blocks the fp8 path uses, twelve `tcgen05.cp.32x128b.
+  warpx4` issues per k-block.
+* **Contract**: `k % 256 == 0`; arbitrary M/N (guarded epilogue);
+  tolerance goldens vs the portable weight-only kernel — the
+  activation's 4-bit rounding is the delta (`tcgen05_nvfp4_gemm_
+  matches_portable`, device-gated; `golden_run` pins the production
+  band on first hardware contact). Deterministic by construction
+  (fixed grids/issue order/lane maps).
+* The offline compile gate covers it (`gemm_sm100` on `sm_100a` /
+  `sm_103a` — the inline `mxf4nvf4` PTX passes NVRTC + ptxas).
+
+## DSA thunder logits, mma-fragment form (implemented, opt-in)
+
+The P1-8 vec family's follow-up: `di_serve_thunder_logits_mma_kernel`
+(`DEEPINFER_SERVE_MMA=1` opt-in — the AMD MFMA precedent — plus
+`ihd % 32 == 0` and an sm_89+ device) computes the DSA lightning-indexer
+scores through `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`
+fragments, the DeepGEMM MQA-logits structure:
+
+* **Mapping**: m16 = 16 key rows (A, e4m3 bytes from the paged `k_u8`
+  pool — every key byte loaded exactly once across tiles); n8 = 8
+  heads (B, the query re-quantized per head to e4m3 with one
+  amax/448-clamped scale, staged in SMEM); K = the h-block's eight
+  per-head key slices spanned contiguously. The per-head dots need a
+  3-way contraction, so B is **block-diagonal** over K (head h's slice
+  nonzero only inside its own `ihd` window) — the 7/8 zero padding is
+  the price of per-head keys; the tensor cores still run far ahead of
+  the byte stream.
+* **Epilogue**: `relu` before the (positive) scale products —
+  `qscale(h) × kscale(j) × w(h)` — then a fixed 4-lane butterfly sums
+  the 8 heads per key row. The ue8m0 key scale and the per-head
+  `e4m3` query scale are applied post-MMA, exactly the scalar kernel's
+  algebra.
+* **Coverage**: the mma tiles own the lightning-quantized key prefix
+  (`knb × quant_block` rows); the f32 tail rows (the incomplete last
+  quant block) go to the vec companion launched with `tail_only = 1`.
+  Pre-sm_89 targets compile a scalar fallback body (same staged-e4m3
+  numerics); the launcher never routes there.
+* **Goldens**: the `serve_mma_vs_vec` golden_run entry (custom config:
+  12 indexer heads × 32 head dim, 64-token quant blocks, so a
+  130-token prompt exercises 2 mma blocks + a 2-row vec tail) checks
+  the greedy-stream agreement and records the logits rel err; the
+  tolerance band gets pinned on first hardware contact.

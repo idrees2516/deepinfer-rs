@@ -593,6 +593,66 @@ fn main() {
         });
     }
 
+    // 5f) P1-8 follow-up: the mma-fragment MQA logits (DEEPINFER_SERVE_MMA
+    //     opt-in) vs the vec family. The q side re-quantizes to per-head
+    //     e4m3, so this is a tolerance band, not a bit compare; the greedy
+    //     argmax stream agreement is the structural contract and the rel
+    //     err is the recorded metric (pin the production band on first
+    //     hardware contact, like the AMD MFMA entry). Needs ihd % 32 == 0
+    //     and a prompt longer than one quant block to exercise both the
+    //     mma prefix and the vec tail companion.
+    {
+        let name = "serve_mma_vs_vec";
+        let mut cfg = ModelConfig::v41_tiny();
+        cfg.dsa.num_heads = 12;
+        cfg.dsa.head_dim = 32; // % 32 == 0
+        cfg.dsa.quant_block = 64; // 130-token prompt: 2 blocks + 2-row tail
+        let prompt: Vec<u32> = (0..130u32).map(|t| (t * 37 + 5) % 250).collect();
+        let run_engine = |mma: bool| -> (Vec<u32>, Vec<f32>) {
+            if mma {
+                std::env::set_var("DEEPINFER_SERVE_MMA", "1");
+            } else {
+                std::env::remove_var("DEEPINFER_SERVE_MMA");
+            }
+            std::env::set_var("DEEPINFER_SERVE_VEC", "1");
+            let mut gpu = DeviceModel::random_init(&cfg, 42, &dev, Precision::F32).unwrap();
+            gpu.serve_configure(2, 256, 16).unwrap();
+            gpu.serve_attach(1).unwrap();
+            let l1 = gpu.serve_prefill(1, &prompt).unwrap();
+            let mut toks = Vec::new();
+            let mut last = l1.clone();
+            let mut t = 5u32;
+            for _ in 0..4 {
+                let got = gpu.serve_decode(&[(1, t)]).unwrap();
+                t = deepinfer_core::math::argmax(&got[0]).unwrap() as u32;
+                toks.push(t);
+                last = got[0].clone();
+            }
+            std::env::remove_var("DEEPINFER_SERVE_MMA");
+            std::env::remove_var("DEEPINFER_SERVE_VEC");
+            let mut all = l1;
+            all.extend(last);
+            (toks, all)
+        };
+        let (vec_toks, vec_logits) = run_engine(false);
+        let (mma_toks, mma_logits) = run_engine(true);
+        let e = rel_err(&vec_logits, &mma_logits);
+        let same_stream = vec_toks == mma_toks;
+        checks.push(Check {
+            name,
+            status: if e < 0.3 && mma_logits.iter().all(|v| v.is_finite()) {
+                Status::Pass
+            } else {
+                Status::Fail
+            },
+            metric: e as f64,
+            detail: format!(
+                "worst rel err {e}; greedy stream agreement: {same_stream} ({:?} vs {:?})",
+                vec_toks, mma_toks
+            ),
+        });
+    }
+
     // 6) Symmetric-buffer EP (world 1; multi-rank when available).
     {
         let name = "symmetric_ep_protocol";

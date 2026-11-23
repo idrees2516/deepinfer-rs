@@ -1023,11 +1023,6 @@ fn engine_thread<E: TokenEngine>(
                     continue;
                 }
                 let out = state.execute(&plan);
-                if let Err(ref e) = out {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: engine execute error: {e}");
-                    }
-                }
                 match out {
                     Ok(toks) => {
                         if res_tx.send(Ok(toks)).is_err() {
@@ -2517,9 +2512,6 @@ fn coordinator(
                                     }
                                 }
                                 metrics.pd_fallbacks.add(1);
-                                if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                                    eprintln!("PROBE: fallback reason: {reason}");
-                                }
                                 // Local admission, exactly like a fresh
                                 // HTTP submit (prefix lookup included).
                                 let req =
@@ -2585,9 +2577,6 @@ fn coordinator(
                     if l.conn.alive() {
                         true
                     } else {
-                        if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                            eprintln!("PROBE: pp link died, stopping shipper");
-                        }
                         l.shipper.stop(); // FIFO stop: pending items flush
                         false
                     }
@@ -2631,7 +2620,12 @@ fn coordinator(
                         tokens.clone(),
                         1, // never decodes: transfer ends it
                     );
-                    rq.id = req;
+                    // Scheduler-assigned id: link-local request ids can
+                    // repeat across connections of one prefill role
+                    // (a re-routed request overlaps its dead twin),
+                    // and `link_ids` — not the scheduler id — is the
+                    // join the Cancel/reap paths use.
+                    rq.id = 0;
                     let id = sched.add_request(rq);
                     // The prefill role's own radix reuse.
                     {
@@ -2694,6 +2688,11 @@ fn coordinator(
                     // else admits locally — availability never depends
                     // on the links.
                     let mut parked: Option<(u64, usize)> = None;
+                    // A multi-token prompt that should have gone
+                    // remote but could not (no live peer, or the
+                    // parked cap): it is served locally — a fallback,
+                    // counted like the parked-then-failed path.
+                    let mut remote_denied = false;
                     if let Some(PdCoord::Decode {
                         peers,
                         max_inflight,
@@ -2703,26 +2702,26 @@ fn coordinator(
                         ..
                     }) = pd.as_mut()
                     {
-                        if !peers.is_empty()
-                            && pending.len() < *max_inflight
-                            && submit.prompt.len() >= 2
-                        {
-                            for _ in 0..peers.len() {
-                                let Some(pi) =
-                                    pick_peer(peers, *max_inflight, None, cursor)
-                                else {
-                                    break;
-                                };
-                                let id = *next_id;
-                                *next_id += 1;
-                                if peers[pi].client.submit(id, &submit.prompt) {
-                                    peers[pi].parked += 1;
-                                    parked = Some((id, pi));
-                                    break;
+                        if submit.prompt.len() >= 2 {
+                            if !peers.is_empty() && pending.len() < *max_inflight {
+                                for _ in 0..peers.len() {
+                                    let Some(pi) =
+                                        pick_peer(peers, *max_inflight, None, cursor)
+                                    else {
+                                        break;
+                                    };
+                                    let id = *next_id;
+                                    *next_id += 1;
+                                    if peers[pi].client.submit(id, &submit.prompt) {
+                                        peers[pi].parked += 1;
+                                        parked = Some((id, pi));
+                                        break;
+                                    }
+                                    // Dead-race: the pick's liveness check
+                                    // missed the death; try the next peer.
                                 }
-                                // Dead-race: the pick's liveness check
-                                // missed the death; try the next peer.
                             }
+                            remote_denied = parked.is_none();
                         }
                     }
                     if let Some((id, pi)) = parked {
@@ -2731,6 +2730,9 @@ fn coordinator(
                             pending.insert(id, (submit, reply, pi, 0));
                         }
                         continue;
+                    }
+                    if remote_denied {
+                        metrics.pd_fallbacks.add(1);
                     }
                     let req = Request::new(submit.prompt.clone(), submit.params.max_tokens)
                         .with_spec_len(spec_draft_len);
@@ -2827,9 +2829,6 @@ fn coordinator(
                     plan_in_flight = false;
                 }
                 Ok(Err(e)) => {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: pp/dp coordinator sees fatal engine error: {e}");
-                    }
                     // Fatal engine error: fail every active request, degrade.
                     failed.store(true, Ordering::Release);
                     metrics.engine_errors.add(1);
@@ -4414,7 +4413,8 @@ mod tests {
         client.shutdown();
         let via_pd2 = run_greedy(&dp, prompt, 5);
         assert_eq!(via_pd2, direct, "post-link-death stream matches");
-        assert_eq!(dp_metrics.pd_fallbacks.get(), 0, "no park on a dead link");
+        assert_eq!(dp_metrics.pd_submissions.get(), 1, "no park on a dead link");
+        assert_eq!(dp_metrics.pd_fallbacks.get(), 1, "served locally, counted");
         assert_eq!(dp_metrics.pd_transfers.get(), 1, "no new transfers");
         assert!(
             dp_metrics.prefix_cache_hits.get() >= 1,
@@ -4509,12 +4509,14 @@ mod tests {
             StreamEngine { vocab, log }
         }
 
-        /// Deterministic logits: one hot position keyed by the last
-        /// token and a position counter (greedy streams are stable
-        /// and identical across engine instances).
-        fn logits(&self, token: u32, pos: usize) -> Vec<f32> {
+        /// Deterministic logits: one hot position keyed by the token
+        /// alone — greedy streams are stable, identical across engine
+        /// instances, and **independent of the chunk split** (the
+        /// transferred path prefills a different tail slice than the
+        /// monolithic one; the anchor must agree either way).
+        fn logits(&self, token: u32) -> Vec<f32> {
             let mut v = vec![0.25f32; self.vocab];
-            let hot = ((token as usize) * 7 + pos * 13 + 5) % self.vocab;
+            let hot = ((token as usize) * 7 + 5) % self.vocab;
             v[hot] = 3.0;
             v
         }
@@ -4522,15 +4524,14 @@ mod tests {
 
     impl TokenEngine for StreamEngine {
         fn prefill(&mut self, _seq: u32, tokens: &[u32]) -> Result<ForwardOut> {
-            let pos = tokens.len();
             Ok(ForwardOut {
-                logits: self.logits(tokens.last().copied().unwrap_or(0), pos),
+                logits: self.logits(tokens.last().copied().unwrap_or(0)),
                 hidden: vec![0.5; 8],
             })
         }
         fn decode(&mut self, _seq: u32, token: u32) -> Result<ForwardOut> {
             Ok(ForwardOut {
-                logits: self.logits(token, 1),
+                logits: self.logits(token),
                 hidden: vec![0.5; 8],
             })
         }
@@ -4571,9 +4572,11 @@ mod tests {
                 .map(|b| deepinfer_runtime::PrefixBlock {
                     block: prompt[b as usize * page..(b as usize + 1) * page].to_vec(),
                     k_sf: Vec::new(),
-                    // Five pool sections per layer (the wire geometry's
-                    // contract), 4 bytes each, block-tagged.
-                    pools: vec![vec![(b % 251) as u8; 4]; 5],
+                    // Five pool sections per layer, each page_tokens x
+                    // row_bytes bytes (the wire geometry's contract —
+                    // the decode side's unit validator checks exact
+                    // sizes), filled with the block's tag byte.
+                    pools: vec![vec![(b % 251) as u8; page * 4]; 5],
                     rings: (b + 1 == to).then(|| vec![vec![(b % 251) as u8; 4]]),
                     last_used: 0,
                 })
@@ -4712,25 +4715,101 @@ mod tests {
         {
             let g = dp_log.lock().unwrap();
             assert_eq!(g.imports, vec![3]);
-            assert_eq!(
-                g.imported,
-                vec![0u8, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
-                "blocks arrived in order with their payloads"
-            );
+            let want: Vec<u8> = [0u8, 1, 2]
+                .iter()
+                .flat_map(|&b| vec![b; page * 4])
+                .collect();
+            assert_eq!(g.imported, want, "blocks arrived in order, payloads intact");
         }
 
         // A sub-page prompt aborts cleanly (per-request fallback, no
-        // units, no link death): the next proper request transfers.
+        // units, no link death) — and a subsequent proper request
+        // still transfers over the same link.
         let short = vec![3u32, 9, 1, 7];
         let via_short = run_greedy(&dp, short.clone(), 4);
         let direct_short = run_greedy(&mono, short, 4);
         assert_eq!(via_short, direct_short, "short-prompt fallback stream");
         assert_eq!(dp_metrics.pd_fallbacks.get(), 1);
+        let again: Vec<u32> = (0..(2 * page) as u32).map(|t| (t * 41 + 3) % 61).collect();
+        let via_again = run_greedy(&dp, again.clone(), 4);
+        let direct_again = run_greedy(&mono, again, 4);
+        assert_eq!(via_again, direct_again);
         assert_eq!(dp_metrics.pd_transfers.get(), 2, "the link survived");
 
         dp.shutdown();
         pp.shutdown();
         mono.shutdown();
+    }
+
+    /// A gate the test closes to hold a prefill mid-flight (what
+    /// makes the re-route window deterministic: the request is parked
+    /// and admitted before the link dies, and cannot complete first).
+    #[derive(Clone)]
+    struct Gate(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn new(open: bool) -> Gate {
+            Gate(std::sync::Arc::new((
+                std::sync::Mutex::new(open),
+                std::sync::Condvar::new(),
+            )))
+        }
+        fn open(&self) {
+            let mut g = self.0.0.lock().unwrap();
+            *g = true;
+            drop(g);
+            self.0.1.notify_all();
+        }
+        fn close(&self) {
+            *self.0.0.lock().unwrap() = false;
+        }
+        fn wait(&self) {
+            let mut g = self.0.0.lock().unwrap();
+            while !*g {
+                g = self.0.1.wait(g).unwrap();
+            }
+        }
+    }
+
+    /// A `CpuTokenEngine` whose prefill blocks on a [`Gate`] — the
+    /// prefill-role engine for the re-route test.
+    struct GatedEngine {
+        inner: CpuTokenEngine,
+        gate: Gate,
+    }
+
+    impl TokenEngine for GatedEngine {
+        fn prefill(&mut self, seq: u32, tokens: &[u32]) -> Result<ForwardOut> {
+            self.gate.wait();
+            self.inner.prefill(seq, tokens)
+        }
+        fn decode(&mut self, seq: u32, token: u32) -> Result<ForwardOut> {
+            self.inner.decode(seq, token)
+        }
+        fn detach(&mut self, seq: u32) -> Result<()> {
+            self.inner.detach(seq)
+        }
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn vocab_bytes(&self) -> Option<&[Vec<u8>]> {
+            self.inner.vocab_bytes()
+        }
+        fn pd_geometry(&self) -> Option<deepinfer_pd::EngineGeometry> {
+            self.inner.pd_geometry()
+        }
+        fn pd_export(&mut self, seq: u32, prompt: &[u32]) -> Result<Option<crate::pd::PdChain>> {
+            self.inner.pd_export(seq, prompt)
+        }
+    }
+
+    /// Polls `cond` until it holds or the 10 s deadline passes.
+    fn wait_for(cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(cond(), "condition not reached within 10 s");
     }
 
     /// Multi-peer routing: concurrent submissions spread across the
@@ -4745,7 +4824,7 @@ mod tests {
         let geometry = crate::pd::snapshot_geometry_of(&cfg);
         let (clients, service_conns) = pd::duplex_pairs(&geometry, 8, 2).unwrap();
         // Keep handle clones: the fleet must be killable from the test.
-        let fleet: Vec<_> = clients.iter().cloned().collect();
+        let fleet: Vec<_> = clients.to_vec();
         let tuning = crate::engine::ServeTuning {
             spec_draft_len: 0,
             spec_adaptive: false,
@@ -4753,10 +4832,15 @@ mod tests {
             sample_vocab_cap: 0,
             spec_greedy: false,
         };
-        // One prefill role drains both links.
+        // One prefill role drains both links, gated so a prefill can
+        // be held mid-flight (the re-route window). Open for phase 1.
+        let gate = Gate::new(true);
         let pp_metrics = metrics::shared();
         let pp = start_pd(
-            CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 31).unwrap()),
+            GatedEngine {
+                inner: CpuTokenEngine::new(DeepSeekModel::random_init(&cfg, 31).unwrap()),
+                gate: gate.clone(),
+            },
             eos,
             SchedulerConfig::default(),
             pp_metrics.clone(),
@@ -4819,10 +4903,13 @@ mod tests {
         assert_eq!(dp_metrics.pd_fallbacks.get(), 0);
         assert_eq!(pp_metrics.pd_submissions.get(), 2, "both peers served one");
 
-        // Re-route: park a request, kill its link before the prefill
-        // side can answer (the idle-fleet cursor puts the first
-        // submission on peer 0 deterministically) — the request must
-        // move to the survivor, not fall back locally.
+        // Re-route, deterministically: close the gate (the prefill
+        // role's engine now blocks mid-prefill), park a request on
+        // peer 0 (the round-robin cursor order after A/B makes that
+        // exact), wait until the prefill side admits it, THEN kill
+        // the link. The parked request must move to the survivor —
+        // not fall back locally — and complete once the gate opens.
+        gate.close();
         let prompt_r: Vec<u32> = (0..22u32).map(|t| (t * 19 + 7) % 97).collect();
         let rr = dp
             .submit(Submit {
@@ -4830,7 +4917,10 @@ mod tests {
                 params: greedy_params(5),
             })
             .unwrap();
+        wait_for(|| pp_metrics.pd_submissions.get() == 3);
         fleet[0].shutdown();
+        wait_for(|| pp_metrics.pd_submissions.get() == 4); // re-routed admission
+        gate.open();
         let tr = collect(rr);
         let direct_r = run_greedy(&mono, prompt_r, 5);
         assert_eq!(tr.0, direct_r, "re-routed stream matches");
@@ -4838,9 +4928,11 @@ mod tests {
         assert_eq!(dp_metrics.pd_transfers.get(), 3);
         assert_eq!(dp_metrics.pd_fallbacks.get(), 0, "no local fallback needed");
 
-        // Kill the LAST link: no peer remains, so the next request
-        // falls back locally (still correct, still available).
+        // Kill the LAST link and wait until the router observes it:
+        // the next request then finds no peer and is served locally
+        // (still correct, still available — a counted fallback).
         fleet[1].shutdown();
+        wait_for(|| fleet.iter().all(|c| !c.alive()));
         let prompt_c: Vec<u32> = (0..20u32).map(|t| (t * 23 + 1) % 97).collect();
         let via_c = run_greedy(&dp, prompt_c.clone(), 5);
         let direct_c = run_greedy(&mono, prompt_c, 5);

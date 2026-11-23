@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Cache key of a tcgen05 tensor-map pair.
-type TmKey = (u64, u64, usize, usize, usize);
+type TmKey = (u64, u64, usize, usize, usize, u8);
 /// The cached (A, B) tensor maps of one GEMM site.
 type TmPair = (TensorMap, TensorMap);
 
@@ -172,9 +172,12 @@ pub struct Kernels {
     /// Tensor maps for the tcgen05 GEMM, keyed by
     /// `(a_ptr, b_ptr, m, n, k)`; bounded, cleared on overflow.
     tm_cache: Mutex<HashMap<TmKey, TmPair>>,
-    /// Whether the tcgen05 kernel's dynamic-smem attribute was already
-    /// raised (per-function, sticky).
+    /// Whether the tcgen05 fp8 kernel's dynamic-smem attribute was
+    /// already raised (per-function, sticky).
     sm100_smem_set: Mutex<bool>,
+    /// Whether the tcgen05 nvfp4 kernel's dynamic-smem attribute was
+    /// already raised (per-function, sticky).
+    sm100_nvfp4_smem_set: Mutex<bool>,
 }
 
 impl std::fmt::Debug for Kernels {
@@ -223,6 +226,7 @@ impl Kernels {
             cache: Mutex::new(HashMap::new()),
             tm_cache: Mutex::new(HashMap::new()),
             sm100_smem_set: Mutex::new(false),
+            sm100_nvfp4_smem_set: Mutex::new(false),
         };
         Ok(k)
     }

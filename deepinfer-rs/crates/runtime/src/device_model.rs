@@ -419,6 +419,10 @@ pub(crate) struct Workspace {
     act_q: Option<Buffer>,
     act_sf: Option<Buffer>,
     act_bf16: Option<Buffer>,
+    // NVFP4 activation staging for the tcgen05 mxf4nvf4 path (e2m1
+    // nibbles + per-16 E4M3 scales — the full 4-bit recipe)
+    act_q4: Option<Buffer>,
+    act_sf4: Option<Buffer>,
     // lightning amax scratch shared by the prefill full-quant
     lightning_bits: Buffer,
     // cross-attention window staging + swa staging
@@ -746,6 +750,21 @@ impl DeviceModel {
         .filter(|&v| v % 128 != 0)
         .max()
         .unwrap_or(0);
+        // The tcgen05 mxf4nvf4 path stages activations at 4 bits
+        // (k % 256 == 0 sites only; the portable weight-only path keeps
+        // f32 activations and needs no staging).
+        let max_k_nvfp4 = [
+            hidden,
+            cfg.q_lora_rank,
+            cfg.n_heads * hd,
+            cfg.o_groups * cfg.o_lora_rank,
+            inter,
+            idx_dim,
+        ]
+        .into_iter()
+        .filter(|&v| v % 256 == 0)
+        .max()
+        .unwrap_or(0);
         let ws = Workspace {
             h: dev.alloc(chunk * hidden * 4)?,
             x: dev.alloc(chunk * hidden * 4)?,
@@ -833,6 +852,12 @@ impl DeviceModel {
                 .transpose()?,
             act_bf16: (prec == Precision::Auto && max_k_bf16 > 0)
                 .then(|| dev.alloc(chunk * max_k_bf16 * 2))
+                .transpose()?,
+            act_q4: (prec == Precision::Nvfp4 && max_k_nvfp4 > 0)
+                .then(|| dev.alloc(chunk * max_k_nvfp4 / 2))
+                .transpose()?,
+            act_sf4: (prec == Precision::Nvfp4 && max_k_nvfp4 > 0)
+                .then(|| dev.alloc(chunk * max_k_nvfp4 / 16))
                 .transpose()?,
             lightning_bits: dev.alloc((max_rows / cfg.dsa.quant_block + 1).max(1) * 4)?,
             cross_stage: dev.alloc(cfg.cross_attn_window.max(1) * kv_bytes)?,
@@ -1252,14 +1277,51 @@ impl DeviceModel {
         let (n, kk) = (w.n(), w.k);
         match w.dtype {
             GemmDType::Nvfp4 => {
+                let q = w
+                    .q
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
+                let sf = w
+                    .sf
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
+                // Blackwell fast path: the 5th-gen tensor cores at the
+                // FULL nvfp4 recipe — the activation quantized to e2m1 +
+                // per-16 E4M3 scales, both operands 4 bits
+                // (tcgen05 mxf4nvf4 scale_vec::4X + TMA + Tensor
+                // Memory). Sticky fallback to the portable weight-only
+                // kernel (f32 activations) on the first rejection.
+                if self.k.tcgen05_available()
+                    && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
+                    && kk % 256 == 0
+                {
+                    let aq4 = self.ws.act_q4.as_ref().ok_or_else(|| {
+                        Error::internal("nvfp4 activation staging missing")
+                    })?;
+                    let asf4 = self.ws.act_sf4.as_ref().ok_or_else(|| {
+                        Error::internal("nvfp4 scale staging missing")
+                    })?;
+                    self.k
+                        .quant_nvfp4_act(a_f32, aq4, asf4, m, kk, &self.stream)?;
+                    match self
+                        .k
+                        .gemm_nvfp4_nt_sm100(aq4, asf4, q, sf, d, m, n, kk, &self.stream)
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
+                                eprintln!(
+                                    "[deepinfer] tcgen05 NVFP4 GEMM rejected ({e}); \
+                                     falling back to the portable kernel (sticky)"
+                                );
+                            }
+                            self.tcgen05_off
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
                 // Weight-only FP4: the activation stays f32, the weight
                 // decodes from nibbles + per-16 E4M3 scales in-kernel.
-                let q =
-                    w.q.as_ref()
-                        .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
-                let sf =
-                    w.sf.as_ref()
-                        .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
                 self.k
                     .gemm_nvfp4_nt(a_f32, q, sf, None, d, m, n, kk, &self.stream)
             }
@@ -4547,6 +4609,65 @@ mod tests {
         dev.read(&d2, &mut g2).unwrap();
         let e = rel_err(&g1, &g2);
         assert!(e < 1e-3, "tcgen05 vs portable rel err {e}");
+        assert!(g2.iter().all(|v| v.is_finite()));
+    }
+
+    /// The tcgen05 NVFP4 GEMM (`mxf4nvf4` scale_vec::4X — both operands
+    /// e2m1 with per-16 E4M3 scales) vs the portable weight-only kernel
+    /// (Blackwell-class CUDA only; skipped elsewhere). The tolerance
+    /// absorbs the activation's 4-bit rounding on top of the
+    /// accumulation-order difference; `golden_run --record/--verify`
+    /// pins the production bound on first hardware contact.
+    #[test]
+    fn tcgen05_nvfp4_gemm_matches_portable() {
+        let Some(dev) = gpu_device() else { return };
+        if dev.backend() != Backend::Cuda {
+            eprintln!("note: non-CUDA device; tcgen05 nvfp4 test skipped");
+            return;
+        }
+        let (maj, _min) = match dev.props().arch {
+            deepinfer_gpu::GpuArch::Sm(ma, mi) => (ma, mi),
+            _ => {
+                eprintln!("note: non-NVIDIA arch; tcgen05 nvfp4 test skipped");
+                return;
+            }
+        };
+        if maj < 10 {
+            eprintln!("note: compute capability < 10.0; tcgen05 nvfp4 test skipped");
+            return;
+        }
+        let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
+        assert!(k.tcgen05_available());
+        let m = 96usize;
+        let n = 512usize;
+        let kk = 512usize; // % 256 == 0
+        let mut rng = deepinfer_core::rng::Philox::new(7, 5);
+        let a: Vec<f32> = (0..m * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        // B: the weight-only layout the sm100 path shares.
+        let (bq, bsf) = deepinfer_fp8::quantize_weight_nvfp4(&b, n, kk).unwrap();
+        let a_b = dev.alloc_from(&a).unwrap();
+        let bq_b = dev.alloc_from(&bq).unwrap();
+        let bsf_b = dev.alloc_from(&bsf).unwrap();
+        // A: device-quantized to the full nvfp4 recipe (the quantizer
+        // under test as well as the GEMM).
+        let aq_b = dev.alloc(m * kk / 2).unwrap();
+        let asf_b = dev.alloc(m * kk / 16).unwrap();
+        let d1 = dev.alloc(m * n * 4).unwrap();
+        let d2 = dev.alloc(m * n * 4).unwrap();
+        let s = dev.stream().unwrap();
+        k.quant_nvfp4_act(&a_b, &aq_b, &asf_b, m, kk, &s).unwrap();
+        k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s)
+            .unwrap();
+        k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
+            .unwrap();
+        s.synchronize().unwrap();
+        let mut g1 = vec![0.0f32; m * n];
+        let mut g2 = vec![0.0f32; m * n];
+        dev.read(&d1, &mut g1).unwrap();
+        dev.read(&d2, &mut g2).unwrap();
+        let e = rel_err(&g1, &g2);
+        assert!(e < 0.2, "tcgen05 nvfp4 vs weight-only rel err {e}");
         assert!(g2.iter().all(|v| v.is_finite()));
     }
 

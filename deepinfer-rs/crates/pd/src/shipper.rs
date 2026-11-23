@@ -153,22 +153,11 @@ fn drain(handle: PdConnHandle, rx: Receiver<ShipItem>) {
     loop {
         let item = match rx.recv() {
             Ok(i) => i,
-            Err(RecvError) => {
-                if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                    eprintln!("PROBE: shipper exiting (senders gone)");
-                }
-                return; // all senders gone
-            }
+            Err(RecvError) => return, // all senders gone
         };
-        if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-            eprintln!("PROBE: shipper item {:?}", std::mem::discriminant(&item));
-        }
         match item {
             ShipItem::Unit { req, index, unit } => {
                 if handle.send_unit(req, index, unit).is_err() {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: shipper unit send failed");
-                    }
                     // Dead link: keep draining (discard) so producers
                     // never wedge; the decode side already fell back.
                 }

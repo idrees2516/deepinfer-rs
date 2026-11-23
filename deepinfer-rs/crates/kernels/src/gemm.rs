@@ -16,6 +16,9 @@ pub(crate) const SM100_BN: usize = 256;
 /// Dynamic shared-memory bytes the tcgen05 kernel requests (SM100_SMEM_BYTES
 /// from kernels/gemm_sm100.cu — the launcher and the kernel must agree).
 pub(crate) const SM100_SMEM_BYTES: u32 = 152_144;
+/// Tile geometry of the tcgen05 nvfp4 kernel (must match
+/// kernels/gemm_sm100.cu).
+pub(crate) const NVF4_SMEM_BYTES: u32 = 165_968;
 /// Upper bound on cached (a, b) tensor-map pairs for the tcgen05 GEMM.
 const SM100_TM_CACHE_CAP: usize = 256;
 
@@ -34,7 +37,10 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
 
 /// Kernel entry points defined in `kernels/gemm_sm100.cu`.
 #[cfg(test)]
-pub(crate) const KERNEL_NAMES_SM100: &[&str] = &["di_gemm_fp8_nt_sm100a_kernel"];
+pub(crate) const KERNEL_NAMES_SM100: &[&str] = &[
+    "di_gemm_fp8_nt_sm100a_kernel",
+    "di_gemm_nvfp4_nt_sm100a_kernel",
+];
 
 /// Kernel entry points defined in `kernels/gemm.cu` under the AMD MFMA
 /// guard (present in the source on every backend; compiled only for
@@ -225,7 +231,7 @@ impl Kernels {
             }
         }
         // Tensor maps (cached; the workspace buffers are stable per site).
-        let key = (a.ptr(), b.ptr(), m, n, k);
+        let key = (a.ptr(), b.ptr(), m, n, k, 0u8);
         let maps = {
             let mut cache = self.tm_cache.lock().expect("tensor-map cache poisoned");
             if !cache.contains_key(&key) {
@@ -265,6 +271,121 @@ impl Kernels {
                 grid,
                 block: (256, 1, 1),
                 shared: SM100_SMEM_BYTES,
+            },
+            &KernelArgs::new()
+                .tensor_map(&maps.0)
+                .tensor_map(&maps.1)
+                .ptr(a_sf)
+                .ptr(b_sf)
+                .ptr(d)
+                .i32(m as i32)
+                .i32(n as i32)
+                .i32(k as i32),
+            stream,
+        )
+    }
+
+    /// Dense NVFP4 NT GEMM on the **5th-generation tensor cores**
+    /// (`tcgen05.mma.kind::mxf4nvf4.scale_vec::4X` + TMA + Tensor
+    /// Memory), for CUDA devices with compute capability >= 10.0
+    /// (`sm_100a` / `sm_103a`) — the P0-4 follow-up: both operands in
+    /// e2m1 with per-16 E4M3 scales (the full NVFP4 recipe, ~2x the
+    /// fp8 tensor-core rate at half the operand bytes).
+    ///
+    /// Numerics contract: the A side is the
+    /// [`crate::elementwise::Kernels::quant_nvfp4_act`] output, the B
+    /// side is `deepinfer_fp8::quantize_weight_nvfp4`'s payload; the
+    /// result matches the portable weight-only kernel up to
+    /// accumulation order AND the activation's 4-bit rounding
+    /// (tolerance goldens, the tcgen05-vs-portable class). Requires
+    /// `k % 256 == 0` (one 256-element k-block per stage); other
+    /// shapes keep [`Kernels::gemm_nvfp4_nt`].
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the module is unavailable
+    /// (non-Blackwell or non-CUDA device) or shapes violate the
+    /// contract; [`Error::Internal`] on driver/JIT failures.
+    pub fn gemm_nvfp4_nt_sm100(
+        &self,
+        a_q: &Buffer,
+        a_sf: &Buffer,
+        b_q: &Buffer,
+        b_sf: &Buffer,
+        d: &Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        ensure!(
+            self.tcgen05_available(),
+            InvalidArgument,
+            "tcgen05 NVFP4 GEMM unavailable (needs CUDA cc >= 10.0)"
+        );
+        ensure!(
+            m > 0 && n > 0 && k > 0,
+            InvalidArgument,
+            "gemm needs m/n/k > 0"
+        );
+        ensure!(
+            k % 256 == 0,
+            InvalidArgument,
+            "nvfp4 tcgen05 gemm requires k % 256 == 0 (got {k})"
+        );
+        let f = self.f("di_gemm_nvfp4_nt_sm100a_kernel")?;
+        {
+            let mut set = self
+                .sm100_nvfp4_smem_set
+                .lock()
+                .expect("sm100 nvfp4 smem flag poisoned");
+            if !*set {
+                f.set_max_dynamic_smem(self.device(), NVF4_SMEM_BYTES)?;
+                *set = true;
+            }
+        }
+        // Packed-operand tensor maps: the inner extent is k/2 BYTES
+        // (two e2m1 nibbles each); the 128 B swizzle atoms and box
+        // shapes are the fp8 path's.
+        let key = (a_q.ptr(), b_q.ptr(), m, n, k, 1u8);
+        let maps = {
+            let mut cache = self.tm_cache.lock().expect("tensor-map cache poisoned");
+            if !cache.contains_key(&key) {
+                if cache.len() >= SM100_TM_CACHE_CAP {
+                    cache.clear();
+                }
+                let ta = self.device().encode_tensor_map_2d(
+                    a_q,
+                    TmDType::U8,
+                    k / 2,
+                    m,
+                    128,
+                    SM100_BM,
+                    TmSw::Sw128,
+                )?;
+                let tb = self.device().encode_tensor_map_2d(
+                    b_q,
+                    TmDType::U8,
+                    k / 2,
+                    n,
+                    128,
+                    SM100_BN,
+                    TmSw::Sw128,
+                )?;
+                cache.insert(key, (ta, tb));
+            }
+            *cache.get(&key).expect("just inserted")
+        };
+        let grid = (
+            (n as u64).div_ceil(SM100_BN as u64) as u32,
+            (m as u64).div_ceil(SM100_BM as u64) as u32,
+            1,
+        );
+        f.launch(
+            self.device(),
+            Launch {
+                grid,
+                block: (256, 1, 1),
+                shared: NVF4_SMEM_BYTES,
             },
             &KernelArgs::new()
                 .tensor_map(&maps.0)

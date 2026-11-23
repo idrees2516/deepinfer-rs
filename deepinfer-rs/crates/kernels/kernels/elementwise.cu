@@ -119,6 +119,50 @@ di_quant_per_token_group_kernel(const float* __restrict__ x,
     if (di_lane_id() == 0) sf[(u64)r * groups_per_row + g] = sfb;
 }
 
+// NVFP4 activation quantization (the tcgen05 mxf4nvf4 A side, matching
+// `deepinfer_fp8::quantize_weight_nvfp4`'s weight policy): one warp per
+// (row, 16-element group),
+//   sf  = e4m3_rne(clamp(amax/6, 2^-9, 448))  (zero group -> 2^-9)
+//   q   = e2m1_rne(sanitize(v)/sf)            (packed nibbles, even dim LOW)
+// Outputs: q [rows, cols/2] u8, sf [rows, cols/16] u8 — the exact layout
+// `di_gemm_nvfp4_nt_sm100a_kernel`'s scale loader consumes.
+extern "C" __global__ void __launch_bounds__(256)
+di_quant_nvfp4_act_kernel(const float* __restrict__ x,
+                          u8* __restrict__ q,
+                          u8* __restrict__ sf,
+                          int rows, int cols) {
+    int warps_per_block = (int)(blockDim.x / DI_WARP);
+    int gw = blockIdx.x * warps_per_block + di_warp_id();
+    int groups = cols >> 4;
+    int total = rows * groups;
+    if (gw >= total) return;
+    int r = gw / groups;
+    int g = gw - r * groups;
+    const float* xs = x + (u64)r * cols + (u64)g * 16;
+    // Lanes 0..15 own one element each (sign kept — the e2m1 codec folds
+    // it into the nibble); the rest idle through the warp ops.
+    float v = 0.0f;
+    if (di_lane_id() < 16) {
+        v = xs[di_lane_id()];
+        if (isnan(v)) v = 0.0f;
+    }
+    float amax = di_warp_reduce_max(fabsf(v));
+    float scale = (amax > 0.0f)
+        ? fminf(fmaxf(amax / 6.0f, 0.001953125f), 448.0f)
+        : 0.001953125f;
+    u8 sfb = di_f32_to_e4m3(scale, true);
+    if (di_lane_id() == 0) sf[(u64)r * groups + g] = sfb;
+    float sc = di_e4m3_to_f32(sfb);
+    u8 nib = (di_lane_id() < 16) ? di_f32_to_e2m1(v / sc) : (u8)0;
+    // Pack nibble pairs (even dim = LOW): byte j of the group comes from
+    // lanes 2j (low) and 2j+1 (high).
+    if (di_lane_id() < 8) {
+        int j = di_lane_id();
+        u8 hi = __shfl_sync(0xffffffffu, nib, 2 * j + 1);
+        q[(u64)r * (cols >> 1) + (u64)g * 8 + j] = (u8)(nib | (hi << 4));
+    }
+}
+
 // FlashMLA V4.1 FP8 KV-cache row encode: 512 f32 dims -> 528 bytes
 // (512 e4m3 values then 16 ue8m0 scales, one per 32 consecutive dims).
 extern "C" __global__ void __launch_bounds__(64)

@@ -62,7 +62,7 @@ FlashMemory/LSA report sketches a *neural memory indexer* beyond DSA
 | Attention kernels | FlashInfer/FA4 | FlashInfer/FA4/TRT | cp.async 3-stage pipelined KV walk (bit-identical) + vectorized DSA scores | parity → P1-8 **done** |
 | MoE comms | DeepEP v2, Mooncake EP | DeepEP v2, MegaMoE, wide-EP + EPLB | symmetric-buffer LL EP + **fused heap-resident masked GEMM + completion-table combine + EPLB routing** | parity → P1-9 **done** |
 | Hierarchical KV (host/SSD tier) | LMCache/Mooncake connectors | HiCache L2/L3 native | none | gap → P1-6 |
-| P/D disaggregation | NIXL/Mooncake | NIXL, on-the-fly role switch | **`deepinfer-pd` protocol + prefill/decode roles with local fallback** (see docs/PD.md) | parity (v1: transfer-at-completion; streaming is the follow-up) |
+| P/D disaggregation | NIXL/Mooncake | NIXL, on-the-fly role switch | **`deepinfer-pd` + roles + on-the-fly streaming (per-connection shippers) + multi-peer routing with re-route** (see docs/PD.md) | parity (GPUDirect-class transport is the remaining gap) |
 | LoRA | yes | on quantized MoE (FP8/NVFP4) | none | P2 |
 | Batch invariance | (deterministic modes) | DeepEP-v2 BF16 batch-invariant | deterministic by construction (fixed trees/launches) | document + pin → P2 |
 | Structured output | xgrammar | xgrammar + others | EBNF→DFA, byte-safe, in-house | parity |
@@ -329,9 +329,14 @@ second stream; keep the deterministic weight-hash check at the end.
   failure path, prefill-role export through the normal
   continuous-batching loop (`StopReason::Transferred`), CPU-snapshot
   and GPU-paged-block units (the L2-blob layout), transferred anchors
-  feeding sampling and DSpark. Remaining follow-ups: on-the-fly
-  streaming (units as chunks complete), multi-peer routing, and a
-  GPUDirect-class transport behind the `PdStream` split seam.
+  feeding sampling and DSpark. **Follow-ups landed (Nov 2026, second
+  batch)**: on-the-fly streaming (per-connection `PdShipper` drain
+  threads; the engine's chunk hook ships blocks as they finalize, and
+  a block-by-block stream is byte-identical to a whole-prompt export)
+  and multi-peer routing (least-loaded + round-robin fleet,
+  re-route-on-failure before any local fallback, `--pd-peers`).
+  Remaining: a GPUDirect-class transport behind the `PdStream` split
+  seam (the shipper's drain thread is the replacement point).
 - **P2-12 DeepSeek-V4 LSA / neural memory indexer** (FlashMemory
   report): a new model family beyond DSA — needs published kernels;
   track FlashMLA releases.
@@ -419,6 +424,10 @@ Everything in the P0/P1 plan above is now implemented:
 | P1-9 EP fusion + EPLB feedback | done | heap-resident masked workspace, completion table, `ep_routing` (this batch) |
 | P1-10 parallel loader | done | `parallel_map` decode |
 | P2-11 P/D disaggregation | done | `crates/pd`, `runtime::pd_wire`, `serve_pd_export/import`, server roles (this batch) |
+| P2-11a on-the-fly streaming | done | `PdShipper`, `serve_pd_export_from`, the engine chunk hook, `pd_stream_units` (second batch) |
+| P2-11b multi-peer routing | done | `PdStartup.clients`, least-loaded + re-route, `--pd-peers`, `pd_reroutes` (second batch) |
+| tcgen05 NVFP4 (mxf4nvf4 4X) | done, hardware-gated | `di_gemm_nvfp4_nt_sm100a_kernel`, `di_quant_nvfp4_act_kernel`, dense-GEMM dispatch (second batch) |
+| DSA mma-fragment logits | done, opt-in | `di_serve_thunder_logits_mma_kernel` + vec `tail_only` companion, `DEEPINFER_SERVE_MMA=1` (second batch) |
 
 Also landed with this batch: the **offline CUDA compile gate**
 (`scripts/check-cuda.py`: NVRTC + ptxas over sm_80/90/100/100a/103a — it
@@ -429,7 +438,100 @@ translation unit, and the AMD block-size mismatch in the serve attention
 launchers).
 
 Remaining watch items: P2-12 DeepSeek-V4 LSA, P2-13 multi-LoRA,
-P2-15 batch-invariance golden pin, and the tcgen05 `mxf4nvf4` NVFP4
-variant. The mma-fragment MQA-logits form of the DSA dots (the DeepGEMM
-structure) remains the follow-up to the vec family — needs
-on-hardware bring-up.
+P2-15 batch-invariance golden pin. The tcgen05 `mxf4nvf4` NVFP4
+variant and the mma-fragment MQA-logits DSA dots landed in the second
+batch (compile-gated; both need on-hardware goldens — see N1 below).
+
+---
+
+## 7. Next implementation plan (Nov 22, 2026)
+
+The P0/P1 plan is exhausted and the P2-11 follow-ups landed; what
+remains splits into an on-hardware bring-up tier and a feature tier,
+ordered by unlock value:
+
+### N1 — On-hardware bring-up battery (gates everything below)
+
+Three kernel families are compile-gated but numerically unproven on
+silicon: the tcgen05 fp8 GEMM (first-contact done? no — same boat),
+the **tcgen05 NVFP4 GEMM** (`mxf4nvf4` scale layout is the risk —
+the 4-byte-per-word TMEM packing and the 12-UTCCP issue order), the
+**DSA mma-fragment logits** (fragment math + the block-diagonal B),
+and the megakernel phase 1. One `golden_run --record` /
+`--verify` session on a GB300/B300 (or sm_100a A100-successor board)
+pins all the tolerance bands and either promotes
+`DEEPINFER_SERVE_MMA` to default-on or sends it back to the drawing
+board. Everything else in this list is CPU-testable and lands
+regardless; N1 only gates *defaults*.
+
+**Edit**: none — run `cargo run --release -p deepinfer-runtime
+--example golden_run -- --record golden.json` on hardware, inspect
+the `serve_mma_vs_vec`, `tcgen05_nvfp4_gemm_matches_portable`,
+`serve_megakernel_vs_unfused` entries, tighten the bands, flip the
+defaults.
+
+### N2 — Grouped-MoE NVFP4 on tcgen05 (the big FLOPs win)
+
+The dense-GEMM dispatch runs the full NVFP4 recipe; the **grouped**
+(routed-expert) call sites still decode weights nibble-by-nibble in
+the portable kernel. Routed experts dominate decode FLOPs, so this is
+where the 2x actually collects. The masked-m layout already matches
+`gemm_grouped_masked_nt`; the work is per-tile tensor maps over the
+symmetric-heap workspace and the same `di_quant_nvfp4_act_kernel`
+staging per expert group.
+
+**Edit**: `crates/kernels/src/gemm.rs` (`gemm_grouped_masked_nt_sm100`
+or an sm100 arm inside the existing launcher),
+`crates/runtime/src/device_model.rs` (the `GemmDType::Nvfp4` arms of
+the grouped paths, `moe_aq4`/`moe_asf4` workspace buffers).
+
+### N3 — GPUDirect-class P/D transport
+
+The shipper's drain thread writes frames to a socket; on an NVL72 the
+same FIFO can feed a peer-heap `cudaMemcpyPeer` / NVSHMEM-style put
+of the pool bytes (the `peer_ll` crate already owns symmetric-heap
+plumbing). The protocol, roles, shippers and routing stay untouched —
+only the carrier changes behind the `PdStream` split.
+
+**Edit**: `crates/pd/src/transport.rs` (a `PdAddr::Peer` carrier or a
+shipper-side transport trait), `crates/kernels/src/peer_ll.rs`
+(reuse), `crates/server/src/pd.rs` (address parsing).
+
+### N4 — Multi-LoRA (P2-13, now the biggest SGLang feature gap)
+
+SGLang serves LoRA on FP8/NVFP4 MoE; we have none. The zero-dep shape:
+per-adapter `A [r, k]`/`B [n, r]` pairs in bf16, applied at the
+attention projections and (optionally) the routed experts' down
+projections, batched by adapter id at the GEMM dispatch — the
+`GemmDType` machinery extends to a fused `x += B_i(A_i x)` epilogue
+kernel; admission carries the adapter name; the paged KV and prefix
+cache are adapter-agnostic (LoRA touches no KV).
+
+**Edit**: `crates/kernels/kernels/gemm.cu` (+ a fused lora-apply
+kernel), `crates/runtime` (adapter registry + loader),
+`crates/server` (`lora` field on requests, admission routing).
+
+### N5 — Batch-invariance golden pin (P2-15; cheap, do it with N1)
+
+One golden_run entry running the same prompt at batch sizes {1, 2, 8}
+and asserting bit-equality of the per-request token streams — we are
+deterministic by construction; the check turns that into a marketed
+contract (FlashInfer v0.7.4's headline feature, SGLang's Miles/RL
+requirement).
+
+**Edit**: `crates/runtime/examples/golden_run.rs` (one entry).
+
+### N6 — DSA conv-branch fragments + dot_scores bf16 mma
+
+The mma-fragment treatment (now proven for the thunder branch) extends
+to the conv branch's f32 feature dots (`di_serve_dot_scores_vec_kernel`
+→ `mma.m16n8k16.bf16` with on-the-fly bf16 conversion) — same launcher
+pattern, same tail-split, same golden entry shape.
+
+**Edit**: `crates/kernels/kernels/serve.cu`, `crates/kernels/src/serve.rs`.
+
+### Watch list (unchanged)
+
+P2-12 DeepSeek-V4 LSA / neural memory indexer (needs published
+kernels), the JIL security note (no length prediction anywhere), and
+the gRPC question (deferred behind the zero-dependency rule).

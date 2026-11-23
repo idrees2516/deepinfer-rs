@@ -119,6 +119,8 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_serve_thunder_logits_vec_kernel",
     "di_serve_dot_scores_vec_kernel",
     "di_mega_self_block_kernel",
+    // P1-8 follow-up: the mma-fragment MQA-logits form (opt-in).
+    "di_serve_thunder_logits_mma_kernel",
 ];
 
 impl Kernels {
@@ -134,6 +136,16 @@ impl Kernels {
     /// family); `DEEPINFER_SERVE_VEC=0` forces the scalar kernels.
     pub fn serve_vec_enabled(&self) -> bool {
         std::env::var("DEEPINFER_SERVE_VEC").ok().as_deref() != Some("0")
+    }
+
+    /// Whether the mma-fragment MQA-logits kernel (the DeepGEMM
+    /// structure; P1-8 follow-up) is used for the DSA thunder scores.
+    /// Opt-in behind `DEEPINFER_SERVE_MMA=1` until the first
+    /// on-hardware golden validation (the AMD MFMA precedent); the vec
+    /// family stays the default. Requires `ihd % 32 == 0` at the call
+    /// site (the launcher falls back to vec otherwise).
+    pub fn serve_mma_enabled(&self) -> bool {
+        std::env::var("DEEPINFER_SERVE_MMA").ok().as_deref() == Some("1")
     }
 
     /// Expand the host cells `{active, pos, len, sq, sqnb}` `[B, 5]` i32
@@ -433,6 +445,89 @@ impl Kernels {
         b: usize,
         stream: &Stream,
     ) -> Result<()> {
+        // mma-fragment path (opt-in): the tensor-core tiles own the
+        // lightning-quantized key prefix; the vec companion covers the
+        // f32 tail rows (tail_only = 1). The e4m3 mma needs sm_89+
+        // (the kernel carries a scalar fallback body for older
+        // targets; the launcher never routes there).
+        let sm89_plus = matches!(
+            self.device().props().arch,
+            deepinfer_gpu::GpuArch::Sm(maj, min)
+                if maj > 8 || (maj == 8 && min >= 9)
+        );
+        if self.serve_mma_enabled() && ihd % 32 == 0 && self.serve_vec_enabled() && sm89_plus {
+            let warps = 8u32; // ATT_WARPS
+            let hblocks = nh.div_ceil(8) as u32;
+            let jblocks = max_cols.div_ceil(16) as u32; // upper bound of the
+            // quantized prefix (the kernel clips to knb * qb itself)
+            let tiles = jblocks * hblocks;
+            let grid_x = tiles.div_ceil(warps).max(1);
+            let fm = self.f("di_serve_thunder_logits_mma_kernel")?;
+            fm.launch(
+                self.device(),
+                Launch {
+                    grid: (grid_x, (b * sq) as u32, 1),
+                    block: (warps * self.warp_size(), 1, 1),
+                    shared: ((nh * ihd + nh).max(4)) as u32,
+                },
+                &KernelArgs::new()
+                    .ptr(q_f32)
+                    .ptr(q_u8)
+                    .ptr(q_sf)
+                    .ptr(k_u8_pool)
+                    .ptr(tbl_ptrs)
+                    .ptr(sf_ptrs)
+                    .ptr(cells)
+                    .ptr(w)
+                    .ptr(scores)
+                    .i32(nh as i32)
+                    .i32(ihd as i32)
+                    .i32(qb as i32)
+                    .i32(q_nblocks as i32)
+                    .i32(max_cols as i32)
+                    .i32(sq as i32)
+                    .i32(b as i32),
+                stream,
+            )?;
+            // Tail rows: from the last complete quant block (the kernel
+            // reads knb from the cells; a fully-quantized cache makes
+            // this a no-op launch).
+            let f = self.f("di_serve_thunder_logits_vec_kernel")?;
+            let grid_x = self
+                .device()
+                .props()
+                .sm_count
+                .max(warps)
+                .min((b * sq).max(1) as u32 * 64);
+            return f.launch(
+                self.device(),
+                Launch {
+                    grid: (grid_x, (b * sq) as u32, 1),
+                    block: (warps * self.warp_size(), 1, 1),
+                    shared: ((nh * ihd * 4).max(4)) as u32,
+                },
+                &KernelArgs::new()
+                    .ptr(q_f32)
+                    .ptr(q_u8)
+                    .ptr(q_sf)
+                    .ptr(k_norm_pool)
+                    .ptr(k_u8_pool)
+                    .ptr(tbl_ptrs)
+                    .ptr(sf_ptrs)
+                    .ptr(cells)
+                    .ptr(w)
+                    .ptr(scores)
+                    .i32(nh as i32)
+                    .i32(ihd as i32)
+                    .i32(qb as i32)
+                    .i32(q_nblocks as i32)
+                    .i32(max_cols as i32)
+                    .i32(sq as i32)
+                    .i32(b as i32)
+                    .i32(1), // tail_only
+                stream,
+            );
+        }
         if self.serve_vec_enabled() {
             // One warp per key row: packed u32 e4m3 loads + float4 f32 loads
             // (fully coalesced), fixed warp-tree reduction order.
@@ -468,7 +563,8 @@ impl Kernels {
                     .i32(q_nblocks as i32)
                     .i32(max_cols as i32)
                     .i32(sq as i32)
-                    .i32(b as i32),
+                    .i32(b as i32)
+                    .i32(0), // tail_only
                 stream,
             );
         }

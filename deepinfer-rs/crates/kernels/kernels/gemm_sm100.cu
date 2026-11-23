@@ -405,4 +405,298 @@ di_gemm_fp8_nt_sm100a_kernel(const __grid_constant__ CUTensorMap tmap_a,
     if (warp == 1) tmem_dealloc(tmem_base, SM100_TMEM_COLS);
 }
 
+// ---------------------------------------------------------------------------
+// NVFP4 dense NT GEMM (P0-4 follow-up): tcgen05 kind::mxf4nvf4 with
+// .scale_vec::4X (block16) — E2M1 operands x UE4M3 per-16 scales.
+//
+// Semantics: D [M, N] f32 = A [M, K] e2m1 (packed nibbles, even-low) @
+// B [N, K] e2m1^T with per-(row, 16-element-group) E4M3 scale factors
+// on both sides — exactly `deepinfer_fp8::quantize_weight_nvfp4`'s
+// weight layout and the matching activation quantizer's
+// (`di_quant_nvfp4_act_kernel`). Requires K % 256 == 0 (one 256-element
+// k-block = 128 B swizzled rows per stage).
+//
+// Hardware mapping (PTX ISA "block16 / scale_vec::4X" + CUTLASS
+// MXF4NVF4Op, cross-checked against the colfax blockscaling tutorial):
+//   * Operands: two e2m1 values per byte (the mxf4nvf4 perk — no
+//     16-byte padding, half the SMEM of the f8f6f4 path). The
+//     [BM, 256] tile is 128 B per row, so the SAME SWIZZLE_128B atoms
+//     and the SAME smem descriptor builder as the fp8 kernel apply;
+//     each tcgen05.mma consumes K = 64 elements = 32 B, four per
+//     k-block, selected by advancing the descriptor 32 B at a time.
+//   * Scale factors: 4X means four 8-bit scales per 64-element atom
+//     row live in the FOUR BYTES of one 32-bit TMEM word (byte q
+//     covers k-elements [16q, 16q+16)); SFA_ID = SFB_ID = 0 (the only
+//     legal value at 4X). Per k-block: SFA occupies 16 TMEM columns
+//     (128 rows / 32 lanes x 4 atoms), SFB 32 (256 rows), staged per
+//     pipeline stage like the fp8 path — 400 TMEM columns total.
+//   * The SF loader warp builds the same [32 lanes][4 words] 512 B
+//     UTCCP blocks as the fp8 path, except each word packs FOUR
+//     DISTINCT scale bytes (the row's four 16-groups inside the atom)
+//     instead of one replicated byte: word(l, q) at lane*16 + q*4,
+//     one block per (atom, 128-row group), twelve `tcgen05.cp.
+//     32x128b.warpx4` issues per k-block.
+//
+// Tile: BLOCK_M=128, BLOCK_N=256, BLOCK_K=256 elements, STAGES=3;
+// SMEM ~162 KiB (opt-in via cuFuncSetAttribute). Grid
+// (ceil(N/256), ceil(M/128)); block = 256 threads; warp roles and the
+// epilogue identical to the fp8 kernel (Layout D).
+//
+// Determinism: fixed grids / issue order / TMEM lane map —
+// bit-identical across runs; tolerance-goldens vs the portable
+// nvfp4 kernel and the CPU reference (different accumulation order).
+// ---------------------------------------------------------------------------
+
+#define NVF4_BM 128
+#define NVF4_BN 256
+#define NVF4_BK_BYTES 128          // 256 e2m1 elements per row per stage
+#define NVF4_UMMA_K 64             // e2m1 elements per tcgen05.mma (32 B)
+#define NVF4_ATOMS 4               // MMAs per k-block (BK / UMMA_K)
+#define NVF4_STAGES 3
+#define NVF4_THREADS 256
+
+// TMEM column layout (32-bit columns; 400 used, a multiple of 32).
+#define NVF4_TMEM_COLS 400
+#define NVF4_TMEM_ACC 0            // [0, 256)
+#define NVF4_TMEM_SFA 256          // 16 * STAGES
+#define NVF4_TMEM_SFB 304          // 32 * STAGES
+
+// Shared-memory layout (bytes, from the dynamic smem base).
+#define NVF4_A_OFF 0
+#define NVF4_B_OFF (NVF4_A_OFF + NVF4_STAGES * NVF4_BM * NVF4_BK_BYTES)
+#define NVF4_SFA_OFF (NVF4_B_OFF + NVF4_STAGES * NVF4_BN * NVF4_BK_BYTES)
+#define NVF4_SFB_OFF (NVF4_SFA_OFF + NVF4_STAGES * 4 * 512)
+#define NVF4_BAR_OFF (NVF4_SFB_OFF + NVF4_STAGES * 4 * 1024)
+#define NVF4_TMEMCELL_OFF (NVF4_BAR_OFF + 10 * 8)
+#define NVF4_SMEM_BYTES ((NVF4_TMEMCELL_OFF + 15) & ~15)
+
+// TMA bytes per stage (A + B tiles).
+#define NVF4_TMA_BYTES ((NVF4_BM + NVF4_BN) * NVF4_BK_BYTES)
+
+// Instruction descriptor for kind::mxf4nvf4 at scale_vec::4X: e2m1 x
+// e2m1 -> f32, K-major A and B, UE4M3 scale format, M = 128, N = 256.
+// SFA_ID / SFB_ID stay 0 — 4X has no sub-column selection (the whole
+// 32-bit scale word is consumed, one byte per 16-element group).
+__device__ __forceinline__ unsigned make_idesc_nvfp4() {
+    return (0u << 2)                    // dense
+         | (0u << 4)                    // Matrix B Scale Factor ID = 0
+         | (0u << 7)                    // a_format = E2M1
+         | (0u << 10)                   // b_format = E2M1
+         | (0u << 13) | (0u << 14)      // no negate
+         | (0u << 15) | (0u << 16)      // K-major A and B
+         | ((NVF4_BN >> 3) << 17)       // n_dim
+         | (0u << 23)                   // scale format = UE4M3
+         | ((NVF4_BM >> 4) << 24)       // m_dim
+         | (0u << 29)                   // Matrix A Scale Factor ID = 0
+         | (0u << 31);                  // dense K
+}
+
+// tcgen05.mma kind::mxf4nvf4 block16 (== scale_vec::4X), single-thread
+// issue; the scale operands are TMEM base addresses of this atom's
+// 4 (A) / 8 (B) columns.
+__device__ __forceinline__ void mma_mxf4nvf4_4x(unsigned d_tmem,
+                                                unsigned long long a_desc,
+                                                unsigned long long b_desc,
+                                                unsigned idesc,
+                                                unsigned tmem_sfa,
+                                                unsigned tmem_sfb,
+                                                unsigned accumulate) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X"
+        " [%0], %1, %2, %3, [%5], [%6], p; \n\t"
+        "}"
+        :: "r"(d_tmem), "l"(a_desc), "l"(b_desc), "r"(idesc), "r"(accumulate),
+           "r"(tmem_sfa), "r"(tmem_sfb));
+}
+
+extern "C" __global__ void __launch_bounds__(NVF4_THREADS)
+di_gemm_nvfp4_nt_sm100a_kernel(const __grid_constant__ CUTensorMap tmap_a,
+                               const __grid_constant__ CUTensorMap tmap_b,
+                               const unsigned char* __restrict__ a_sf,
+                               const unsigned char* __restrict__ b_sf,
+                               float* __restrict__ d,
+                               int M, int N, int K) {
+    extern __shared__ __align__(1024) unsigned char smem_raw[];
+    const unsigned smem = smem_u32(smem_raw);
+    const unsigned bar_full0 = smem + NVF4_BAR_OFF;          // [3] A/B TMA
+    const unsigned bar_sffull0 = bar_full0 + 3 * 8;           // [3] SF smem
+    const unsigned bar_empty0 = bar_sffull0 + 3 * 8;          // [3] stage retire
+    const unsigned bar_tmem = bar_empty0 + 3 * 8;             // [1] accumulator
+    const unsigned tmem_cell = smem + NVF4_TMEMCELL_OFF;
+
+    const int m0 = (int)blockIdx.y * NVF4_BM;
+    const int n0 = (int)blockIdx.x * NVF4_BN;
+    const int kb_blocks = K >> 8;               // 256-element k blocks
+    const int sf_stride = K >> 4;               // 16-element scale groups/row
+    const unsigned warp = (int)(threadIdx.x >> 5);
+    const unsigned lane = (int)(threadIdx.x & 31);
+
+    // ---- setup: barriers, tensor memory ----
+    if (warp == 0 && lane == 0) {
+        for (int s = 0; s < NVF4_STAGES; ++s) {
+            mbar_init(bar_full0 + s * 8, 1);       // TMA thread arrives+expect
+            mbar_init(bar_sffull0 + s * 8, 32);    // SF loader warp arrives
+            mbar_init(bar_empty0 + s * 8, 1);      // tcgen05.commit arrives
+        }
+        mbar_init(bar_tmem, 1);                     // final commit arrives
+        fence_mbarrier_init();
+    } else if (warp == 1) {
+        tmem_alloc(tmem_cell, NVF4_TMEM_COLS);
+    }
+    __syncthreads();
+    const unsigned tmem_base = *(volatile unsigned*)(
+        (const unsigned char*)smem_raw + NVF4_TMEMCELL_OFF);
+
+    // ---- warp 0: TMA producer (128 B-swizzled rows of packed nibbles) ----
+    if (warp == 0) {
+        if (lane == 0) {
+            for (int i = 0; i < kb_blocks; ++i) {
+                const int s = i % NVF4_STAGES;
+                const unsigned round = (unsigned)(i / NVF4_STAGES);
+                mbar_wait(bar_empty0 + s * 8, (round & 1u) ^ 1u);
+                const unsigned a_dst = smem + NVF4_A_OFF + s * (NVF4_BM * NVF4_BK_BYTES);
+                const unsigned b_dst = smem + NVF4_B_OFF + s * (NVF4_BN * NVF4_BK_BYTES);
+                // Coordinates: inner (packed bytes = elements/2) first.
+                tma_2d_copy(a_dst, &tmap_a, i * NVF4_BK_BYTES, m0, bar_full0 + s * 8);
+                tma_2d_copy(b_dst, &tmap_b, i * NVF4_BK_BYTES, n0, bar_full0 + s * 8);
+                mbar_arrive_expect_tx(bar_full0 + s * 8, NVF4_TMA_BYTES);
+            }
+        }
+    }
+    // ---- warp 1: MMA issue ----
+    else if (warp == 1) {
+        for (int i = 0; i < kb_blocks; ++i) {
+            const int s = i % NVF4_STAGES;
+            const unsigned round = (unsigned)(i / NVF4_STAGES);
+            const unsigned parity = round & 1u;
+            mbar_wait(bar_full0 + s * 8, parity);
+            mbar_wait(bar_sffull0 + s * 8, parity);
+            // The stage-s TMEM scale columns are read by round r-1's MMAs;
+            // wait for them to retire before overwriting (round 0 passes).
+            mbar_wait(bar_empty0 + s * 8, parity ^ 1u);
+            tcgen05_after_thread_sync();
+            if (lane == 0) {
+                // Scale factors -> TMEM. Per atom: SFA is one 512 B UTCCP
+                // block (4 columns), SFB two (8 columns).
+                #pragma unroll
+                for (int a = 0; a < NVF4_ATOMS; ++a) {
+                    utccp_sf(make_sf_desc(smem + NVF4_SFA_OFF + s * 2048 + a * 512),
+                             tmem_base + NVF4_TMEM_SFA + 16 * s + 4 * a);
+                    utccp_sf(make_sf_desc(smem + NVF4_SFB_OFF + s * 4096 + a * 1024),
+                             tmem_base + NVF4_TMEM_SFB + 32 * s + 8 * a);
+                    utccp_sf(make_sf_desc(smem + NVF4_SFB_OFF + s * 4096 + a * 1024 + 512),
+                             tmem_base + NVF4_TMEM_SFB + 32 * s + 8 * a + 4);
+                }
+                // 4 MMAs of K = 64 elements (32 B) over the k-block.
+                const unsigned a_base = smem + NVF4_A_OFF + s * (NVF4_BM * NVF4_BK_BYTES);
+                const unsigned b_base = smem + NVF4_B_OFF + s * (NVF4_BN * NVF4_BK_BYTES);
+                #pragma unroll
+                for (int kk = 0; kk < NVF4_ATOMS; ++kk) {
+                    const unsigned off = kk * (NVF4_UMMA_K >> 1); // bytes
+                    mma_mxf4nvf4_4x(
+                        tmem_base + NVF4_TMEM_ACC,
+                        make_smem_desc_128b(a_base + off),
+                        make_smem_desc_128b(b_base + off),
+                        make_idesc_nvfp4(),
+                        tmem_base + NVF4_TMEM_SFA + 16 * s + 4 * kk,
+                        tmem_base + NVF4_TMEM_SFB + 32 * s + 8 * kk,
+                        (i > 0) ? 1u : 0u);
+                }
+                umma_commit(bar_empty0 + s * 8);
+                if (i == kb_blocks - 1) umma_commit(bar_tmem);
+            }
+            __syncwarp();
+        }
+    }
+    // ---- warp 2: scale loader (four distinct E4M3 bytes per word) ----
+    else if (warp == 2) {
+        for (int i = 0; i < kb_blocks; ++i) {
+            const int s = i % NVF4_STAGES;
+            const unsigned round = (unsigned)(i / NVF4_STAGES);
+            // SF smem of stage s reusable (round 0 passes).
+            mbar_wait(bar_empty0 + s * 8, (round & 1u) ^ 1u);
+            const int g0 = i * 16; // first 16-element group of this k-block
+            // SFA: per atom a, word(l, q) at a*512 + l*16 + q*4 holds the
+            // four group scales of row q*32 + l inside the atom.
+            unsigned* sfa = (unsigned*)(smem_raw + NVF4_SFA_OFF + s * 2048);
+            #pragma unroll
+            for (int a = 0; a < NVF4_ATOMS; ++a) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int m = q * 32 + (int)lane;
+                    unsigned w = 0u;
+                    if (m < M) {
+                        const u8* row = a_sf + (u64)m * sf_stride + g0 + a * 4;
+                        w = (unsigned)row[0]
+                          | ((unsigned)row[1] << 8)
+                          | ((unsigned)row[2] << 16)
+                          | ((unsigned)row[3] << 24);
+                    }
+                    sfa[a * 128 + lane * 4 + q] = w;
+                }
+            }
+            // SFB: per atom a, two 512 B halves (128-row groups).
+            unsigned* sfb = (unsigned*)(smem_raw + NVF4_SFB_OFF + s * 4096);
+            #pragma unroll
+            for (int a = 0; a < NVF4_ATOMS; ++a) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int n = h * 128 + q * 32 + (int)lane;
+                        unsigned w = 0u;
+                        if (n < N) {
+                            const u8* row = b_sf + (u64)n * sf_stride + g0 + a * 4;
+                            w = (unsigned)row[0]
+                              | ((unsigned)row[1] << 8)
+                              | ((unsigned)row[2] << 16)
+                              | ((unsigned)row[3] << 24);
+                        }
+                        sfb[a * 256 + h * 128 + lane * 4 + q] = w;
+                    }
+                }
+            }
+            __syncwarp();
+            fence_view_async_shared();
+            mbar_arrive(bar_sffull0 + s * 8);
+        }
+    }
+    // ---- warps 3..6: epilogue (Layout D; identical to the fp8 path) ----
+    else if (warp >= 3 && warp <= 6) {
+        mbar_wait(bar_tmem, 0);
+        tcgen05_after_thread_sync();
+        const int ew = (int)warp - 3; // 0..3
+        const int row = m0 + ew * 32 + (int)lane;
+        #pragma unroll 1
+        for (int c = 0; c < NVF4_BN; c += 32) {
+            float v[32];
+            const unsigned taddr = tmem_base + NVF4_TMEM_ACC
+                                 + ((unsigned)(ew * 32) << 16)
+                                 + (unsigned)c;
+            tmem_ld_x32(taddr, v);
+            tmem_ld_wait();
+            if (row < M) {
+                float* drow = d + (u64)row * N + n0 + c;
+                const int ncols = N - (n0 + c);
+                if (ncols >= 32 && ((N & 3) == 0)) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        *(int4*)(drow + j * 4) =
+                            *(const int4*)(const void*)(v + j * 4);
+                    }
+                } else {
+                    for (int j = 0; j < 32 && j < ncols; ++j) drow[j] = v[j];
+                }
+            }
+        }
+        tcgen05_before_thread_sync();
+    }
+
+    __syncthreads();
+    if (warp == 1) tmem_dealloc(tmem_base, NVF4_TMEM_COLS);
+}
+
 #endif // !__HIP__

@@ -40,14 +40,6 @@ use crate::unit::KvUnit;
 /// reader, not let it buffer unbounded transfers).
 const ACTION_QUEUE: usize = 64;
 
-/// Debug-print helper (gated by DEEPINFER_PD_DEBUG=1; probes only —
-/// remove before landing).
-fn pd_debug(f: impl FnOnce()) {
-    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-        f();
-    }
-}
-
 /// Counters shared between the reader thread and the handle.
 #[derive(Default)]
 pub struct LinkCounters {
@@ -254,22 +246,12 @@ fn spawn_decode_reader(
             let frame = read_frame(&mut rd, DEFAULT_MAX_FRAME);
             let payload = match frame {
                 Ok(Some(p)) => p,
-                Ok(None) => {
-                    pd_debug(|| eprintln!("PROBE: decode reader EOF"));
-                    break;
-                }
-                Err(e) => {
-                    pd_debug(|| eprintln!("PROBE: decode reader err {e}"));
-                    break;
-                }
+                Ok(None) | Err(_) => break, // EOF or stream failure
             };
             shared.counters.frames_rx.fetch_add(1, Ordering::Relaxed);
             let msg = match Msg::decode(&payload, &geometry) {
                 Ok(m) => m,
-                Err(e) => {
-                    pd_debug(|| eprintln!("PROBE: decode frame decode err {e}"));
-                    break; // protocol violation: link dies
-                }
+                Err(_) => break, // protocol violation: link dies
             };
             if let Msg::Unit { unit, .. } = &msg {
                 shared
@@ -290,8 +272,7 @@ fn spawn_decode_reader(
                         }
                     }
                 }
-                Err(e) => {
-                    pd_debug(|| eprintln!("PROBE: decode session violation: {e}"));
+                Err(_) => {
                     // Protocol violation: flush fallbacks, then die.
                     let acts = session
                         .lock()
@@ -596,9 +577,6 @@ impl PdConnHandle {
 
 impl Drop for PdServerConn {
     fn drop(&mut self) {
-        if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-            eprintln!("PROBE: PdServerConn dropped");
-        }
         self.shared.alive.store(false, Ordering::Release);
         self.shared.writer.close();
     }
@@ -619,28 +597,12 @@ fn spawn_prefill_reader(
             let frame = read_frame(&mut rd, DEFAULT_MAX_FRAME);
             let payload = match frame {
                 Ok(Some(p)) => p,
-                Ok(None) => {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: prefill reader EOF");
-                    }
-                    break;
-                }
-                Err(e) => {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: prefill reader err {e}");
-                    }
-                    break;
-                }
+                Ok(None) | Err(_) => break, // EOF or stream failure
             };
             shared.counters.frames_rx.fetch_add(1, Ordering::Relaxed);
             let msg = match Msg::decode(&payload, &geometry) {
                 Ok(m) => m,
-                Err(e) => {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: prefill reader decode err {e}");
-                    }
-                    break;
-                }
+                Err(_) => break,
             };
             let actions = session.lock().expect("pd session lock").on_msg(&msg);
             match actions {
@@ -655,12 +617,7 @@ fn spawn_prefill_reader(
                         }
                     }
                 }
-                Err(e) => {
-                    if std::env::var("DEEPINFER_PD_DEBUG").is_ok() {
-                        eprintln!("PROBE: prefill reader session violation: {e}");
-                    }
-                    break; // protocol violation: link dies
-                }
+                Err(_) => break, // protocol violation: link dies
             }
         }
         alive.store(false, Ordering::Release);

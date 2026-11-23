@@ -1268,7 +1268,7 @@ di_serve_thunder_logits_vec_kernel(const float* __restrict__ q_f32,
                                    const float* __restrict__ w,
                                    float* __restrict__ scores,
                                    int nh, int ihd, int qb, int q_nblocks,
-                                   int max_cols, int sq, int B) {
+                                   int max_cols, int sq, int B, int tail_only) {
     int row = blockIdx.y;
     if (row >= B * sq) return;
     int b = row / sq;
@@ -1294,7 +1294,12 @@ di_serve_thunder_logits_vec_kernel(const float* __restrict__ q_f32,
     int warp = (int)(threadIdx.x / DI_WARP);
     int lane = di_lane_id();
     const int jstride = (int)(blockDim.x / DI_WARP); // warps per CTA
-    for (int j = blockIdx.x * jstride + warp; j < s_kv; j += gridDim.x * jstride) {
+    // `tail_only` (the mma-fragment path's companion): skip the
+    // lightning-quantized prefix — the mma kernel owns it — and cover
+    // only the f32 tail rows beyond the last complete quant block.
+    const int j_begin = tail_only ? knb * qb : 0;
+    for (int j = blockIdx.x * jstride + warp + j_begin; j < s_kv;
+         j += gridDim.x * jstride) {
         bool kq = (j / qb) < knb;
         float acc = 0.0f;
         if (kq) {
@@ -1334,6 +1339,207 @@ di_serve_thunder_logits_vec_kernel(const float* __restrict__ q_f32,
         float tot = di_warp_reduce_sum(acc);
         if (lane == 0) outrow[j] = tot;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Thunder logits, MMA-FRAGMENT form (P1-8 follow-up; the DeepGEMM
+// MQA-logits structure). Opt-in behind DEEPINFER_SERVE_MMA=1 until the
+// first on-hardware golden validation (the AMD MFMA precedent); the vec
+// family stays the default.
+//
+// Mapping per warp tile: m16n8k32 with
+//   * A = 16 KEY rows x K bytes, K spanning the h-block's eight
+//     per-head key slices contiguously ([h0*ihd, h0*ihd + 8*ihd) of each
+//     pool row — every key byte is loaded exactly once across tiles);
+//   * B = the eight HEADS' quantized queries, block-diagonal over K
+//     (head h_local's slice is nonzero only inside its own ihd window),
+//     so D[j, h_local] = sum_k key[j, h0+h_local, k] * qtilde[h0+h_local,
+//     k] — the per-head dot — despite the mma sharing one K axis. The
+//     7/8 zero padding of B is the price of the per-head keys; the
+//     tensor cores still run far ahead of the byte stream.
+//   * The query is re-quantized to e4m3 per head (one scale, amax/448
+//     clamped like `quantize_weight_nvfp4`) in the staging pass — the
+//     tolerance-golden difference vs the scalar/vec kernels (their q
+//     stays f32).
+//
+// Determinism: fixed tile order, fixed fragment issue order, fixed
+// 4-lane butterfly for the head sum — run-to-run identical; tolerance
+// (q rounding) vs the scalar family, pinned by golden_run's
+// mma-vs-vec entry once hardware validates it.
+//
+// Requires ihd % 32 == 0 (whole k32 steps inside one head slice) and a
+// lightning-quantized key prefix (the f32 tail rows belong to the vec
+// companion, launched with tail_only = 1). grid = (ceil(tiles /
+// ATT_WARPS), B*sq); block = ATT_WARPS * DI_WARP; dynamic smem =
+// nh*ihd + nh bytes.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(ATT_WARPS * 64)
+di_serve_thunder_logits_mma_kernel(const float* __restrict__ q_f32,
+                                   const u8* __restrict__ q_u8,
+                                   const u8* __restrict__ q_sf,
+                                   const void* __restrict__ k_u8_pool,
+                                   const u64* __restrict__ tbl_ptrs,
+                                   const u64* __restrict__ sf_ptrs,
+                                   const int* __restrict__ cells,
+                                   const float* __restrict__ w,
+                                   float* __restrict__ scores,
+                                   int nh, int ihd, int qb, int q_nblocks,
+                                   int max_cols, int sq, int B) {
+    int row = blockIdx.y;
+    if (row >= B * sq) return;
+    int b = row / sq;
+    const int* c = cells + (u64)b * SV_COUNT;
+    if (!c[SV_ACTIVE]) return;
+    const int dim = nh * ihd;
+    const int s_kv = c[SV_TOTAL];
+    const int knb = c[SV_KNB];
+    int j_mma = knb * qb;               // lightning-quantized key prefix
+    if (j_mma > s_kv) j_mma = s_kv;
+    const int* tbl = (const int*)tbl_ptrs[b];
+    const u8* ksf = (const u8*)sf_ptrs[b];
+    const float* wrow = w + (u64)row * nh;
+    float* outrow = scores + (u64)row * max_cols;
+
+    // ---- stage: per-head e4m3 quantization of qtilde (amax -> scale
+    // -> nibble-free e4m3 bytes; the f32 source dequantizes exactly as
+    // the vec kernel's staging does) ----
+    extern __shared__ u8 smem_raw[];
+    u8* sq_u8 = smem_raw;               // [nh * ihd] e4m3
+    u8* sq_sf = smem_raw + dim;         // [nh] e4m3 per-head scales
+    const bool qq = (row / qb) < q_nblocks;
+    const float qks = qq ? di_e8m0_to_f32(q_sf[row / qb]) : 1.0f;
+    for (int h = (int)threadIdx.x; h < nh; h += (int)blockDim.x) {
+        const u8* qu8 = q_u8 + (u64)row * dim + (u64)h * ihd;
+        const float* qf32 = q_f32 + (u64)row * dim + (u64)h * ihd;
+        float amax = 0.0f;
+        for (int d = 0; d < ihd; ++d) {
+            float v = qq ? di_e4m3_to_f32(qu8[d]) * qks : qf32[d];
+            amax = fmaxf(amax, fabsf(v));
+        }
+        float sc = (amax > 0.0f)
+            ? fminf(fmaxf(amax / 448.0f, 0.001953125f), 448.0f)
+            : 0.001953125f;
+        u8 scb = di_f32_to_e4m3(sc, true);
+        sq_sf[h] = scb;
+        float scv = di_e4m3_to_f32(scb);
+        for (int d = 0; d < ihd; ++d) {
+            float v = qq ? di_e4m3_to_f32(qu8[d]) * qks : qf32[d];
+            sq_u8[(u64)h * ihd + d] = di_f32_to_e4m3(v / scv, true);
+        }
+    }
+    __syncthreads();
+
+#if !defined(__HIP__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    // ---- mma tiles: warp per (16 key rows x 8 heads) ----
+    const int hblocks = (nh + 7) >> 3;
+    const int jblocks = (j_mma + 15) >> 4;
+    const int tiles = jblocks * hblocks;
+    const int warps = (int)(blockDim.x / DI_WARP);
+    const int warp = (int)(threadIdx.x / DI_WARP);
+    const int lane = di_lane_id();
+    const int g = lane >> 2;   // D row pair base (j0 + g / +8)
+    const int t = lane & 3;    // D col pair (h_local 2t / 2t+1)
+    for (int tile = blockIdx.x * warps + warp; tile < tiles;
+         tile += gridDim.x * warps) {
+        const int jb = tile / hblocks;
+        const int hb = tile - jb * hblocks;
+        const int j0 = jb * 16;
+        if (j0 >= j_mma) continue;      // tail-only tile (host upper bound)
+        const int h0 = hb * 8;
+        const int kspan = 8 * ihd;      // A's K bytes (the 8 head slices)
+        // Key row pointers (guarded rows read as null; their fragments
+        // load zeros and their stores are skipped).
+        const u8* krow_lo = (j0 + g < j_mma)
+            ? (const u8*)sv_crow(k_u8_pool, tbl, j0 + g, dim) : (const u8*)0;
+        const u8* krow_hi = (j0 + g + 8 < j_mma)
+            ? (const u8*)sv_crow(k_u8_pool, tbl, j0 + g + 8, dim) : (const u8*)0;
+        const u8* kbase_lo = krow_lo ? krow_lo + (u64)h0 * ihd : (const u8*)0;
+        const u8* kbase_hi = krow_hi ? krow_hi + (u64)h0 * ihd : (const u8*)0;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (int kb = 0; kb < kspan; kb += 32) {
+            // A fragment (m16k32 e4m3): rows j0+g / j0+g+8, byte
+            // windows [kb + 4t, +4) and [+16 ditto].
+            const unsigned off = (unsigned)(kb + 4 * t);
+            unsigned a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            if (kbase_lo) {
+                a0 = *(const unsigned*)(kbase_lo + off);
+                a2 = *(const unsigned*)(kbase_lo + off + 16);
+            }
+            if (kbase_hi) {
+                a1 = *(const unsigned*)(kbase_hi + off);
+                a3 = *(const unsigned*)(kbase_hi + off + 16);
+            }
+            // B fragment (n8k32 e4m3): head rows h0+g, block-diagonal —
+            // nonzero only when this 32-byte window lies inside head
+            // g's own slice.
+            const int h_valid = kb / ihd;
+            unsigned b0 = 0u, b1 = 0u;
+            if (g == h_valid && h0 + g < nh) {
+                const u8* qrow = sq_u8 + (u64)(h0 + g) * ihd + (kb - h_valid * ihd);
+                b0 = *(const unsigned*)(qrow + 4 * t);
+                b1 = *(const unsigned*)(qrow + 4 * t + 16);
+            }
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        // Epilogue: D[j, h_local] with rows {j0+g, j0+g+8} and cols
+        // {2t, 2t+1}. relu is safe before the (positive) scales.
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f; // per (row, col)
+        {
+            const int hl0 = 2 * t;
+            const int hl1 = 2 * t + 1;
+            const float w0 = (h0 + hl0 < nh) ? wrow[h0 + hl0] : 0.0f;
+            const float w1 = (h0 + hl1 < nh) ? wrow[h0 + hl1] : 0.0f;
+            const float q0 = (h0 + hl0 < nh) ? di_e4m3_to_f32(sq_sf[h0 + hl0]) : 0.0f;
+            const float q1 = (h0 + hl1 < nh) ? di_e4m3_to_f32(sq_sf[h0 + hl1]) : 0.0f;
+            const float ks_lo = kbase_lo ? di_e8m0_to_f32(ksf[(j0 + g) / qb]) : 0.0f;
+            const float ks_hi = kbase_hi ? di_e8m0_to_f32(ksf[(j0 + g + 8) / qb]) : 0.0f;
+            v0 = (d0 > 0.0f ? d0 : 0.0f) * (q0 * ks_lo) * w0;
+            v1 = (d1 > 0.0f ? d1 : 0.0f) * (q1 * ks_lo) * w1;
+            v2 = (d2 > 0.0f ? d2 : 0.0f) * (q0 * ks_hi) * w0;
+            v3 = (d3 > 0.0f ? d3 : 0.0f) * (q1 * ks_hi) * w1;
+        }
+        // Head sum per key row: the 8 heads live across the 4 lanes of
+        // the group (each lane holds cols 2t, 2t+1); butterfly within.
+        float p_lo = v0 + v1;             // row j0 + g
+        float p_hi = v2 + v3;             // row j0 + g + 8
+        p_lo += __shfl_xor_sync(0xffffffffu, p_lo, 1);
+        p_hi += __shfl_xor_sync(0xffffffffu, p_hi, 1);
+        p_lo += __shfl_xor_sync(0xffffffffu, p_lo, 2);
+        p_hi += __shfl_xor_sync(0xffffffffu, p_hi, 2);
+        if (t == 0) {
+            if (kbase_lo && j0 + g < s_kv) outrow[j0 + g] = p_lo;
+            if (kbase_hi && j0 + g + 8 < s_kv) outrow[j0 + g + 8] = p_hi;
+        }
+    }
+#else
+    // Pre-sm_89 fallback (the e4m3 mma needs sm_89+): warp-per-row
+    // scalar dots over the SAME staged e4m3 queries, so the symbol and
+    // the numerics class exist on every target. Production sm_80/90
+    // deployments never opt in (the launcher arch-gates too).
+    const int warps = (int)(blockDim.x / DI_WARP);
+    const int warp = (int)(threadIdx.x / DI_WARP);
+    const int lane = di_lane_id();
+    for (int j = blockIdx.x * warps + warp; j < j_mma; j += gridDim.x * warps) {
+        const u8* ku8 = (const u8*)sv_crow(k_u8_pool, tbl, j, dim);
+        const float kscale = di_e8m0_to_f32(ksf[j / qb]);
+        float acc = 0.0f;
+        for (int h = 0; h < nh; ++h) {
+            const float qs = di_e4m3_to_f32(sq_sf[h]);
+            float dot = 0.0f;
+            for (int d = lane; d < ihd; d += DI_WARP) {
+                dot += di_e4m3_to_f32(sq_u8[(u64)h * ihd + d])
+                     * (di_e4m3_to_f32(ku8[(u64)h * ihd + d]) * kscale);
+            }
+            dot = di_warp_reduce_sum(dot);
+            acc += (dot > 0.0f ? dot : 0.0f) * wrow[h];
+        }
+        if (lane == 0) outrow[j] = acc;
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------
