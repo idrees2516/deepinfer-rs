@@ -938,11 +938,30 @@ impl DeviceModel {
     /// # Errors
     /// [`Error::Internal`] when no GPU stack is usable.
     pub fn probe_device() -> Result<Device> {
+        Self::probe_device_at(None)
+    }
+
+    /// Opens device `ordinal` of the first usable backend (CUDA
+    /// preferred, then HIP) — the serving plane's device selection: N
+    /// processes pinned to N GPUs on one host. `None` takes the first
+    /// device (the [`DeviceModel::probe_device`] behavior).
+    ///
+    /// # Errors
+    /// [`Error::Internal`] when no GPU stack is usable or the ordinal is
+    /// out of range.
+    pub fn probe_device_at(ordinal: Option<usize>) -> Result<Device> {
         for b in [Backend::Cuda, Backend::Hip] {
             if let Ok(gpu) = Gpu::new(b) {
                 if let Ok(n) = gpu.device_count() {
                     if n > 0 {
-                        return gpu.device(0);
+                        let i = ordinal.unwrap_or(0);
+                        if i < n {
+                            return gpu.device(i);
+                        }
+                        return Err(Error::internal(format!(
+                            "device ordinal {i} out of range (backend {} has {n} devices)",
+                            b.name()
+                        )));
                     }
                 }
             }
@@ -3700,8 +3719,7 @@ mod tests {
             };
             let mut arow = anchor.clone();
             mask_anchor(&mut arow);
-            let anchor_pick =
-                deepinfer_core::math::argmax(&arow).unwrap() as u32;
+            let anchor_pick = deepinfer_core::math::argmax(&arow).unwrap() as u32;
             let rows_v = gpu.serve_verify(seq, &chain).unwrap();
             gpu.serve_rollback(seq, chain.len()).unwrap();
             let mut all = vec![arow.clone()];
@@ -4777,15 +4795,16 @@ mod tests {
         // Segments: [0, 128, 384, 512, 640] — m_total = 640 (128-aligned).
         let seg = [128usize, 256, 128, 128];
         let m_total: usize = seg.iter().sum();
-        let offsets: Vec<i32> =
-            std::iter::once(0)
-                .chain(seg.iter().scan(0, |acc, &v| {
-                    *acc += v;
-                    Some(*acc as i32)
-                }))
-                .collect();
+        let offsets: Vec<i32> = std::iter::once(0)
+            .chain(seg.iter().scan(0, |acc, &v| {
+                *acc += v;
+                Some(*acc as i32)
+            }))
+            .collect();
         let mut rng = deepinfer_core::rng::Philox::new(9, 4);
-        let a: Vec<f32> = (0..m_total * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let a: Vec<f32> = (0..m_total * kk)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
         let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
         let mut bq_all = Vec::new();
         let mut bsf_all = Vec::new();
@@ -4894,7 +4913,10 @@ mod tests {
                 worst = worst.max(rel_err(&r1[base..base + n], &r2[base..base + n]));
             }
         }
-        assert!(worst < 1e-3, "masked grouped tcgen05 vs portable rel err {worst}");
+        assert!(
+            worst < 1e-3,
+            "masked grouped tcgen05 vs portable rel err {worst}"
+        );
         assert!(r2.iter().all(|v| v.is_finite()));
     }
 

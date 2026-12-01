@@ -2168,13 +2168,11 @@ impl<E: TokenEngine> EngineState<E> {
             match engine.verify_greedy_slim(seq, &tokens, anchor_pick, vocab_cap) {
                 // The slim walk is exactly `verify_greedy` over
                 // `[anchor, rows..]`; no host rows are needed.
-                Ok(Some((accepted, next_token))) => {
-                    Some(VerificationOutcome {
-                        accepted,
-                        next_token,
-                        target_logits: Vec::new(),
-                    })
-                }
+                Ok(Some((accepted, next_token))) => Some(VerificationOutcome {
+                    accepted,
+                    next_token,
+                    target_logits: Vec::new(),
+                }),
                 // Engines without the device path (the CPU engine) —
                 // the host rows path below. Ok(None) advanced nothing.
                 Ok(None) => None,
@@ -2250,13 +2248,11 @@ impl<E: TokenEngine> EngineState<E> {
                 // stochastic requests (SGLang's `SGLANG_DSPARK_USE_GREEDY`).
                 if ctx.stochastic && !spec_greedy {
                     let temp = ctx.sampler.params().temperature;
-                    verify_stochastic(&drafts, &rows, &mut ctx.rng, temp).map_err(|e| {
-                        Error::internal(format!("verification failed: {e}"))
-                    })?
+                    verify_stochastic(&drafts, &rows, &mut ctx.rng, temp)
+                        .map_err(|e| Error::internal(format!("verification failed: {e}")))?
                 } else {
-                    verify_greedy(&drafts, &rows).map_err(|e| {
-                        Error::internal(format!("verification failed: {e}"))
-                    })?
+                    verify_greedy(&drafts, &rows)
+                        .map_err(|e| Error::internal(format!("verification failed: {e}")))?
                 }
             }
         };
@@ -2314,7 +2310,17 @@ impl<E: TokenEngine> EngineState<E> {
                 ctx.generated += keep;
                 for (j, d) in drafts[..keep].iter().enumerate() {
                     ctx.tracker.observe(d.token);
-                    out.push((id, TokOut::Tok(d.token, if want_lp { lp(rows.get(j), d.token) } else { None })));
+                    out.push((
+                        id,
+                        TokOut::Tok(
+                            d.token,
+                            if want_lp {
+                                lp(rows.get(j), d.token)
+                            } else {
+                                None
+                            },
+                        ),
+                    ));
                 }
                 ctx.anchor = None;
                 out.push((id, TokOut::Dead));
@@ -2382,14 +2388,28 @@ impl<E: TokenEngine> EngineState<E> {
             ctx.tracker.observe(d.token);
             out.push((
                 id,
-                TokOut::Tok(d.token, if want_lp { lp(rows.get(j), d.token) } else { None }),
+                TokOut::Tok(
+                    d.token,
+                    if want_lp {
+                        lp(rows.get(j), d.token)
+                    } else {
+                        None
+                    },
+                ),
             ));
         }
         if include_bonus {
             ctx.tracker.observe(bonus);
             out.push((
                 id,
-                TokOut::Tok(bonus, if want_lp { lp(rows.get(accepted), bonus) } else { None }),
+                TokOut::Tok(
+                    bonus,
+                    if want_lp {
+                        lp(rows.get(accepted), bonus)
+                    } else {
+                        None
+                    },
+                ),
             ));
             emitted += 1;
         }

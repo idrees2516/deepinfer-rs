@@ -58,6 +58,7 @@ fn main() {
     }
     let tiny = flag("--tiny");
     let gpu = flag("--gpu");
+    let device_ordinal = value("--device").and_then(|v| v.parse::<usize>().ok());
     let model_dir: Option<PathBuf> = value("--model").map(PathBuf::from);
     let config_path: Option<PathBuf> = value("--config").map(PathBuf::from);
     let seed: u64 = value("--seed").and_then(|v| v.parse().ok()).unwrap_or(42);
@@ -211,8 +212,11 @@ fn main() {
             }
         };
         let eos = tok.eos_token_id();
+        if device_ordinal.is_some() {
+            cfg.device_ordinal = device_ordinal;
+        }
         if gpu {
-            let dev = match DeviceModel::probe_device() {
+            let dev = match DeviceModel::probe_device_at(cfg.device_ordinal) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("error: no GPU available: {e}");
@@ -386,6 +390,8 @@ USAGE:
 
 FLAGS:
     --gpu                    use the GPU DeviceModel serve engine (needs a CUDA/HIP device)
+    --device <N>             GPU device ordinal for this process (default first;
+                             env DEEPINFER_SERVER_DEVICE_ORDINAL)
     --precision f32|auto     GPU precision (default auto = FP8 where dims allow)
     --tokenizer auto|byte    tokenizer selection (default auto: tokenizer.json when
                              present, else the byte tokenizer; byte forces byte-mode

@@ -245,10 +245,7 @@ fn chat_completion_nonstream_roundtrip() {
         // not. Normalize the `created` epoch seconds too (two requests
         // may straddle a second boundary).
         let created = r.split("\"created\":").nth(1).unwrap_or("");
-        let created: String = created
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
+        let created: String = created.chars().take_while(|c| c.is_ascii_digit()).collect();
         r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"")
             .replace(&format!("\"created\":{created}"), "\"created\":0")
     };
@@ -891,7 +888,11 @@ fn completions_penalties_logprobs_and_n() {
         r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"")
             .replace(&format!("\"created\":{created}"), "\"created\":0")
     };
-    assert_eq!(strip(&resp), strip(&resp2), "seeded penalized replays match");
+    assert_eq!(
+        strip(&resp),
+        strip(&resp2),
+        "seeded penalized replays match"
+    );
 
     // Validation: out-of-range penalties, top_logprobs without logprobs,
     // and n past the cap are rejected with 400s.

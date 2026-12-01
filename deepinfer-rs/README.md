@@ -5,7 +5,7 @@
 This workspace ports the full DeepInfer release feature set to dependency-free, `unsafe`-free Rust, following the published DeepSeek ground truth (FlashMLA, DSA, DeepGEMM, DeepEP, EPLB repositories and the DeepInfer README) at algorithmic fidelity: every component implements the *exact* upstream math and protocol semantics on CPU, with deterministic numerics.
 
 ```
-cargo test --workspace     # 415 tests, all green
+cargo test --workspace     # 707 tests, all green
 cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 ```
 
@@ -236,14 +236,14 @@ rollbacks.
 
 ## Tests
 
-534 tests across 17 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path), and end-to-end generation determinism.
+707 tests across 20 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
 
 ## Scope notes
 
 * CPU reference implementation: performance is deliberately secondary to exact semantics; the kernel *structure* (tile scaling, chunked split-K merges, paged layouts, masked grouped GEMMs) mirrors upstream so a GPU backend can slot in behind the same APIs.
 * Cross-decoder attention is capped to a 512-token recent window of the self-decoder KV (documented CPU-tractability cap).
 * Expert parallelism runs single-process (in-process mailbox transport); the protocol semantics (ordering, alignment, capacities, hooks) match DeepEP.
-* Not included (same as the upstream release): serving-layer KV-cache system, prefill/decode disaggregation, cross-replica load balancing.
+* Serving-layer KV reuse is the radix prefix cache plus a host-memory L2 tier (see `docs/GPU.md`); prefill/decode disaggregation and cross-replica load balancing are in (`docs/PD.md` — TCP/Unix carriers today, a GPUDirect-class carrier is the tracked follow-up). Not included (same as the upstream release): multi-LoRA adapters, TLS/HTTP-2/gRPC fronting (front the server with a proxy), and tensor-parallel serving across GPUs (the symmetric-EP primitives are library-tested; the serving-plane wiring is the tracked next step — see `docs/NEXT-UPGRADES.md`).
 
 ## License
 

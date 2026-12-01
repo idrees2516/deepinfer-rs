@@ -1,0 +1,80 @@
+# Continuous integration for deepinfer-rs — enforces the project
+# contract automatically (previously enforced by memory):
+#   1. rustfmt (the tree is kept fmt-clean)
+#   2. clippy with warnings denied (the 0-warning gate)
+#   3. the full test suite (CPU goldens; device goldens auto-skip
+#      without a GPU — the suite is green on any runner)
+#   4. the offline NVRTC+ptxas compile gate for every embedded kernel
+#      translation unit (no GPU needed)
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  test:
+    name: tests (cpu goldens)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # 0-warning gate: clippy with warnings denied, all targets.
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The full suite: the CPU-golden tests; device goldens auto-skip
+      # (the same contract as a GPU-less host).
+      - run: cargo test --workspace
+
+  cuda-gate:
+    name: offline kernel compile gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # NVRTC + NVCC wheels: every embedded kernel compiles (PTX) and
+      # assembles (SASS) for every target arch without a GPU.
+      - run: pip install nvidia-cuda-nvrtc-cu12 nvidia-cuda-nvcc-cu12
+      - run: python3 scripts/check-cuda.py
+
+  proofline:
+    name: proofline roofline profile (manual)
+    # Manual: regenerates docs/PROOFLINE.md deterministically and
+    # checks it matches the checked-in copy (torch makes this job
+    # heavier than the rest of CI combined).
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install z3-solver sympy
+      - run: pip install git+https://github.com/kongtou20070406/proofline.git
+      - name: Regenerate the profile and diff against the checked-in copy
+        run: |
+          python3 scripts/proofline/deepinfer_profile.py --out /tmp/PROOFLINE.md
+          diff docs/PROOFLINE.md /tmp/PROOFLINE.md || {
+            echo "::error::docs/PROOFLINE.md is stale — regenerate with scripts/proofline/deepinfer_profile.py"
+            exit 1
+          }

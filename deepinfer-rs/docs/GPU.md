@@ -732,3 +732,95 @@ fragments, the DeepGEMM MQA-logits structure:
   130-token prompt exercises 2 mma blocks + a 2-row vec tail) checks
   the greedy-stream agreement and records the logits rel err; the
   tolerance band gets pinned on first hardware contact.
+
+## Slim speculative verification (implemented — G5)
+
+The DSpark verify round no longer reads the `[chain, vocab]` logits
+back to the host on the greedy path:
+`DeviceModel::serve_verify_greedy_slim` runs the same chunked verify
+forward and launches `di_verify_argmax_rows_kernel` (one CTA per row:
+cap-masked argmax, ties → lowest id, non-finite never wins), so only
+the `[chain]` u32 picks + statuses cross the bus — `chain × ~517 KB`
+down to `chain × 4 B` per round at the DeepSeek vocabulary. The host
+half of the contract is `deepinfer_mtp::verify_greedy_from_picks`
+(the `verify_greedy` prefix rule over precomputed picks, golden-tested
+against `verify_greedy` across acceptance shapes). The engine routes
+greedy, grammar-free, unpenalized, non-`logprobs` rounds through it
+(the trait default `Ok(None)` = no device path — the CPU engine keeps
+the host-rows path); stochastic verification, grammar masks,
+penalties and `logprobs` reporting keep `serve_verify` (the same
+split the device sampler uses for grammar masks). Device goldens:
+`serve_verify_greedy_slim_matches_host` (4 acceptance shapes incl.
+the byte-mode cap; auto-skips without a GPU).
+
+## Grouped tcgen05 GEMMs — the MoE hot path (implemented — G4)
+
+The routed-expert GEMMs (which dominate prefill and decode FLOPs at
+V4.1 dims) now run on the 5th-gen tensor cores:
+
+- `di_gemm_fp8_grouped_nt_sm100a_kernel` — grouped-**contiguous**
+  (MoE prefill): A stays the dense 2D TMA map over `[m_total, k]`; the
+  per-expert B tiles ride one **rank-3** tensor map `[g, n, k]`
+  (expert-major, TMA box depth 1 — `Device::encode_tensor_map_3d`);
+  the CTA derives its expert from the 128-aligned `m_offsets`
+  segments; scale factors are read per expert.
+- `di_gemm_fp8_grouped_masked_nt_sm100a_kernel` — grouped-**masked**
+  (MoE decode): grid `(ceil(n/256), cap/128, g)` with the expert on
+  `blockIdx.z`, A a 2D map at the expert's row base, `masked_m` read
+  **on device** at epilogue time (graph-replay safe), and only rows
+  `r < min(masked_m[g], cap)` written (invalid rows accumulate
+  garbage in TMEM that the dealloc discards).
+
+Both share the dense fp8 kernel's tile shape (BM 128 / BN 256 / BK
+128, 3-stage pipeline, Layout-D epilogue) and its sticky
+`tcgen05_off` fallback; non-128 caps keep the portable masked kernel.
+Launchers: `gemm_fp8_grouped_nt_sm100` / `gemm_fp8_grouped_masked_nt_sm100`
+(tensor-map cache keyed `(ptrs, m, n, k, g, tag)`). Serve routing:
+`serve_gemm_fp8_grouped` / `serve_gemm_fp8_grouped_masked` on the
+MoE prefill/decode FP8 arms. Goldens: grouped + masked vs the portable
+kernels (auto-skip); battery entry
+`tcgen05_grouped_gemm_matches_portable`. **Grouped NVFP4** (the full
+4-bit recipe on the grouped layouts) is the tracked follow-up — N2 in
+`docs/NEXT-UPGRADES.md`.
+
+## Hardware battery additions (implemented — G3)
+
+`golden_run` gained the recorded-artifact forms the device unit tests
+already had: `tcgen05_nvfp4_gemm_matches_portable`,
+`tcgen05_grouped_gemm_matches_portable`,
+`serve_batch_invariance` (the same prompt at batch {1, 2, 8} must
+produce bit-identical greedy token streams — N5, the marketed
+determinism contract) and `amd_mfma_matches_scalar` (HIP +
+`DEEPINFER_AMD_MFMA=1` opt-in). One `--record/--verify` session on a
+Blackwell board pins all the bands and flips the hardware-gated
+defaults.
+
+## Sampling penalties and logprobs (implemented)
+
+OpenAI `presence_penalty` / `frequency_penalty` /
+`repetition_penalty` / `logit_bias` and `logprobs` / `top_logprobs`
+are implemented at the sampler/host level (see
+`deepinfer-sampler::penalties`): the host penalty reference rewrites
+the logits row before the pipeline with a fixed documented order
+(bias → repetition → presence → frequency) as a pure function of
+`(logits, params, prompt+output history)` — batch-invariant by
+construction, with exact rollback under speculative rejections. The
+engine applies penalties on the host logits path and routes
+penalized or `logprobs`-reporting requests off the device-sampled
+fast path (the same split grammar masks use). A **device-side
+penalty kernel** (per-request count vectors + a per-row rewrite
+before `di_sample_topp_kernel`, keeping penalized requests on the
+device path) is the tracked follow-up.
+
+## cutile (experimental, frozen — the G1 decision)
+
+`crates/cutile` (the CUDA-Rust / Tile-IR kernel layer, 35 entries +
+7 host wrappers + 6 goldens) is **frozen as an experiment**: nothing
+in the serving path references it, the NVRTC stack owns every
+production kernel, and the pipe/vec/mma serve families have no
+cutile counterparts — completing it would double-maintain the entire
+kernel surface for a build-time CUDA-13-headers dependency. The
+freeze is the deliberate decision (not bit-rot): the crate stays
+compiled (goldens green), documented here, and revisitable if
+CUDA-Rust stabilizes a serve-class operator surface. All new kernel
+work lands in `crates/kernels` (NVRTC JIT + the offline compile gate).

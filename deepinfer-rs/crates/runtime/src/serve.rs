@@ -1918,10 +1918,8 @@ impl DeviceModel {
         let mut stats = vec![0i32; sq];
         self.stream.synchronize()?;
         let ws = self.paged.ws.as_ref().expect("configured");
-        self.dev
-            .read(&ws.ver_pick.slice(0, sq * 4)?, &mut picks)?;
-        self.dev
-            .read(&ws.ver_stat.slice(0, sq * 4)?, &mut stats)?;
+        self.dev.read(&ws.ver_pick.slice(0, sq * 4)?, &mut picks)?;
+        self.dev.read(&ws.ver_stat.slice(0, sq * 4)?, &mut stats)?;
         for (j, st) in stats.iter().enumerate() {
             if *st == 1 {
                 return Err(Error::Numerical(format!(
@@ -3064,7 +3062,17 @@ impl DeviceModel {
             && m_total % 128 == 0
         {
             match self.k.gemm_fp8_grouped_nt_sm100(
-                a, a_sf, b, b_sf, m_offsets, d, m_total, n, k, g, &self.stream,
+                a,
+                a_sf,
+                b,
+                b_sf,
+                m_offsets,
+                d,
+                m_total,
+                n,
+                k,
+                g,
+                &self.stream,
             ) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -3078,8 +3086,19 @@ impl DeviceModel {
                 }
             }
         }
-        self.k
-            .gemm_fp8_grouped_nt(a, a_sf, b, b_sf, m_offsets, d, m_total, n, k, g, &self.stream)
+        self.k.gemm_fp8_grouped_nt(
+            a,
+            a_sf,
+            b,
+            b_sf,
+            m_offsets,
+            d,
+            m_total,
+            n,
+            k,
+            g,
+            &self.stream,
+        )
     }
 
     /// The grouped-masked FP8 GEMM with the **tcgen05 fast path** (G4):
@@ -3104,7 +3123,17 @@ impl DeviceModel {
             && cap % 128 == 0
         {
             match self.k.gemm_fp8_grouped_masked_nt_sm100(
-                a, a_sf, b, b_sf, masked_m, d, cap, n, k, g, &self.stream,
+                a,
+                a_sf,
+                b,
+                b_sf,
+                masked_m,
+                d,
+                cap,
+                n,
+                k,
+                g,
+                &self.stream,
             ) {
                 Ok(()) => return Ok(()),
                 Err(e) => {

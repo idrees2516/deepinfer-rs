@@ -269,9 +269,7 @@ impl Kernels {
             }
             n if n.starts_with("di_gather_rows") => &self.m_att,
             n if n.starts_with("di_silu_mul_masked") => &self.m_moe,
-            n if n.starts_with("di_gemm_fp8_nt_sm100a")
-                || n.ends_with("_sm100a_kernel") =>
-            {
+            n if n.starts_with("di_gemm_fp8_nt_sm100a") || n.ends_with("_sm100a_kernel") => {
                 self.m_gemm100.as_ref().ok_or_else(|| {
                     Error::invalid("the tcgen05 GEMM needs CUDA compute capability >= 10.0")
                 })?

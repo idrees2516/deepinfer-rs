@@ -687,9 +687,18 @@ pub struct SamplingParams {
     pub top_p: f32,           // 1 = off
     pub top_k: usize,         // 0 = off
     pub min_p: f32,           // 0 = off
-    pub seq_seed: Option<u64>,
+    pub seq_seed: Option<u64>, // Some(s): the stream is fully seed-determined (OpenAI seed reproducibility)
     pub so_args: Option<StructuredOutputArgs>,
     pub max_tokens: usize,
+    // History-dependent knobs (applied by the caller via PenaltyTracker
+    // BEFORE the pipeline; the sampler itself stays history-free):
+    pub presence_penalty: f32,    // 0 = off; [-2, 2]
+    pub frequency_penalty: f32,   // 0 = off; [-2, 2]
+    pub repetition_penalty: f32, // 1 = off; (0, 2]
+    pub logit_bias: Vec<(u32, f32)>, // sparse {token: bias}, applied first
+    // logprobs / top_logprobs: routing flags (sample_with_info reports them)
+    pub logprobs: bool,
+    pub top_logprobs: usize,      // 0..=20; requires logprobs
 }
 impl Default for SamplingParams {
     fn default() -> Self { temperature 1.0, top_p 1.0, top_k 0, min_p 0.0, seq_seed None, so_args None, max_tokens 64 }

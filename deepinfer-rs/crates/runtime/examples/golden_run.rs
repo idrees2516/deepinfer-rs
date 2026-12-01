@@ -907,8 +907,7 @@ fn main() {
             let d1 = dev.alloc(m * n * 4).unwrap();
             let d2 = dev.alloc(m * n * 4).unwrap();
             let s = dev.stream().unwrap();
-            k.quant_nvfp4_act(&a_b, &aq_b, &asf_b, m, kk, &s)
-                .unwrap();
+            k.quant_nvfp4_act(&a_b, &aq_b, &asf_b, m, kk, &s).unwrap();
             k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s)
                 .unwrap();
             k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
@@ -950,16 +949,15 @@ fn main() {
             let seg = [128usize, 256, 128, 128];
             let m_total: usize = seg.iter().sum();
             let offsets: Vec<i32> = std::iter::once(0)
-                .chain(
-                    seg.iter()
-                        .scan(0, |acc, &v| {
-                            *acc += v;
-                            Some(*acc as i32)
-                        }),
-                )
+                .chain(seg.iter().scan(0, |acc, &v| {
+                    *acc += v;
+                    Some(*acc as i32)
+                }))
                 .collect();
             let mut rng = deepinfer_core::rng::Philox::new(9, 4);
-            let a: Vec<f32> = (0..m_total * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let a: Vec<f32> = (0..m_total * kk)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
             let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
             let mut bq_all = Vec::new();
             let mut bsf_all = Vec::new();
@@ -978,8 +976,10 @@ fn main() {
             let d1 = dev.alloc(m_total * n * 4).unwrap();
             let d2 = dev.alloc(m_total * n * 4).unwrap();
             let s = dev.stream().unwrap();
-            k.gemm_fp8_grouped_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s)
-                .unwrap();
+            k.gemm_fp8_grouped_nt(
+                &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s,
+            )
+            .unwrap();
             k.gemm_fp8_grouped_nt_sm100(
                 &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s,
             )
@@ -1018,8 +1018,7 @@ fn main() {
                 if seq == 1 {
                     let _ = gpu.serve_prefill(1, &prompt).unwrap();
                 } else {
-                    let filler: Vec<u32> =
-                        (0..7u32).map(|t| (t * 97 + seq * 31) % 250).collect();
+                    let filler: Vec<u32> = (0..7u32).map(|t| (t * 97 + seq * 31) % 250).collect();
                     let _ = gpu.serve_prefill(seq, &filler).unwrap();
                 }
             }
@@ -1034,7 +1033,9 @@ fn main() {
                 t = deepinfer_core::math::argmax(&rows[0]).unwrap() as u32;
                 toks.push(t);
             }
-            hashes.push(hash_f32(&toks.iter().map(|&v| v as f32).collect::<Vec<_>>()));
+            hashes.push(hash_f32(
+                &toks.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+            ));
         }
         let ok = hashes[0] == hashes[1] && hashes[1] == hashes[2];
         checks.push(Check {

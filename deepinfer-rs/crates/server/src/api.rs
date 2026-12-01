@@ -246,10 +246,17 @@ fn health(ctx: &ApiCtx) -> Response {
         "ok"
     };
     let code = if ctx.engine.failed() { 503 } else { 200 };
-    let body = Json::Obj(vec![
+    let mut fields = vec![
         ("status".to_string(), Json::Str(status.to_string())),
         ("engine".to_string(), Json::Str(ctx.engine_kind.clone())),
         ("model".to_string(), Json::Str(ctx.cfg.model_name.clone())),
+        (
+            "device_ordinal".to_string(),
+            match ctx.cfg.device_ordinal {
+                Some(o) => Json::U64(o as u64),
+                None => Json::Null,
+            },
+        ),
         (
             "active_requests".to_string(),
             Json::U64(ctx.metrics.engine_active.get()),
@@ -262,8 +269,17 @@ fn health(ctx: &ApiCtx) -> Response {
             "uptime_seconds".to_string(),
             Json::F64(ctx.metrics.uptime_secs()),
         ),
-    ])
-    .to_json_string();
+    ];
+    if let (Some(size), Some(rank)) = (ctx.cfg.world_size, ctx.cfg.world_rank) {
+        fields.push((
+            "world".to_string(),
+            Json::Obj(vec![
+                ("size".to_string(), Json::U64(size as u64)),
+                ("rank".to_string(), Json::U64(rank as u64)),
+            ]),
+        ));
+    }
+    let body = Json::Obj(fields).to_json_string();
     cors(ctx, Response::json(code, body))
 }
 
@@ -501,9 +517,9 @@ fn parse_api_params(ctx: &Arc<ApiCtx>, body: &Json) -> Result<ApiParams> {
             entries.len()
         );
         for (k, v) in entries {
-            let id: u32 = k.parse().map_err(|_| {
-                Error::invalid("logit_bias keys must be numeric token ids")
-            })?;
+            let id: u32 = k
+                .parse()
+                .map_err(|_| Error::invalid("logit_bias keys must be numeric token ids"))?;
             let bias = v
                 .as_f64()
                 .ok_or_else(|| Error::invalid("logit_bias values must be numbers"))?;
@@ -819,15 +835,16 @@ enum ChoiceEvent {
 /// tokenizer's byte table (lossy for invalid UTF-8); `top_logprobs`
 /// mirrors the entry shape.
 fn logprob_entry_json(ctx: &ApiCtx, token: u32, logprob: Option<f32>, top: &[(u32, f32)]) -> Json {
-    let tok_str = || {
-        String::from_utf8_lossy(ctx.token_bytes(token)).into_owned()
-    };
+    let tok_str = || String::from_utf8_lossy(ctx.token_bytes(token)).into_owned();
     let mut obj = vec![
         ("token".to_string(), Json::Str(tok_str())),
-        ("logprob".to_string(), match logprob {
-            Some(l) => Json::F64(l as f64),
-            None => Json::Null,
-        }),
+        (
+            "logprob".to_string(),
+            match logprob {
+                Some(l) => Json::F64(l as f64),
+                None => Json::Null,
+            },
+        ),
     ];
     obj.push((
         "top_logprobs".to_string(),
@@ -1022,11 +1039,14 @@ fn stream_sse(
                     dead[i].store(true, Ordering::Relaxed);
                 }
             }
-            ChoiceEvent::Delta(i, OwnedDelta::Logprobs {
-                token,
-                logprob,
-                top_logprobs,
-            }) => {
+            ChoiceEvent::Delta(
+                i,
+                OwnedDelta::Logprobs {
+                    token,
+                    logprob,
+                    top_logprobs,
+                },
+            ) => {
                 if !writer.is_ok() {
                     dead[i].store(true, Ordering::Relaxed);
                     continue;
@@ -1048,12 +1068,14 @@ fn stream_sse(
     }
     let outcomes: Vec<GenOutcome> = outcomes
         .into_iter()
-        .map(|o| o.unwrap_or(GenOutcome {
-            text: String::new(),
-            completion_tokens: 0,
-            finish: Finish::Aborted,
-            logprobs: Vec::new(),
-        }))
+        .map(|o| {
+            o.unwrap_or(GenOutcome {
+                text: String::new(),
+                completion_tokens: 0,
+                finish: Finish::Aborted,
+                logprobs: Vec::new(),
+            })
+        })
         .collect();
 
     // Final chunk per choice (empty delta), optional usage chunk (the
@@ -1118,16 +1140,22 @@ fn run_choices(
                     };
                 }
             };
-            drain_generation(&ctx, rx, &api, |d| {
-                if let GenDelta::Text(_) = d {
-                    if !ttft_done.swap(true, Ordering::Relaxed) {
-                        ctx.metrics
-                            .ttft
-                            .observe(ttft_started.elapsed().as_secs_f64());
+            drain_generation(
+                &ctx,
+                rx,
+                &api,
+                |d| {
+                    if let GenDelta::Text(_) = d {
+                        if !ttft_done.swap(true, Ordering::Relaxed) {
+                            ctx.metrics
+                                .ttft
+                                .observe(ttft_started.elapsed().as_secs_f64());
+                        }
                     }
-                }
-                true
-            }, deadline)
+                    true
+                },
+                deadline,
+            )
         }));
     }
     handles
@@ -1274,12 +1302,10 @@ fn chat_completions(
         ctx.metrics
             .request_latency
             .observe(started.elapsed().as_secs_f64());
-        let error_detail = outcomes
-            .iter()
-            .find_map(|o| match &o.finish {
-                Finish::Error(msg) => Some(msg.clone()),
-                _ => None,
-            });
+        let error_detail = outcomes.iter().find_map(|o| match &o.finish {
+            Finish::Error(msg) => Some(msg.clone()),
+            _ => None,
+        });
         if error_detail.is_some() {
             ctx.metrics.failures[route_idx].add(1);
         }
@@ -1309,7 +1335,9 @@ fn chat_completions(
                             Json::Arr(
                                 o.logprobs
                                     .iter()
-                                    .map(|e| logprob_entry_json(ctx, e.token, e.logprob, &e.top_logprobs))
+                                    .map(|e| {
+                                        logprob_entry_json(ctx, e.token, e.logprob, &e.top_logprobs)
+                                    })
                                     .collect(),
                             ),
                         )]),
@@ -1436,7 +1464,15 @@ fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> 
 
     if api.stream {
         ctx.metrics.active_streams.add(1);
-        let result = stream_sse(ctx, stream, &prompt_ids, prompt_tokens, &api, &shape, deadline);
+        let result = stream_sse(
+            ctx,
+            stream,
+            &prompt_ids,
+            prompt_tokens,
+            &api,
+            &shape,
+            deadline,
+        );
         ctx.metrics.active_streams.sub(1);
         match result {
             Ok(outcomes) => {

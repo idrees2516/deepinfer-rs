@@ -1,5 +1,12 @@
 # DeepInfer-rs completeness gap analysis (2026-12-01)
 
+> **Addendum (2026-12-02):** the implementation batch driven by this
+> analysis landed — see `docs/NEXT-UPGRADES.md` §8 for the item-by-item
+> disposition (G3/G4/G5, Tier-3 API parity, the cutile freeze, the G2
+> first slice, CI + the bench harness, and the Proofline roofline
+> profile at `docs/PROOFLINE.md`). The ledger below is the historical
+> audit; §8 carries the remaining work.
+
 This is the in-depth audit of **what remains to be implemented, and what is
 implemented but unoptimized**, to call this system complete. It is an analysis
 document only — no code was changed. Every finding is grounded in the current

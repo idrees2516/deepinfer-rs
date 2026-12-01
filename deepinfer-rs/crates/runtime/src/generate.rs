@@ -42,9 +42,7 @@ use deepinfer_mtp::{
     backtrack_steps, verify_greedy, verify_stochastic, Decision, DraftToken, DsparkScheduler,
 };
 use deepinfer_sampler::SchemaType;
-use deepinfer_sampler::{
-    PenaltyTracker, Sampler, SamplingParams, GREEDY_TEMPERATURE_EPS,
-};
+use deepinfer_sampler::{PenaltyTracker, Sampler, SamplingParams, GREEDY_TEMPERATURE_EPS};
 
 use crate::model::DeepSeekModel;
 

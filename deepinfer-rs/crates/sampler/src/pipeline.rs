@@ -992,10 +992,7 @@ mod tests {
                 .collect();
             let mut r2 = Philox::new(11, 3);
             let infos: Vec<SampleInfo> = (0..20)
-                .map(|_| {
-                    s.sample_with_info(&logits, None, &mut r2, 3)
-                        .unwrap()
-                })
+                .map(|_| s.sample_with_info(&logits, None, &mut r2, 3).unwrap())
                 .collect();
             assert_eq!(
                 toks,
@@ -1024,10 +1021,17 @@ mod tests {
         let e = |x: f32| (x - 2.0).exp();
         let z = e(0.5) + e(2.0) + e(2.0) + e(-1.0) + e(0.25);
         let expect = (e(2.0) / z).ln();
-        assert!((info.logprob - expect).abs() < 1e-6, "{} vs {expect}", info.logprob);
+        assert!(
+            (info.logprob - expect).abs() < 1e-6,
+            "{} vs {expect}",
+            info.logprob
+        );
         // Top-3 by (p desc, id asc): tokens 1 and 2 (tied value, id order), 0.
         assert_eq!(
-            info.top_logprobs.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            info.top_logprobs
+                .iter()
+                .map(|(t, _)| *t)
+                .collect::<Vec<_>>(),
             vec![1, 2, 0]
         );
         for w in info.top_logprobs.windows(2) {
@@ -1128,7 +1132,10 @@ mod tests {
         let tied = vec![2.0, 2.0, 2.0];
         let info = row_info(&tied, 0, 1.0, 2).unwrap();
         assert_eq!(
-            info.top_logprobs.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            info.top_logprobs
+                .iter()
+                .map(|(t, _)| *t)
+                .collect::<Vec<_>>(),
             vec![0, 1]
         );
     }

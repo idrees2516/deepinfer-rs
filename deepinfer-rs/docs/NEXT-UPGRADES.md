@@ -568,3 +568,63 @@ gRPC question (deferred behind the zero-dependency rule), and now the
 tessera upstream itself — its description family (a YOCO form would
 close the biggest Leg A gap), its kept-row dtypes (FP8/FP4 rows) and
 its catalog refresh cadence.
+
+---
+
+## 8. Implementation status (Dec 2, 2026 — the gap-analysis batch)
+
+The in-depth completeness audit (`docs/GAP-ANALYSIS.md`) sequenced nine
+work items; this batch landed the CPU-testable subset plus the
+non-hardware-gated kernel work, in six commits:
+
+| Gap-analysis item | Status | Where |
+|---|---|---|
+| G3 battery entries (nvfp4, batch-invariance, MFMA) | **done** | `golden_run` §6b/6b2/6c/6d; N5 closed |
+| G4 grouped tcgen05 FP8 (contiguous + masked) | **done** | §G4 in `docs/GPU.md`; routed through `serve_gemm_fp8_grouped[_masked]` with the sticky fallback; hardware-gated like the dense path |
+| G5 slim speculative verification | **done** | §G5 in `docs/GPU.md`; `verify_greedy_from_picks` + `serve_verify_greedy_slim` + engine routing |
+| Tier-3 API parity (penalties, logit_bias, logprobs, n>1) | **done** | sampler `penalties` + `sample_with_info`/`row_info`; server parsing + OpenAI-shaped responses; per-choice seeded streams (an explicit `seed` now fully determines the stream — the old contract let the engine-assigned seq id leak into seeded draws; the seeded-server test caught it) |
+| G1 cutile fork | **decided: frozen experimental** | §"cutile" in `docs/GPU.md` (kept compiling; production stays on the NVRTC stack) |
+| G2 multi-GPU serving plane | **first slice** | `--device` / `DEEPINFER_SERVER_DEVICE_ORDINAL` + world/rank tags in `/health`; the symmetric-EP serve wiring is N9 below |
+| CI + bench + docs | **done** | `.github/workflows/ci.yml` (fmt / clippy -D warnings / tests / the offline CUDA gate; proofline profile on manual dispatch), `crates/server/examples/bench_serving.rs`, `docs/PROFILING.md` + `docs/PROOFLINE.md` (the zero-GPU roofline profile: prefill compute-bound, decode weight-stream-bound, NVFP4 halves both floors) |
+| Profiling (Proofline) | **done** | `scripts/proofline/` — the V4.1 shape mapped through Proofline's roofline model with Z3-certified end-to-end lower bounds; the bridge README documents the MLAA param-count approximation (~6% conservative) |
+
+Revised ledger (the remaining tier, re-ranked):
+
+### N2 (remains) — Grouped NVFP4 on tcgen05
+
+The FP8 grouped kernels landed; the NVFP4 grouped layouts (the same
+rank-3 B map over the nibble payload + per-16 E4M3 scales, the
+`di_quant_nvfp4_act_kernel` staging per expert group) are the
+remaining half of G4 — the Proofline profile says NVFP4 halves both
+the prefill compute floor and the decode weight-stream floor, so this
+is the highest-value kernel follow-up.
+
+### N8 — Device-side penalties + logprob emission
+
+Penalties and `logprobs` currently route penalized/logprob requests to
+the host logits path (the grammar-mask split). The device follow-up:
+per-request `[vocab]` count vectors (allocated at attach, seeded by a
+`di_counts_seed` kernel, bumped per sampled token) + a `di_penalty_
+apply` kernel before `di_sample_topp_kernel`, and a chosen-token
+logprob output column on the sampler kernel — penalized requests then
+stay on the slim device path.
+
+### N9 — Symmetric-EP serving plane (the G2 remainder)
+
+The primitives are library-tested (`peer_ll` fused protocol, EPLB);
+the wiring is: `DEEPINFER_EP_WORLD_SIZE > 1` → the serve MoE decode
+dispatches through the symmetric heap (world 1 degenerates to
+in-rank copies), the file-rendezvous `Session` for multi-process
+bring-up, and EPLB live rebalancing on the completion-table
+statistics. Needs a deployment target to validate end-to-end.
+
+### N10 — The rest of the Tier-3 register
+
+`n>1` server-side scheduler awareness (currently n parallel engine
+submissions — correct, mildly over-scheduled), tools-as-grammar (the
+`response_format` machinery expressing JSON-Schema tool calls),
+`/v1/embeddings` (tessera sidecar covers it today), and multi-LoRA
+(N4 below, unchanged).
+
+N3 (GPUDirect-class P/D carrier), N4 (multi-LoRA), N6 (DSA conv mma
+dots), N7 (tessera weights-prep + parity golden) are unchanged.

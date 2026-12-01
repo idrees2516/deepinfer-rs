@@ -141,10 +141,12 @@ closed the gaps the uzu projects highlighted:
 
 ## Honest remaining gaps (tracked)
 
-* **GPU-engine prefix caching.** The prefix cache is implemented on
-  the CPU golden engine (state snapshots). The GPU paged-serve engine
-  reports "unsupported" today; sharing there wants reference-counted
-  pages in the serve pools rather than snapshots — tracked.
+* **GPU-engine prefix caching.** Resolved: the GPU paged-serve engine
+  caches prefixes through a block-granular radix tree over the shared
+  pools (copy-on-write rewind protection, a host-memory L2 spill tier,
+  goldens included). Remaining depth is tracked in
+  `docs/NEXT-UPGRADES.md` (SWA rings paged into the pools, an SSD/L3
+  tier).
 * **Chat-template special tokens with a plain byte tokenizer.**
   Resolved: the serving byte tokenizer carries the DeepSeek pieces as
   single tokens (`ByteTokenizer::chat_specials`, ids 256-259), and

@@ -938,12 +938,11 @@ impl Device {
             Error::internal("driver does not expose cuTensorMapEncodeTiled (CUDA < 12.0)")
         })?;
         let bytes = dtype_bytes(dtype) as u64;
-        let global_dim = [
-            inner_elems as u64,
-            rows as u64,
-            experts as u64,
+        let global_dim = [inner_elems as u64, rows as u64, experts as u64];
+        let global_strides = [
+            inner_elems as u64 * bytes,
+            inner_elems as u64 * rows as u64 * bytes,
         ];
-        let global_strides = [inner_elems as u64 * bytes, inner_elems as u64 * rows as u64 * bytes];
         let box_dim = [box_inner as u32, box_rows as u32, 1u32];
         let elem_strides = [1u32, 1u32, 1u32];
         let mut map = TensorMap { opaque: [0u8; 128] };

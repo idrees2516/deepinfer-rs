@@ -125,6 +125,17 @@ pub struct ServerConfig {
     /// prefix reuse): the maximum number of prompt tokens covered by
     /// live snapshots; 0 disables the feature.
     pub prefix_cache_tokens: usize,
+    /// GPU device ordinal for this serving process (`None` = the first
+    /// device). The multi-GPU host plane: N processes pinned to N GPUs
+    /// (`DEEPINFER_SERVER_DEVICE_ORDINAL`).
+    pub device_ordinal: Option<usize>,
+    /// Multi-process topology tags (informational until the symmetric-EP
+    /// serving plane lands — see `docs/NEXT-UPGRADES.md`); surfaced in
+    /// `/health` and the Prometheus labels
+    /// (`DEEPINFER_SERVER_WORLD_SIZE` / `DEEPINFER_SERVER_WORLD_RANK`).
+    pub world_size: Option<usize>,
+    /// This process's rank within [`ServerConfig::world_size`].
+    pub world_rank: Option<usize>,
     /// P/D disaggregation role: `monolithic` (default), `prefill` or
     /// `decode` (see `docs/PD.md`).
     pub pd_role: String,
@@ -161,6 +172,9 @@ impl Default for ServerConfig {
             request_timeout_secs: 300,
             max_tokens_cap: 4096,
             api_key: None,
+            device_ordinal: None,
+            world_size: None,
+            world_rank: None,
             model_name: "deepinfer-rs".to_string(),
             allow_origin: "*".to_string(),
             scheduler: deepinfer_scheduler::SchedulerConfig {
@@ -305,6 +319,21 @@ impl ServerConfig {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         if let Some(v) = get("DEEPINFER_SERVER_HOST") {
             self.host = v;
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_DEVICE_ORDINAL") {
+            if let Ok(o) = v.parse::<usize>() {
+                self.device_ordinal = Some(o);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_WORLD_SIZE") {
+            if let Ok(o) = v.parse::<usize>() {
+                self.world_size = Some(o);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_WORLD_RANK") {
+            if let Ok(o) = v.parse::<usize>() {
+                self.world_rank = Some(o);
+            }
         }
         if let Some(v) = get("DEEPINFER_SERVER_PORT") {
             if let Ok(p) = v.parse::<u16>() {
@@ -556,5 +585,31 @@ mod tests {
             ..ServerConfig::default()
         };
         assert_eq!(cfg.bind_addr(), "127.0.0.1:8088");
+    }
+    #[test]
+    fn env_topology_and_device_fields_parse() {
+        // The multi-GPU plane's config slice: device ordinal + world
+        // tags via DEEPINFER_SERVER_* (defaults absent/None).
+        let base = ServerConfig::default();
+        assert_eq!(base.device_ordinal, None);
+        assert_eq!((base.world_size, base.world_rank), (None, None));
+
+        std::env::set_var("DEEPINFER_SERVER_DEVICE_ORDINAL", "3");
+        std::env::set_var("DEEPINFER_SERVER_WORLD_SIZE", "8");
+        std::env::set_var("DEEPINFER_SERVER_WORLD_RANK", "5");
+        let cfg = ServerConfig::default().apply_env();
+        assert_eq!(cfg.device_ordinal, Some(3));
+        assert_eq!(cfg.world_size, Some(8));
+        assert_eq!(cfg.world_rank, Some(5));
+        std::env::remove_var("DEEPINFER_SERVER_DEVICE_ORDINAL");
+        std::env::remove_var("DEEPINFER_SERVER_WORLD_SIZE");
+        std::env::remove_var("DEEPINFER_SERVER_WORLD_RANK");
+
+        // Out-of-range ordinals stay None (parse failures are ignored,
+        // like every other env knob here).
+        std::env::set_var("DEEPINFER_SERVER_DEVICE_ORDINAL", "notanumber");
+        let cfg = ServerConfig::default().apply_env();
+        assert_eq!(cfg.device_ordinal, None);
+        std::env::remove_var("DEEPINFER_SERVER_DEVICE_ORDINAL");
     }
 }

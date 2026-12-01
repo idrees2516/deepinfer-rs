@@ -425,9 +425,8 @@ mod tests {
         // acceptance/rejection shape: rows with known argmaxes, both
         // paths compared.
         use deepinfer_core::math::argmax;
-        let mk = |tokens: &[u32]| -> Vec<DraftToken> {
-            tokens.iter().map(|&t| dt(t, 0.9)).collect()
-        };
+        let mk =
+            |tokens: &[u32]| -> Vec<DraftToken> { tokens.iter().map(|&t| dt(t, 0.9)).collect() };
         let picks = |rows: &[Vec<f32>]| -> Vec<u32> {
             rows.iter().map(|r| argmax(r).unwrap() as u32).collect()
         };
@@ -437,8 +436,12 @@ mod tests {
             let mut all = vec![anchor_row.clone()];
             all.extend(rows.iter().cloned());
             let expected = verify_greedy(&drafts, &all).unwrap();
-            let got = verify_greedy_from_picks(draft_toks, argmax(&anchor_row).unwrap() as u32, &picks(&rows))
-                .unwrap();
+            let got = verify_greedy_from_picks(
+                draft_toks,
+                argmax(&anchor_row).unwrap() as u32,
+                &picks(&rows),
+            )
+            .unwrap();
             assert_eq!(
                 (got.0, got.1),
                 (expected.accepted, expected.next_token),
@@ -448,12 +451,32 @@ mod tests {
         // Anchor-argmax variants drive every branch: full acceptance
         // (anchor 1 -> rows 2, 3, continuation 9), mid-chain rejection
         // (row0 picks 4), anchor rejection (anchor 5).
-        check(&[1, 2, 3], 1, vec![spiked(2, 10), spiked(3, 10), spiked(9, 10)]);
-        check(&[1, 2, 3], 1, vec![spiked(4, 10), spiked(3, 10), spiked(9, 10)]);
-        check(&[1, 2, 3], 5, vec![spiked(2, 10), spiked(3, 10), spiked(9, 10)]);
-        check(&[1, 2, 3], 1, vec![spiked(2, 10), spiked(5, 10), spiked(9, 10)]);
+        check(
+            &[1, 2, 3],
+            1,
+            vec![spiked(2, 10), spiked(3, 10), spiked(9, 10)],
+        );
+        check(
+            &[1, 2, 3],
+            1,
+            vec![spiked(4, 10), spiked(3, 10), spiked(9, 10)],
+        );
+        check(
+            &[1, 2, 3],
+            5,
+            vec![spiked(2, 10), spiked(3, 10), spiked(9, 10)],
+        );
+        check(
+            &[1, 2, 3],
+            1,
+            vec![spiked(2, 10), spiked(5, 10), spiked(9, 10)],
+        );
         // Ties inside a row resolve to the lowest id on both paths.
-        check(&[0, 2, 3], 1, vec![spiked(2, 10), spiked(2, 10), spiked(2, 10)]);
+        check(
+            &[0, 2, 3],
+            1,
+            vec![spiked(2, 10), spiked(2, 10), spiked(2, 10)],
+        );
         // A single-draft chain (rows = one continuation row).
         check(&[1], 1, vec![spiked(7, 10)]);
         check(&[1], 7, vec![spiked(7, 10)]);

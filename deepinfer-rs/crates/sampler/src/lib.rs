@@ -43,6 +43,4 @@ pub mod pipeline;
 
 pub use params::{SamplingParams, SchemaType, StructuredOutputArgs};
 pub use penalties::PenaltyTracker;
-pub use pipeline::{
-    row_info, SampleInfo, Sampler, DEFAULT_SEQ_SEED, GREEDY_TEMPERATURE_EPS,
-};
+pub use pipeline::{row_info, SampleInfo, Sampler, DEFAULT_SEQ_SEED, GREEDY_TEMPERATURE_EPS};
