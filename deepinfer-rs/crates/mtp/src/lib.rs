@@ -39,8 +39,8 @@ pub mod weights;
 pub use config::MtpConfig;
 pub use draft::{DraftModel, DraftToken, NextNetDraft};
 pub use verify::{
-    backtrack_steps, verify_greedy, verify_stochastic, Decision, DsparkScheduler,
-    VerificationOutcome,
+    backtrack_steps, verify_greedy, verify_greedy_from_picks, verify_stochastic, Decision,
+    DsparkScheduler, VerificationOutcome,
 };
 pub use weights::{MtpBlockWeights, MtpWeights};
 

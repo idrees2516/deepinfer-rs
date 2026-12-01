@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_grammar::{Grammar, TokenMaskComputer};
-use deepinfer_mtp::{Decision, DraftToken, DsparkScheduler};
+use deepinfer_mtp::{Decision, DraftToken, DsparkScheduler, VerificationOutcome};
 use deepinfer_runtime::PrefixState;
 use deepinfer_sampler::pipeline::Sampler;
 use deepinfer_sampler::{PenaltyTracker, SampleInfo, SamplingParams, StructuredOutputArgs};
@@ -180,6 +180,24 @@ pub trait TokenEngine: Send {
     /// distribution over the token after `tokens[j]`.
     fn verify(&mut self, _seq: u32, _tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         Err(Error::invalid("this engine cannot verify draft chains"))
+    }
+    /// The **slim greedy verification** path (G5, the P0-1 mirror for
+    /// the DSpark loop): the forward runs on the GPU and only `[chain]`
+    /// per-row argmax picks come back — the `[chain, vocab]` logits stay
+    /// on the device. `anchor_pick` is the cap-masked argmax of the
+    /// host-side anchor row (the distribution over `drafts[0]`);
+    /// `cap` is the byte-mode vocabulary cap (0 = none).
+    /// `Ok(None)` = no device path (the caller falls back to
+    /// [`TokenEngine::verify`]); `Ok(Some((accepted, next_token)))`
+    /// matches `verify_greedy` over `[anchor, rows..]`.
+    fn verify_greedy_slim(
+        &mut self,
+        _seq: u32,
+        _drafts: &[u32],
+        _anchor_pick: u32,
+        _cap: usize,
+    ) -> Result<Option<(usize, u32)>> {
+        Ok(None)
     }
     /// Rolls the newest `n` tokens of `seq` out of the caches (draft
     /// rejection) without touching any other sequence.
@@ -478,6 +496,17 @@ impl TokenEngine for GpuTokenEngine {
     }
     fn verify(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         self.model.serve_verify(seq, tokens)
+    }
+    fn verify_greedy_slim(
+        &mut self,
+        seq: u32,
+        drafts: &[u32],
+        anchor_pick: u32,
+        cap: usize,
+    ) -> Result<Option<(usize, u32)>> {
+        self.model
+            .serve_verify_greedy_slim(seq, drafts, anchor_pick, cap)
+            .map(Some)
     }
     fn rollback(&mut self, seq: u32, n: usize) -> Result<()> {
         self.model.serve_rollback(seq, n)
@@ -2113,81 +2142,121 @@ impl<E: TokenEngine> EngineState<E> {
         }
         let d_len = drafts.len();
 
-        // 3. Verification forward through the target.
+        // 3. Verification forward through the target. The slim device
+        //    path (G5, the P0-1 mirror) keeps the [chain, vocab] rows
+        //    on the GPU — only the per-row argmax picks come back —
+        //    whenever the greedy rule applies with no host-side row
+        //    rewriting (no grammar mask, no penalties, no logprobs).
+        //    Stochastic rounds, grammar, penalties and logprob
+        //    reporting need the raw rows and keep this path.
         let tokens: Vec<u32> = drafts.iter().map(|d| d.token).collect();
-        let rows_v = match engine.verify(seq, &tokens) {
-            Ok(r) => r,
-            Err(e) if is_per_request(&e) => {
-                out.push((id, TokOut::Err(format!("verify failed: {e}"))));
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
         let mut rows: Vec<Vec<f32>> = Vec::with_capacity(d_len + 1);
-        rows.push(anchor.logits.clone());
-        rows.extend(rows_v);
-
-        // Byte-mode capping applies to every reachable row (including
-        // the anchor row 0).
-        if let Some(cm) = &cap_mask {
-            for row in rows.iter_mut() {
-                crate::spec::mask_row(row, cm);
-            }
-        }
-
-        // 4. Grammar-mask the reachable verification rows.
-        if let (Some(g), Some(m)) = (&ctx.grammar, &mut ctx.masker) {
-            for j in 0..states.len() {
-                let mk = crate::spec::state_mask(m, g, states[j], eos);
-                if mk.any() {
-                    crate::spec::mask_row(&mut rows[j], &mk);
+        let slim_ok = (spec_greedy || !ctx.stochastic)
+            && ctx.grammar.is_none()
+            && !ctx.sampler.params().penalties_active()
+            && !ctx.sampler.params().logprobs;
+        let outcome = if slim_ok {
+            let anchor_pick = {
+                let mut arow = anchor.logits.clone();
+                if let Some(cm) = &cap_mask {
+                    crate::spec::mask_row(&mut arow, cm);
                 }
-                // Empty masks (dead-end states) leave the row raw: the
-                // row is only consulted for accept/next up to
-                // `accepted`, and a dead-end state can only sit at
-                // `states[accepted]`, which is handled explicitly below.
-            }
-        }
-
-        // 4.5 Sampling penalties on the host rows: row j is penalized
-        //     by the confirmed history plus drafts[0..j), sequentially
-        //     simulated under the greedy rule (penalized stochastic
-        //     rounds never reach here — see step 0). The first
-        //     rejecting row is the last one penalized; rows beyond it
-        //     are never consulted. `verify_greedy` re-walks the same
-        //     argmaxes, so the outcome matches this simulation exactly.
-        if ctx.sampler.params().penalties_active() {
-            let params = ctx.sampler.params().clone();
-            let mut pref = ctx.tracker.clone();
-            for j in 0..rows.len() {
-                pref.apply(&params, &mut rows[j]);
-                if j < drafts.len() {
-                    match deepinfer_core::math::argmax(&rows[j]) {
-                        Some(t) if t as u32 == drafts[j].token => pref.observe(drafts[j].token),
-                        _ => break,
-                    }
+                deepinfer_core::math::argmax(&arow)
+                    .ok_or_else(|| Error::internal("spec_round: argmax over the anchor row"))?
+                    as u32
+            };
+            match engine.verify_greedy_slim(seq, &tokens, anchor_pick, vocab_cap) {
+                // The slim walk is exactly `verify_greedy` over
+                // `[anchor, rows..]`; no host rows are needed.
+                Ok(Some((accepted, next_token))) => {
+                    Some(VerificationOutcome {
+                        accepted,
+                        next_token,
+                        target_logits: Vec::new(),
+                    })
                 }
-            }
-        }
-
-        // 5. Verify (greedy argmax rule or stochastic resample). The
-        // greedy-draft mode forces the one-hot argmax rule even for
-        // stochastic requests (SGLang's `SGLANG_DSPARK_USE_GREEDY`).
-        let outcome = if ctx.stochastic && !spec_greedy {
-            let temp = ctx.sampler.params().temperature;
-            match verify_stochastic(&drafts, &rows, &mut ctx.rng, temp) {
-                Ok(o) => o,
+                // Engines without the device path (the CPU engine) —
+                // the host rows path below. Ok(None) advanced nothing.
+                Ok(None) => None,
                 Err(e) => {
-                    out.push((id, TokOut::Err(format!("verification failed: {e}"))));
+                    out.push((id, TokOut::Err(format!("verify failed: {e}"))));
                     return Ok(());
                 }
             }
         } else {
-            match verify_greedy(&drafts, &rows) {
-                Ok(o) => o,
-                Err(e) => {
-                    out.push((id, TokOut::Err(format!("verification failed: {e}"))));
-                    return Ok(());
+            None
+        };
+        let outcome = match outcome {
+            Some(o) => o,
+            None => {
+                let rows_v = match engine.verify(seq, &tokens) {
+                    Ok(r) => r,
+                    Err(e) if is_per_request(&e) => {
+                        out.push((id, TokOut::Err(format!("verify failed: {e}"))));
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                rows.push(anchor.logits.clone());
+                rows.extend(rows_v);
+
+                // Byte-mode capping applies to every reachable row
+                // (including the anchor row 0).
+                if let Some(cm) = &cap_mask {
+                    for row in rows.iter_mut() {
+                        crate::spec::mask_row(row, cm);
+                    }
+                }
+
+                // 4. Grammar-mask the reachable verification rows.
+                if let (Some(g), Some(m)) = (&ctx.grammar, &mut ctx.masker) {
+                    for j in 0..states.len() {
+                        let mk = crate::spec::state_mask(m, g, states[j], eos);
+                        if mk.any() {
+                            crate::spec::mask_row(&mut rows[j], &mk);
+                        }
+                        // Empty masks (dead-end states) leave the row raw: the
+                        // row is only consulted for accept/next up to
+                        // `accepted`, and a dead-end state can only sit at
+                        // `states[accepted]`, which is handled explicitly below.
+                    }
+                }
+
+                // 4.5 Sampling penalties on the host rows: row j is penalized
+                //     by the confirmed history plus drafts[0..j), sequentially
+                //     simulated under the greedy rule (penalized stochastic
+                //     rounds never reach here — see step 0). The first
+                //     rejecting row is the last one penalized; rows beyond it
+                //     are never consulted. `verify_greedy` re-walks the same
+                //     argmaxes, so the outcome matches this simulation exactly.
+                if ctx.sampler.params().penalties_active() {
+                    let params = ctx.sampler.params().clone();
+                    let mut pref = ctx.tracker.clone();
+                    for j in 0..rows.len() {
+                        pref.apply(&params, &mut rows[j]);
+                        if j < drafts.len() {
+                            match deepinfer_core::math::argmax(&rows[j]) {
+                                Some(t) if t as u32 == drafts[j].token => {
+                                    pref.observe(drafts[j].token)
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+
+                // 5. Verify (greedy argmax rule or stochastic resample). The
+                // greedy-draft mode forces the one-hot argmax rule even for
+                // stochastic requests (SGLang's `SGLANG_DSPARK_USE_GREEDY`).
+                if ctx.stochastic && !spec_greedy {
+                    let temp = ctx.sampler.params().temperature;
+                    verify_stochastic(&drafts, &rows, &mut ctx.rng, temp).map_err(|e| {
+                        Error::internal(format!("verification failed: {e}"))
+                    })?
+                } else {
+                    verify_greedy(&drafts, &rows).map_err(|e| {
+                        Error::internal(format!("verification failed: {e}"))
+                    })?
                 }
             }
         };

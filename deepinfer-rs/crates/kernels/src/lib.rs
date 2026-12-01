@@ -268,7 +268,12 @@ impl Kernels {
             }
             n if n.starts_with("di_ep_") => &self.m_peer_ll,
             n if n.starts_with("di_serve_") => &self.m_serve,
-            n if n.starts_with("di_sample_") || n.starts_with("di_draft_pick_") => &self.m_samp,
+            n if n.starts_with("di_sample_")
+                || n.starts_with("di_draft_pick_")
+                || n.starts_with("di_verify_") =>
+            {
+                &self.m_samp
+            }
             n if n.starts_with("di_gemv") => &self.m_elem,
             n if n.starts_with("di_rmsnorm")
                 || n.starts_with("di_rope")

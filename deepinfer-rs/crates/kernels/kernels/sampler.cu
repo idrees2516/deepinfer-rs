@@ -488,3 +488,57 @@ di_draft_pick_final_kernel(const float* __restrict__ part_max,
         *out_conf = 1.0f / z;
     }
 }
+
+// ---------------------------------------------------------------------------
+// di_verify_argmax_rows_kernel — the slim speculative-verification pass
+// (the mirror of P0-1's slim decode readback): one CTA per verify-row,
+// computing the cap-masked argmax (ties -> lowest id; non-finite never
+// wins — the CPU `greedy_pick` rule) of the serve workspace's logits
+// rows WITHOUT moving the [d, vocab] logits to the host. The host walks
+// the returned picks over the draft chain (the `verify_greedy` prefix
+// rule) — at DeepSeek vocabulary the per-round D2H drops from
+// [chain, vocab] f32 (~517 KB/row) to [chain] u32 picks plus statuses.
+//
+//   logits  [rows, V] f32 (the verify forward's rows, row-major)
+//   out_pick[rows] i32 — argmax token of each row (-1 when a row has no
+//                        finite entry)
+//   out_stat[rows] i32 — 0 ok; 1 no finite logit
+//   cap: ids >= cap are masked to -inf (0 = none; byte-mode serving)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(SMP_T)
+di_verify_argmax_rows_kernel(const float* __restrict__ logits,
+                             int* __restrict__ out_pick,
+                             int* __restrict__ out_stat,
+                             int V, int cap) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= gridDim.x) return;
+    const float* lg = logits + (u64)row * (u64)V;
+    const int Veff = (cap > 0 && cap < V) ? cap : V;
+    if (tid == 0) out_stat[row] = 0;
+    // Sanitized masked argmax (ties -> lowest id) + finite count, the
+    // exact `di_sample_topp_kernel` pass-1 shape.
+    float bval = -1.0e30f;
+    int bid = 0x7fffffff;
+    int finite = 0;
+    for (int i = tid; i < V; i += SMP_T) {
+        float raw = lg[i];
+        bool ok = (i < Veff) && isfinite(raw);
+        float v = ok ? raw : -1.0e30f;
+        if (ok) finite++;
+        if (v > bval || (v == bval && i < bid)) {
+            bval = v;
+            bid = i;
+        }
+    }
+    smp_reduce_argmax(&bval, &bid);
+    finite = (int)smp_reduce_sum((float)finite);
+    if (tid == 0) {
+        if (finite == 0) {
+            out_pick[row] = -1;
+            out_stat[row] = 1;
+        } else {
+            out_pick[row] = bid;
+        }
+    }
+}

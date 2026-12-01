@@ -234,6 +234,62 @@ pub fn verify_stochastic(
     })
 }
 
+/// Slim greedy verification from pre-computed argmax picks — the host
+/// half of the **device-side verifier** (the mirror of P0-1's slim decode
+/// readback, applied to the speculative loop): the GPU computes only each
+/// verify row's cap-masked argmax (`[chain]` u32 + statuses instead of the
+/// `[chain, vocab]` logits readback), and this walk applies the same
+/// prefix rule as [`verify_greedy`].
+///
+/// `anchor_pick` is the argmax of the anchor row (the host-side
+/// distribution over `drafts[0]`); `row_picks[j]` is the argmax of the
+/// verify forward's row `j` — the distribution over `drafts[j + 1]`.
+/// Returns `(accepted, next_token)`, identical to
+/// `verify_greedy(drafts, rows).{accepted, next_token}` for the same rows.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] on an empty chain; [`Error::DimensionMismatch`]
+/// when the continuation pick is missing (fewer picks than the accepted
+/// prefix consumed — a caller bug).
+pub fn verify_greedy_from_picks(
+    draft_tokens: &[u32],
+    anchor_pick: u32,
+    row_picks: &[u32],
+) -> Result<(usize, u32)> {
+    ensure!(
+        !draft_tokens.is_empty(),
+        InvalidArgument,
+        "verify_greedy_from_picks: verify needs draft tokens"
+    );
+    let mut accepted = 0usize;
+    if anchor_pick == draft_tokens[0] {
+        accepted = 1;
+        while accepted < draft_tokens.len() {
+            // Row accepted-1 is the distribution over drafts[accepted].
+            let Some(&pick) = row_picks.get(accepted - 1) else {
+                break;
+            };
+            if pick == draft_tokens[accepted] {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let next = if accepted == 0 {
+        anchor_pick
+    } else {
+        row_picks.get(accepted - 1).copied().ok_or_else(|| {
+            Error::DimensionMismatch(format!(
+                "verify_greedy_from_picks: continuation pick {} missing for a chain of {} drafts",
+                accepted,
+                draft_tokens.len()
+            ))
+        })?
+    };
+    Ok((accepted, next))
+}
+
 /// Backtracking requirement for the KV/SWA caches: positions to roll back
 /// = `drafts.len() - accepted`.
 ///
@@ -361,6 +417,49 @@ mod tests {
         (0..vocab)
             .map(|i| ((i * 13 + 5) as f32 * 0.17 % 2.0) - 1.0)
             .collect()
+    }
+
+    #[test]
+    fn from_picks_matches_verify_greedy() {
+        // The slim walk must reproduce verify_greedy exactly for every
+        // acceptance/rejection shape: rows with known argmaxes, both
+        // paths compared.
+        use deepinfer_core::math::argmax;
+        let mk = |tokens: &[u32]| -> Vec<DraftToken> {
+            tokens.iter().map(|&t| dt(t, 0.9)).collect()
+        };
+        let picks = |rows: &[Vec<f32>]| -> Vec<u32> {
+            rows.iter().map(|r| argmax(r).unwrap() as u32).collect()
+        };
+        let check = |draft_toks: &[u32], anchor_tok: u32, rows: Vec<Vec<f32>>| {
+            let drafts = mk(draft_toks);
+            let anchor_row = spiked(anchor_tok, 10);
+            let mut all = vec![anchor_row.clone()];
+            all.extend(rows.iter().cloned());
+            let expected = verify_greedy(&drafts, &all).unwrap();
+            let got = verify_greedy_from_picks(draft_toks, argmax(&anchor_row).unwrap() as u32, &picks(&rows))
+                .unwrap();
+            assert_eq!(
+                (got.0, got.1),
+                (expected.accepted, expected.next_token),
+                "drafts {draft_toks:?}, anchor pick {anchor_tok}"
+            );
+        };
+        // Anchor-argmax variants drive every branch: full acceptance
+        // (anchor 1 -> rows 2, 3, continuation 9), mid-chain rejection
+        // (row0 picks 4), anchor rejection (anchor 5).
+        check(&[1, 2, 3], 1, vec![spiked(2, 10), spiked(3, 10), spiked(9, 10)]);
+        check(&[1, 2, 3], 1, vec![spiked(4, 10), spiked(3, 10), spiked(9, 10)]);
+        check(&[1, 2, 3], 5, vec![spiked(2, 10), spiked(3, 10), spiked(9, 10)]);
+        check(&[1, 2, 3], 1, vec![spiked(2, 10), spiked(5, 10), spiked(9, 10)]);
+        // Ties inside a row resolve to the lowest id on both paths.
+        check(&[0, 2, 3], 1, vec![spiked(2, 10), spiked(2, 10), spiked(2, 10)]);
+        // A single-draft chain (rows = one continuation row).
+        check(&[1], 1, vec![spiked(7, 10)]);
+        check(&[1], 7, vec![spiked(7, 10)]);
+        // Degenerate shapes.
+        assert!(verify_greedy_from_picks(&[], 0, &[]).is_err());
+        assert!(verify_greedy_from_picks(&[1, 2], 1, &[]).is_err());
     }
 
     #[test]

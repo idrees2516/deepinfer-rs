@@ -17,6 +17,7 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_sample_topp_kernel",
     "di_draft_pick_part_kernel",
     "di_draft_pick_final_kernel",
+    "di_verify_argmax_rows_kernel",
 ];
 
 /// Per-row sampling parameters uploaded as one `[rows, 6]` f32 block.
@@ -206,6 +207,74 @@ pub fn draft_pick(
             .ptr(out_tok)
             .ptr(out_conf)
             .i32(slabs as i32),
+        stream,
+    )
+}
+
+/// The slim speculative-verification argmax pass (see
+/// `kernels/sampler.cu`): computes the cap-masked argmax of `rows`
+/// logit rows **on device** so a DSpark verify round never reads the
+/// `[chain, vocab]` logits back to the host — only the `[rows]` picks
+/// and statuses travel (the mirror of P0-1's slim decode readback).
+///
+/// * `logits` — `[rows, vocab]` f32 (the verify forward's rows).
+/// * `out_pick` — `[rows]` i32 argmax tokens (`-1` when a row has no
+///   finite entry).
+/// * `out_stat` — `[rows]` i32 statuses (0 ok; 1 no finite logit).
+/// * `cap` — vocabulary cap (0 = none; ids `>= cap` masked to `-inf`).
+///
+/// The host walks the picks over the draft chain with
+/// `deepinfer_mtp::verify_greedy_from_picks` (the `verify_greedy` prefix
+/// rule). Ties resolve to the lowest token id; non-finite logits never
+/// win — the CPU `greedy_pick` rule, bit-identical on replays.
+///
+/// # Errors
+/// [`deepinfer_core::Error::InvalidArgument`] on degenerate shapes.
+pub fn verify_argmax_rows(
+    k: &Kernels,
+    logits: &Buffer,
+    out_pick: &Buffer,
+    out_stat: &Buffer,
+    rows: usize,
+    vocab: usize,
+    cap: usize,
+    stream: &Stream,
+) -> Result<()> {
+    ensure!(
+        rows > 0,
+        InvalidArgument,
+        "verify_argmax_rows needs rows > 0"
+    );
+    ensure!(
+        vocab > 0,
+        InvalidArgument,
+        "verify_argmax_rows needs vocab > 0"
+    );
+    ensure!(
+        logits.len() >= rows * vocab * 4,
+        InvalidArgument,
+        "verify_argmax_rows: logits buffer {} too small for {rows}x{vocab} f32",
+        logits.len()
+    );
+    ensure!(
+        out_pick.len() >= rows * 4 && out_stat.len() >= rows * 4,
+        InvalidArgument,
+        "verify_argmax_rows: outputs too small for {rows} rows"
+    );
+    let f = k.f("di_verify_argmax_rows_kernel")?;
+    f.launch(
+        k.device(),
+        Launch {
+            grid: (rows as u32, 1, 1),
+            block: (256, 1, 1),
+            shared: 0,
+        },
+        &KernelArgs::new()
+            .ptr(logits)
+            .ptr(out_pick)
+            .ptr(out_stat)
+            .i32(vocab as i32)
+            .i32(cap as i32),
         stream,
     )
 }

@@ -3644,6 +3644,88 @@ mod tests {
         let _ = anchor;
     }
 
+    /// G5 slim verification: `serve_verify_greedy_slim` returns exactly
+    /// the CPU `verify_greedy` outcome over `[anchor, serve_verify
+    /// rows..]` for whatever acceptance shape occurs (plain chains and
+    /// mutated chains), advances the sequence identically, and honors
+    /// the byte-mode vocabulary cap.
+    #[test]
+    fn serve_verify_greedy_slim_matches_host() {
+        use deepinfer_mtp::DraftToken;
+        let Some(dev) = gpu_device() else { return };
+        let cfg = ModelConfig::v41_tiny();
+        let mut gpu = DeviceModel::random_init(&cfg, 42, &dev, Precision::F32).unwrap();
+        let prompt: Vec<u32> = (0..6u32).map(|t| (t * 61) % 250).collect();
+        gpu.serve_configure(4, 64, 8).unwrap();
+        let drafts_of = |chain: &[u32]| -> Vec<DraftToken> {
+            chain
+                .iter()
+                .map(|&t| DraftToken {
+                    token: t,
+                    confidence: 1.0,
+                    logits: vec![0.0; cfg.vocab_size],
+                })
+                .collect()
+        };
+        for case in 0..4u32 {
+            let seq = 1 + case;
+            gpu.serve_attach(seq).unwrap();
+            let anchor = gpu.serve_prefill(seq, &prompt).unwrap();
+            let out = gpu.serve_decode_out(&[(seq, 5)]).unwrap();
+            // Draft a 3-token chain; cases 2/3 mutate it to force
+            // mid-chain rejections (any acceptance shape is valid —
+            // both paths must agree on it).
+            let mut chain = Vec::new();
+            let h = out[0].hidden.clone();
+            for _ in 0..3 {
+                let d = gpu
+                    .draft_step(chain.last().copied().unwrap_or(5), &h)
+                    .unwrap();
+                chain.push(d.token);
+            }
+            let cap = if case >= 2 { 100usize } else { 0 };
+            if case % 2 == 1 {
+                chain[1] = (chain[1] + 133) % (cfg.vocab_size as u32);
+            }
+            // Host reference: serve_verify rows (rolled back after) +
+            // the CPU verify_greedy walk over [anchor, rows..].
+            let mask_anchor = |row: &mut Vec<f32>| {
+                if cap > 0 {
+                    for v in row[cap..].iter_mut() {
+                        *v = f32::NEG_INFINITY;
+                    }
+                }
+            };
+            let mut arow = anchor.clone();
+            mask_anchor(&mut arow);
+            let anchor_pick =
+                deepinfer_core::math::argmax(&arow).unwrap() as u32;
+            let rows_v = gpu.serve_verify(seq, &chain).unwrap();
+            gpu.serve_rollback(seq, chain.len()).unwrap();
+            let mut all = vec![arow.clone()];
+            for mut r in rows_v {
+                mask_anchor(&mut r);
+                all.push(r);
+            }
+            let expected = deepinfer_mtp::verify_greedy(&drafts_of(&chain), &all).unwrap();
+            // The slim path: same state, device argmaxes only.
+            let got = gpu
+                .serve_verify_greedy_slim(seq, &chain, anchor_pick, cap)
+                .unwrap();
+            assert_eq!(
+                got,
+                (expected.accepted, expected.next_token),
+                "case {case}: slim verify disagrees with the host walk"
+            );
+            assert_eq!(
+                gpu.serve_len(seq),
+                prompt.len() + 1 + chain.len(),
+                "case {case}: slim verify must advance like serve_verify"
+            );
+            gpu.serve_detach(seq).unwrap();
+        }
+    }
+
     /// P0-1 device sampling: [`DeviceModel::serve_decode_sampled`] runs the
     /// same forward as `serve_decode_out`, samples on device, and returns
     /// `(token, anchor hidden)` without the `[vocab]` logits crossing

@@ -208,6 +208,11 @@ struct ServeWs {
     samp_params: Buffer,
     samp_tok: Buffer,
     samp_status: Buffer,
+    // Slim DSpark verification workspace (G5): the per-row argmax picks
+    // + statuses of a verify forward (the [chain, vocab] logits stay on
+    // the device).
+    ver_pick: Buffer,
+    ver_stat: Buffer,
     // Graph-safe prefill-MoE staging (P0-2): bound-sized persistent
     // buffers so `serve_moe_prefill` never allocates or reads back —
     // capturable end to end.
@@ -530,6 +535,8 @@ impl DeviceModel {
             samp_params: f(rows * 6)?,
             samp_tok: b(rows * 4)?,
             samp_status: b(rows * 4)?,
+            ver_pick: b(score_rows * 4)?,
+            ver_stat: b(score_rows * 4)?,
             // Graph-safe prefill-MoE staging at the worst-case bound of
             // the largest forward the workspace serves (score_rows).
             mpf_perm: f(mpf_bound * hidden)?,
@@ -1854,9 +1861,104 @@ impl DeviceModel {
         self.serve_chunk_rows(seq, tokens)
     }
 
+    /// **Slim speculative verification** (G5, the P0-1 mirror for the
+    /// DSpark loop): runs the same verify forward as
+    /// [`DeviceModel::serve_verify`] but reads back only the `[chain]`
+    /// per-row argmax picks (plus statuses) — the `[chain, vocab]` logits
+    /// never leave the device. At DeepSeek vocabulary this cuts the
+    /// per-round D2H from `chain × ~517 KB` to `chain × 4 B`, removing
+    /// the largest remaining host stall of the speculative loop.
+    ///
+    /// `anchor_pick` is the cap-masked argmax of the host-side anchor
+    /// row (the distribution over `drafts[0]`); the returned
+    /// `(accepted, next_token)` is exactly
+    /// `deepinfer_mtp::verify_greedy` over `[anchor, rows..]`.
+    /// Stochastic verification, grammar masks, penalties and logprob
+    /// reporting need the raw rows — those requests take the
+    /// [`DeviceModel::serve_verify`] path (the engine routes).
+    ///
+    /// # Errors
+    /// Same as [`DeviceModel::serve_verify`], plus
+    /// [`Error::Numerical`] when a consulted row has no finite logit.
+    pub fn serve_verify_greedy_slim(
+        &mut self,
+        seq: u32,
+        drafts: &[u32],
+        anchor_pick: u32,
+        cap: usize,
+    ) -> Result<(usize, u32)> {
+        let cfg = self.cfg.clone();
+        ensure!(
+            !drafts.is_empty(),
+            InvalidArgument,
+            "verify needs draft tokens"
+        );
+        for &t in drafts {
+            ensure!(
+                (t as usize) < cfg.vocab_size,
+                OutOfRange,
+                "token {t} outside the vocabulary"
+            );
+        }
+        let sq = self.serve_chunk_forward(seq, drafts)?;
+        {
+            let ws = self.paged.ws.as_ref().expect("configured");
+            deepinfer_kernels::sampler::verify_argmax_rows(
+                &self.k,
+                &ws.logits,
+                &ws.ver_pick,
+                &ws.ver_stat,
+                sq,
+                cfg.vocab_size,
+                cap,
+                &self.stream,
+            )?;
+        }
+        let mut picks = vec![0i32; sq];
+        let mut stats = vec![0i32; sq];
+        self.stream.synchronize()?;
+        let ws = self.paged.ws.as_ref().expect("configured");
+        self.dev
+            .read(&ws.ver_pick.slice(0, sq * 4)?, &mut picks)?;
+        self.dev
+            .read(&ws.ver_stat.slice(0, sq * 4)?, &mut stats)?;
+        for (j, st) in stats.iter().enumerate() {
+            if *st == 1 {
+                return Err(Error::Numerical(format!(
+                    "serve_verify_greedy_slim: verify row {j} has no finite logit"
+                )));
+            }
+        }
+        let picks: Vec<u32> = picks.iter().map(|&p| p as u32).collect();
+        deepinfer_mtp::verify_greedy_from_picks(drafts, anchor_pick, &picks)
+    }
+
     /// One prefill/verify chunk (B = 1 slot, sq = chunk): runs the shared
     /// serve forward and reads **every** position's logit row.
     fn serve_chunk_rows(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let cfg = self.cfg.clone();
+        let sq = self.serve_chunk_forward(seq, tokens)?;
+        // Read every row's logits.
+        self.stream.synchronize()?;
+        let ws = self.paged.ws.as_ref().expect("configured");
+        let mut out = Vec::with_capacity(sq);
+        for j in 0..sq {
+            let mut logits = vec![0.0f32; cfg.vocab_size];
+            let row = ws
+                .logits
+                .slice(j * cfg.vocab_size * 4, cfg.vocab_size * 4)?;
+            self.dev.read(&row, &mut logits)?;
+            out.push(logits);
+        }
+        Ok(out)
+    }
+
+    /// The forward half of [`DeviceModel::serve_chunk_rows`] (B = 1
+    /// slot, sq = chunk) without any logits readback: page guards,
+    /// copy-on-write, the step prologue (whole-history re-quant — the
+    /// CPU prefill semantics), the token staging and the forward
+    /// itself, plus the sequence bookkeeping. Returns `sq`.
+    fn serve_chunk_forward(&mut self, seq: u32, tokens: &[u32]) -> Result<usize> {
         let cfg = self.cfg.clone();
         let s = take_seq_len(&self.paged, seq)?;
         let pos0 = s;
@@ -1892,18 +1994,6 @@ impl DeviceModel {
         let b = 1usize;
         self.stage_serve_tokens(tokens)?;
         self.serve_forward_step(sq, b)?;
-        // Read every row's logits.
-        self.stream.synchronize()?;
-        let ws = self.paged.ws.as_ref().expect("configured");
-        let mut out = Vec::with_capacity(sq);
-        for j in 0..sq {
-            let mut logits = vec![0.0f32; cfg.vocab_size];
-            let row = ws
-                .logits
-                .slice(j * cfg.vocab_size * 4, cfg.vocab_size * 4)?;
-            self.dev.read(&row, &mut logits)?;
-            out.push(logits);
-        }
         self.paged.seqs.get_mut(&seq).expect("attached").len = total;
         self.paged
             .seqs
@@ -1911,7 +2001,7 @@ impl DeviceModel {
             .expect("attached")
             .tokens
             .extend_from_slice(tokens);
-        Ok(out)
+        Ok(sq)
     }
 
     // ------------------------------------------------------------------
