@@ -35,8 +35,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Cache key of a tcgen05 tensor-map pair.
-type TmKey = (u64, u64, usize, usize, usize, u8);
+/// Cache key of a tcgen05 tensor-map pair: `(a_ptr, b_ptr, m, n, k, g,
+/// tag)` — `g` is the grouped expert count (0 for dense), `tag`
+/// disambiguates dense (0), grouped-contiguous (1) and grouped-masked
+/// (2) sites over identical shapes.
+type TmKey = (u64, u64, usize, usize, usize, usize, u8);
 /// The cached (A, B) tensor maps of one GEMM site.
 type TmPair = (TensorMap, TensorMap);
 
@@ -178,6 +181,10 @@ pub struct Kernels {
     /// Whether the tcgen05 nvfp4 kernel's dynamic-smem attribute was
     /// already raised (per-function, sticky).
     sm100_nvfp4_smem_set: Mutex<bool>,
+    /// Whether the tcgen05 grouped kernels' dynamic-smem attribute was
+    /// already raised (sticky; both grouped kernels share the fp8 tile
+    /// geometry).
+    sm100_grouped_smem_set: Mutex<bool>,
 }
 
 impl std::fmt::Debug for Kernels {
@@ -227,6 +234,7 @@ impl Kernels {
             tm_cache: Mutex::new(HashMap::new()),
             sm100_smem_set: Mutex::new(false),
             sm100_nvfp4_smem_set: Mutex::new(false),
+            sm100_grouped_smem_set: Mutex::new(false),
         };
         Ok(k)
     }
@@ -261,7 +269,9 @@ impl Kernels {
             }
             n if n.starts_with("di_gather_rows") => &self.m_att,
             n if n.starts_with("di_silu_mul_masked") => &self.m_moe,
-            n if n.starts_with("di_gemm_fp8_nt_sm100a") => {
+            n if n.starts_with("di_gemm_fp8_nt_sm100a")
+                || n.ends_with("_sm100a_kernel") =>
+            {
                 self.m_gemm100.as_ref().ok_or_else(|| {
                     Error::invalid("the tcgen05 GEMM needs CUDA compute capability >= 10.0")
                 })?

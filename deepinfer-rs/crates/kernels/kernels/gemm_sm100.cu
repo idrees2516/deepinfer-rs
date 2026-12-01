@@ -699,4 +699,381 @@ di_gemm_nvfp4_nt_sm100a_kernel(const __grid_constant__ CUTensorMap tmap_a,
     if (warp == 1) tmem_dealloc(tmem_base, NVF4_TMEM_COLS);
 }
 
+
+// ---------------------------------------------------------------------------
+// Grouped tcgen05 FP8 GEMMs (G4: the MoE hot path on the 5th-gen tensor
+// cores — the dense kernel's machinery over DeepGEMM's grouped layouts).
+//
+// Two kernels, one delta each from the dense FP8 kernel:
+//
+//  * `di_gemm_fp8_grouped_nt_sm100a_kernel` — grouped-CONTIGUOUS (the MoE
+//    prefill shape, `di_gemm_fp8_grouped_nt_kernel` semantics):
+//    A `[m_total, K]` is the same 2D tensor map as dense; the B side
+//    `[G, N, K]` becomes a rank-3 tensor map (box depth 1; the expert
+//    index is the third TMA coordinate); `b_sf` is `[G, ceil(N/128),
+//    K/128]` and `m_offsets` `[G+1]` cumulative i32 segment starts
+//    (each segment a multiple of BLOCK_M = 128, so every CTA's tile
+//    belongs to exactly one expert — derived by a linear scan at CTA
+//    start). `a_sf` stays the global `[m_total, K/128]` map; `d` is
+//    `[m_total, N]` like dense. Numerics: identical to the dense
+//    kernel per tile, therefore identical to the portable grouped
+//    kernel up to accumulation order (tolerance goldens).
+//
+//  * `di_gemm_fp8_grouped_masked_nt_sm100a_kernel` — grouped-MASKED (the
+//    MoE decode shape, `di_gemm_grouped_masked_nt_kernel` semantics):
+//    grid `(ceil(N/BN), cap/BM, G)` with `blockIdx.z` = the expert;
+//    A `[G*cap, K]` stays a 2D map at the expert's row base
+//    `z*cap + y*BM`; the B side is the same rank-3 map as contiguous.
+//    `masked_m` `[G]` i32 is read ON DEVICE at epilogue time (graph
+//    replay reads the current counts — no host readback); rows beyond
+//    `min(masked_m[g], cap)` accumulate garbage in TMEM harmlessly and
+//    are simply not written (the portable kernel's "only rows
+//    r < masked_m are computed" contract, on tensor cores: the tile is
+//    always computed, the writes are masked).
+//
+// Tile shape, warp specialization, barriers, TMEM layout and the
+// epilogue are IDENTICAL to the dense FP8 kernel (Layout D).
+// ---------------------------------------------------------------------------
+
+// TMA rank-3 copy: expert (z) as the outermost coordinate.
+__device__ __forceinline__ void tma_3d_copy(unsigned dst, const void* tmap,
+                                            int x, int y, int z, unsigned bar) {
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes"
+        " [%0], [%1, {%2, %3, %4}], [%5];"
+        :: "r"(dst), "l"(tmap), "r"(x), "r"(y), "r"(z), "r"(bar) : "memory");
+}
+
+// The CTA's expert for a 128-aligned tile row `m`: the last segment
+// whose start is <= m (linear scan; G <= a few hundred, once per CTA).
+__device__ __forceinline__ int grouped_expert_of(const int* __restrict__ m_offsets,
+                                                  int G, int m) {
+    int g = 0;
+    #pragma unroll 1
+    while (g + 1 < G && m_offsets[g + 1] <= m) ++g;
+    return g;
+}
+
+extern "C" __global__ void __launch_bounds__(SM100_THREADS)
+di_gemm_fp8_grouped_nt_sm100a_kernel(const __grid_constant__ CUTensorMap tmap_a,
+                                     const __grid_constant__ CUTensorMap tmap_b,
+                                     const unsigned char* __restrict__ a_sf,
+                                     const unsigned char* __restrict__ b_sf,
+                                     const int* __restrict__ m_offsets,
+                                     float* __restrict__ d,
+                                     int M, int N, int K, int G) {
+    extern __shared__ __align__(1024) unsigned char smem_raw[];
+    const unsigned smem = smem_u32(smem_raw);
+    const unsigned bar_full0 = smem + SM100_BAR_OFF;
+    const unsigned bar_sffull0 = bar_full0 + 3 * 8;
+    const unsigned bar_empty0 = bar_sffull0 + 3 * 8;
+    const unsigned bar_tmem = bar_empty0 + 3 * 8;
+    const unsigned tmem_cell = smem + SM100_TMEMCELL_OFF;
+
+    const int m0 = (int)blockIdx.y * SM100_BM;
+    const int n0 = (int)blockIdx.x * SM100_BN;
+    const int g = grouped_expert_of(m_offsets, G, m0);
+    const unsigned char* __restrict__ b_sf_g =
+        b_sf + (u64)g * (u64)((N + 127) >> 7) * (u64)(K >> 7);
+    const int kb_blocks = K >> 7;
+    const unsigned warp = (int)(threadIdx.x >> 5);
+    const unsigned lane = (int)(threadIdx.x & 31);
+
+    if (warp == 0 && lane == 0) {
+        for (int s = 0; s < SM100_STAGES; ++s) {
+            mbar_init(bar_full0 + s * 8, 1);
+            mbar_init(bar_sffull0 + s * 8, 32);
+            mbar_init(bar_empty0 + s * 8, 1);
+        }
+        mbar_init(bar_tmem, 1);
+        fence_mbarrier_init();
+    } else if (warp == 1) {
+        tmem_alloc(tmem_cell, SM100_TMEM_COLS);
+    }
+    __syncthreads();
+    const unsigned tmem_base = *(volatile unsigned*)(
+        (const unsigned char*)smem_raw + SM100_TMEMCELL_OFF);
+
+    const int num_kb = kb_blocks;
+
+    if (warp == 0) {
+        if (lane == 0) {
+            for (int i = 0; i < num_kb; ++i) {
+                const int s = i % SM100_STAGES;
+                const unsigned round = (unsigned)(i / SM100_STAGES);
+                mbar_wait(bar_empty0 + s * 8, (round & 1u) ^ 1u);
+                const unsigned a_dst = smem + SM100_A_OFF + s * (SM100_BM * SM100_BK);
+                const unsigned b_dst = smem + SM100_B_OFF + s * (SM100_BN * SM100_BK);
+                tma_2d_copy(a_dst, &tmap_a, i * SM100_BK, m0, bar_full0 + s * 8);
+                tma_3d_copy(b_dst, &tmap_b, i * SM100_BK, n0, g, bar_full0 + s * 8);
+                mbar_arrive_expect_tx(bar_full0 + s * 8, SM100_TMA_BYTES);
+            }
+        }
+    } else if (warp == 1) {
+        for (int i = 0; i < num_kb; ++i) {
+            const int s = i % SM100_STAGES;
+            const unsigned round = (unsigned)(i / SM100_STAGES);
+            const unsigned parity = round & 1u;
+            mbar_wait(bar_full0 + s * 8, parity);
+            mbar_wait(bar_sffull0 + s * 8, parity);
+            mbar_wait(bar_empty0 + s * 8, parity ^ 1u);
+            tcgen05_after_thread_sync();
+            if (lane == 0) {
+                utccp_sf(make_sf_desc(smem + SM100_SFA_OFF + s * 128 * 4),
+                         tmem_base + SM100_TMEM_SFA + 4 * s);
+                utccp_sf(make_sf_desc(smem + SM100_SFB_OFF + s * SM100_BN * 4),
+                         tmem_base + SM100_TMEM_SFB + 8 * s);
+                utccp_sf(make_sf_desc(smem + SM100_SFB_OFF + s * SM100_BN * 4 + 512),
+                         tmem_base + SM100_TMEM_SFB + 8 * s + 4);
+                const unsigned a_base = smem + SM100_A_OFF + s * (SM100_BM * SM100_BK);
+                const unsigned b_base = smem + SM100_B_OFF + s * (SM100_BN * SM100_BK);
+                #pragma unroll
+                for (int kk = 0; kk < SM100_BK / SM100_UMMA_K; ++kk) {
+                    const unsigned off = kk * SM100_UMMA_K;
+                    const unsigned sfid = off / 32u;
+                    mma_mxf8f6f4(
+                        tmem_base + SM100_TMEM_ACC,
+                        make_smem_desc_128b(a_base + off),
+                        make_smem_desc_128b(b_base + off),
+                        make_idesc(sfid, sfid),
+                        tmem_base + SM100_TMEM_SFA + 4 * s,
+                        tmem_base + SM100_TMEM_SFB + 8 * s,
+                        (i > 0) ? 1u : 0u);
+                }
+                umma_commit(bar_empty0 + s * 8);
+                if (i == num_kb - 1) umma_commit(bar_tmem);
+            }
+            __syncwarp();
+        }
+    } else if (warp == 2) {
+        for (int i = 0; i < num_kb; ++i) {
+            const int s = i % SM100_STAGES;
+            const unsigned round = (unsigned)(i / SM100_STAGES);
+            const unsigned parity = round & 1u;
+            mbar_wait(bar_empty0 + s * 8, parity ^ 1u);
+            const int kb = i;
+            unsigned* sfa = (unsigned*)(smem_raw + SM100_SFA_OFF + s * 512);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int m = q * 32 + (int)lane;
+                unsigned char b0 = 0;
+                if (m < M) b0 = a_sf[(u64)m * kb_blocks + kb];
+                sfa[lane * 4 + q] = (unsigned)b0 * 0x01010101u;
+            }
+            unsigned* sfb = (unsigned*)(smem_raw + SM100_SFB_OFF + s * SM100_BN * 4);
+            #pragma unroll
+            for (int gg = 0; gg < SM100_BN / 128; ++gg) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int n = gg * 128 + q * 32 + (int)lane;
+                    unsigned char b0 = 0;
+                    if (n < N) b0 = b_sf_g[(u64)(n >> 7) * kb_blocks + kb];
+                    sfb[gg * 128 + lane * 4 + q] = (unsigned)b0 * 0x01010101u;
+                }
+            }
+            __syncwarp();
+            fence_view_async_shared();
+            mbar_arrive(bar_sffull0 + s * 8);
+        }
+    } else if (warp >= 3 && warp <= 6) {
+        mbar_wait(bar_tmem, 0);
+        tcgen05_after_thread_sync();
+        const int ew = (int)warp - 3;
+        const int row = m0 + ew * 32 + (int)lane;
+        #pragma unroll 1
+        for (int c = 0; c < SM100_BN; c += 32) {
+            float v[32];
+            const unsigned taddr = tmem_base + SM100_TMEM_ACC
+                                 + ((unsigned)(ew * 32) << 16)
+                                 + (unsigned)c;
+            tmem_ld_x32(taddr, v);
+            tmem_ld_wait();
+            if (row < M) {
+                float* drow = d + (u64)row * N + n0 + c;
+                const int ncols = N - (n0 + c);
+                if (ncols >= 32 && ((N & 3) == 0)) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        *(int4*)(drow + j * 4) =
+                            *(const int4*)(const void*)(v + j * 4);
+                    }
+                } else {
+                    for (int j = 0; j < 32 && j < ncols; ++j) drow[j] = v[j];
+                }
+            }
+        }
+        tcgen05_before_thread_sync();
+    }
+
+    __syncthreads();
+    if (warp == 1) tmem_dealloc(tmem_base, SM100_TMEM_COLS);
+}
+
+extern "C" __global__ void __launch_bounds__(SM100_THREADS)
+di_gemm_fp8_grouped_masked_nt_sm100a_kernel(
+    const __grid_constant__ CUTensorMap tmap_a,
+    const __grid_constant__ CUTensorMap tmap_b,
+    const unsigned char* __restrict__ a_sf,
+    const unsigned char* __restrict__ b_sf,
+    const int* __restrict__ masked_m,
+    float* __restrict__ d,
+    int CAP, int N, int K, int G) {
+    extern __shared__ __align__(1024) unsigned char smem_raw[];
+    const unsigned smem = smem_u32(smem_raw);
+    const unsigned bar_full0 = smem + SM100_BAR_OFF;
+    const unsigned bar_sffull0 = bar_full0 + 3 * 8;
+    const unsigned bar_empty0 = bar_sffull0 + 3 * 8;
+    const unsigned bar_tmem = bar_empty0 + 3 * 8;
+    const unsigned tmem_cell = smem + SM100_TMEMCELL_OFF;
+
+    const int g = (int)blockIdx.z;
+    const int m_base = g * CAP + (int)blockIdx.y * SM100_BM;
+    const int n0 = (int)blockIdx.x * SM100_BN;
+    const unsigned char* __restrict__ b_sf_g =
+        b_sf + (u64)g * (u64)((N + 127) >> 7) * (u64)(K >> 7);
+    // The current valid row count for this expert (device-resident; a
+    // graph replay reads the value at replay time — never a host
+    // readback). Read once per CTA by one thread into shared memory.
+    __shared__ int s_valid_m;
+    if (threadIdx.x == 0) s_valid_m = masked_m[g] < 0 ? 0 : masked_m[g];
+    __syncthreads();
+    const int valid_m = s_valid_m < CAP ? s_valid_m : CAP;
+    const int kb_blocks = K >> 7;
+    const unsigned warp = (int)(threadIdx.x >> 5);
+    const unsigned lane = (int)(threadIdx.x & 31);
+
+    if (warp == 0 && lane == 0) {
+        for (int s = 0; s < SM100_STAGES; ++s) {
+            mbar_init(bar_full0 + s * 8, 1);
+            mbar_init(bar_sffull0 + s * 8, 32);
+            mbar_init(bar_empty0 + s * 8, 1);
+        }
+        mbar_init(bar_tmem, 1);
+        fence_mbarrier_init();
+    } else if (warp == 1) {
+        tmem_alloc(tmem_cell, SM100_TMEM_COLS);
+    }
+    __syncthreads();
+    const unsigned tmem_base = *(volatile unsigned*)(
+        (const unsigned char*)smem_raw + SM100_TMEMCELL_OFF);
+
+    const int num_kb = kb_blocks;
+
+    if (warp == 0) {
+        if (lane == 0) {
+            for (int i = 0; i < num_kb; ++i) {
+                const int s = i % SM100_STAGES;
+                const unsigned round = (unsigned)(i / SM100_STAGES);
+                mbar_wait(bar_empty0 + s * 8, (round & 1u) ^ 1u);
+                const unsigned a_dst = smem + SM100_A_OFF + s * (SM100_BM * SM100_BK);
+                const unsigned b_dst = smem + SM100_B_OFF + s * (SM100_BN * SM100_BK);
+                tma_2d_copy(a_dst, &tmap_a, i * SM100_BK, m_base, bar_full0 + s * 8);
+                tma_3d_copy(b_dst, &tmap_b, i * SM100_BK, n0, g, bar_full0 + s * 8);
+                mbar_arrive_expect_tx(bar_full0 + s * 8, SM100_TMA_BYTES);
+            }
+        }
+    } else if (warp == 1) {
+        for (int i = 0; i < num_kb; ++i) {
+            const int s = i % SM100_STAGES;
+            const unsigned round = (unsigned)(i / SM100_STAGES);
+            const unsigned parity = round & 1u;
+            mbar_wait(bar_full0 + s * 8, parity);
+            mbar_wait(bar_sffull0 + s * 8, parity);
+            mbar_wait(bar_empty0 + s * 8, parity ^ 1u);
+            tcgen05_after_thread_sync();
+            if (lane == 0) {
+                utccp_sf(make_sf_desc(smem + SM100_SFA_OFF + s * 128 * 4),
+                         tmem_base + SM100_TMEM_SFA + 4 * s);
+                utccp_sf(make_sf_desc(smem + SM100_SFB_OFF + s * SM100_BN * 4),
+                         tmem_base + SM100_TMEM_SFB + 8 * s);
+                utccp_sf(make_sf_desc(smem + SM100_SFB_OFF + s * SM100_BN * 4 + 512),
+                         tmem_base + SM100_TMEM_SFB + 8 * s + 4);
+                const unsigned a_base = smem + SM100_A_OFF + s * (SM100_BM * SM100_BK);
+                const unsigned b_base = smem + SM100_B_OFF + s * (SM100_BN * SM100_BK);
+                #pragma unroll
+                for (int kk = 0; kk < SM100_BK / SM100_UMMA_K; ++kk) {
+                    const unsigned off = kk * SM100_UMMA_K;
+                    const unsigned sfid = off / 32u;
+                    mma_mxf8f6f4(
+                        tmem_base + SM100_TMEM_ACC,
+                        make_smem_desc_128b(a_base + off),
+                        make_smem_desc_128b(b_base + off),
+                        make_idesc(sfid, sfid),
+                        tmem_base + SM100_TMEM_SFA + 4 * s,
+                        tmem_base + SM100_TMEM_SFB + 8 * s,
+                        (i > 0) ? 1u : 0u);
+                }
+                umma_commit(bar_empty0 + s * 8);
+                if (i == num_kb - 1) umma_commit(bar_tmem);
+            }
+            __syncwarp();
+        }
+    } else if (warp == 2) {
+        for (int i = 0; i < num_kb; ++i) {
+            const int s = i % SM100_STAGES;
+            const unsigned round = (unsigned)(i / SM100_STAGES);
+            const unsigned parity = round & 1u;
+            mbar_wait(bar_empty0 + s * 8, parity ^ 1u);
+            const int kb = i;
+            unsigned* sfa = (unsigned*)(smem_raw + SM100_SFA_OFF + s * 512);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int m = m_base + q * 32 + (int)lane;
+                unsigned char b0 = 0;
+                if (m < G * CAP) b0 = a_sf[(u64)m * kb_blocks + kb];
+                sfa[lane * 4 + q] = (unsigned)b0 * 0x01010101u;
+            }
+            unsigned* sfb = (unsigned*)(smem_raw + SM100_SFB_OFF + s * SM100_BN * 4);
+            #pragma unroll
+            for (int gg = 0; gg < SM100_BN / 128; ++gg) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int n = gg * 128 + q * 32 + (int)lane;
+                    unsigned char b0 = 0;
+                    if (n < N) b0 = b_sf_g[(u64)(n >> 7) * kb_blocks + kb];
+                    sfb[gg * 128 + lane * 4 + q] = (unsigned)b0 * 0x01010101u;
+                }
+            }
+            __syncwarp();
+            fence_view_async_shared();
+            mbar_arrive(bar_sffull0 + s * 8);
+        }
+    } else if (warp >= 3 && warp <= 6) {
+        mbar_wait(bar_tmem, 0);
+        tcgen05_after_thread_sync();
+        const int ew = (int)warp - 3;
+        const int row_in = ew * 32 + (int)lane;   // row inside the tile
+        const int row = m_base + row_in;          // global [G*cap, K] row
+        #pragma unroll 1
+        for (int c = 0; c < SM100_BN; c += 32) {
+            float v[32];
+            const unsigned taddr = tmem_base + SM100_TMEM_ACC
+                                 + ((unsigned)(ew * 32) << 16)
+                                 + (unsigned)c;
+            tmem_ld_x32(taddr, v);
+            tmem_ld_wait();
+            // Only the expert's valid rows are written (the portable
+            // masked contract); the garbage accumulated beyond them
+            // stays in TMEM and is discarded with the dealloc.
+            if (row_in < valid_m) {
+                float* drow = d + (u64)row * N + n0 + c;
+                const int ncols = N - (n0 + c);
+                if (ncols >= 32 && ((N & 3) == 0)) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        *(int4*)(drow + j * 4) =
+                            *(const int4*)(const void*)(v + j * 4);
+                    }
+                } else {
+                    for (int j = 0; j < 32 && j < ncols; ++j) drow[j] = v[j];
+                }
+            }
+        }
+        tcgen05_before_thread_sync();
+    }
+
+    __syncthreads();
+    if (warp == 1) tmem_dealloc(tmem_base, SM100_TMEM_COLS);
+}
+
 #endif // !__HIP__

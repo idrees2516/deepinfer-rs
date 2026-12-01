@@ -876,6 +876,223 @@ fn main() {
         });
     }
 
+    // 6b) tcgen05 NVFP4 vs the portable weight-only kernel (Blackwell
+    //     only; G3's battery pin — the device unit test exists, this is
+    //     the recorded-artifact form).
+    {
+        let name = "tcgen05_nvfp4_gemm_matches_portable";
+        let is_sm100 = match dev.props().arch {
+            GpuArch::Sm(m, _) => m >= 10,
+            _ => false,
+        } && dev.backend() == Backend::Cuda;
+        if !is_sm100 {
+            checks.push(Check {
+                name,
+                status: Status::Skip,
+                metric: 0.0,
+                detail: "requires CUDA cc >= 10.0".into(),
+            });
+        } else {
+            let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
+            let (m, n, kk) = (96usize, 512usize, 512usize); // kk % 256 == 0
+            let mut rng = deepinfer_core::rng::Philox::new(7, 5);
+            let a: Vec<f32> = (0..m * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let (bq, bsf) = deepinfer_fp8::quantize_weight_nvfp4(&b, n, kk).unwrap();
+            let a_b = dev.alloc_from(&a).unwrap();
+            let bq_b = dev.alloc_from(&bq).unwrap();
+            let bsf_b = dev.alloc_from(&bsf).unwrap();
+            let aq_b = dev.alloc(m * kk / 2).unwrap();
+            let asf_b = dev.alloc(m * kk / 16).unwrap();
+            let d1 = dev.alloc(m * n * 4).unwrap();
+            let d2 = dev.alloc(m * n * 4).unwrap();
+            let s = dev.stream().unwrap();
+            k.quant_nvfp4_act(&a_b, &aq_b, &asf_b, m, kk, &s)
+                .unwrap();
+            k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s)
+                .unwrap();
+            k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
+                .unwrap();
+            s.synchronize().unwrap();
+            let mut g1 = vec![0.0f32; m * n];
+            let mut g2 = vec![0.0f32; m * n];
+            dev.read(&d1, &mut g1).unwrap();
+            dev.read(&d2, &mut g2).unwrap();
+            let e = rel_err(&g1, &g2);
+            checks.push(Check {
+                name,
+                status: if e < 0.2 { Status::Pass } else { Status::Fail },
+                metric: e as f64,
+                detail: format!("nvfp4 rel err {e} (4-bit act rounding band)"),
+            });
+        }
+    }
+
+    // 6b2) G4 grouped tcgen05: the grouped-contiguous FP8 GEMM vs the
+    //      portable grouped kernel (the MoE prefill hot path) — one
+    //      recorded-artifact pin for the routed serve path.
+    {
+        let name = "tcgen05_grouped_gemm_matches_portable";
+        let is_sm100 = match dev.props().arch {
+            GpuArch::Sm(m, _) => m >= 10,
+            _ => false,
+        } && dev.backend() == Backend::Cuda;
+        if !is_sm100 {
+            checks.push(Check {
+                name,
+                status: Status::Skip,
+                metric: 0.0,
+                detail: "requires CUDA cc >= 10.0".into(),
+            });
+        } else {
+            let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
+            let (n, kk, g) = (256usize, 256usize, 4usize);
+            let seg = [128usize, 256, 128, 128];
+            let m_total: usize = seg.iter().sum();
+            let offsets: Vec<i32> = std::iter::once(0)
+                .chain(
+                    seg.iter()
+                        .scan(0, |acc, &v| {
+                            *acc += v;
+                            Some(*acc as i32)
+                        }),
+                )
+                .collect();
+            let mut rng = deepinfer_core::rng::Philox::new(9, 4);
+            let a: Vec<f32> = (0..m_total * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
+            let mut bq_all = Vec::new();
+            let mut bsf_all = Vec::new();
+            for _ in 0..g {
+                let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let (bq, bsf) =
+                    deepinfer_fp8::quantize_weight_per_block(&b, n, kk, 128, 128).unwrap();
+                bq_all.extend_from_slice(&bq);
+                bsf_all.extend_from_slice(&bsf);
+            }
+            let aq_b = dev.alloc_from(&aq).unwrap();
+            let asf_b = dev.alloc_from(&asf).unwrap();
+            let bq_b = dev.alloc_from(&bq_all).unwrap();
+            let bsf_b = dev.alloc_from(&bsf_all).unwrap();
+            let offs_b = dev.alloc_from(&offsets).unwrap();
+            let d1 = dev.alloc(m_total * n * 4).unwrap();
+            let d2 = dev.alloc(m_total * n * 4).unwrap();
+            let s = dev.stream().unwrap();
+            k.gemm_fp8_grouped_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s)
+                .unwrap();
+            k.gemm_fp8_grouped_nt_sm100(
+                &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s,
+            )
+            .unwrap();
+            s.synchronize().unwrap();
+            let mut r1 = vec![0.0f32; m_total * n];
+            let mut r2 = vec![0.0f32; m_total * n];
+            dev.read(&d1, &mut r1).unwrap();
+            dev.read(&d2, &mut r2).unwrap();
+            let e = rel_err(&r1, &r2);
+            checks.push(Check {
+                name,
+                status: if e < 1e-3 { Status::Pass } else { Status::Fail },
+                metric: e as f64,
+                detail: format!("grouped (4 experts) rel err {e}"),
+            });
+        }
+    }
+
+    // 6c) Batch invariance (N5, the marketed contract): the same prompt
+    //     served at batch widths 1, 2 and 8 produces BIT-IDENTICAL
+    //     greedy token streams — batch composition, graph bucketing and
+    //     inert-cell padding never perturb a sequence.
+    {
+        let name = "serve_batch_invariance";
+        let cfg = ModelConfig::v41_tiny();
+        let prompt: Vec<u32> = (0..9u32).map(|t| (t * 61 + 4) % 250).collect();
+        let mut hashes = Vec::new();
+        for b in [1usize, 2, 8] {
+            let mut gpu = DeviceModel::random_init(&cfg, 42, &dev, Precision::F32).unwrap();
+            gpu.serve_configure(b, 64, 4).unwrap();
+            for seq in 1..=b as u32 {
+                gpu.serve_attach(seq).unwrap();
+                // Slot 1 is the target; the others carry distinct
+                // filler prompts (different batch composition each b).
+                if seq == 1 {
+                    let _ = gpu.serve_prefill(1, &prompt).unwrap();
+                } else {
+                    let filler: Vec<u32> =
+                        (0..7u32).map(|t| (t * 97 + seq * 31) % 250).collect();
+                    let _ = gpu.serve_prefill(seq, &filler).unwrap();
+                }
+            }
+            let mut toks = Vec::new();
+            let mut t = *prompt.last().unwrap();
+            for _ in 0..8 {
+                let mut batch = vec![(1u32, t)];
+                for seq in 2..=b as u32 {
+                    batch.push((seq, (t + seq * 13) % 250));
+                }
+                let rows = gpu.serve_decode(&batch).unwrap();
+                t = deepinfer_core::math::argmax(&rows[0]).unwrap() as u32;
+                toks.push(t);
+            }
+            hashes.push(hash_f32(&toks.iter().map(|&v| v as f32).collect::<Vec<_>>()));
+        }
+        let ok = hashes[0] == hashes[1] && hashes[1] == hashes[2];
+        checks.push(Check {
+            name,
+            status: if ok { Status::Pass } else { Status::Fail },
+            metric: 0.0,
+            detail: format!("batch {{1,2,8}} hashes {}", hashes.join(" / ")),
+        });
+    }
+
+    // 6d) AMD MFMA vs the scalar path (Instinct + DEEPINFER_AMD_MFMA=1
+    //     opt-in; skipped otherwise — the golden battery is the
+    //     first-contact validation vehicle that flips the default).
+    {
+        let name = "amd_mfma_matches_scalar";
+        let hip_mfma = dev.backend() == Backend::Hip
+            && std::env::var("DEEPINFER_AMD_MFMA").ok().as_deref() == Some("1");
+        if !hip_mfma {
+            checks.push(Check {
+                name,
+                status: Status::Skip,
+                metric: 0.0,
+                detail: "requires HIP + DEEPINFER_AMD_MFMA=1".into(),
+            });
+        } else {
+            let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
+            let (m, n, kk) = (64usize, 128usize, 256usize);
+            let mut rng = deepinfer_core::rng::Philox::new(5, 2);
+            let a: Vec<f32> = (0..m * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
+            let (bq, bsf) = deepinfer_fp8::quantize_weight_per_block(&b, n, kk, 128, 128).unwrap();
+            let aq_b = dev.alloc_from(&aq).unwrap();
+            let asf_b = dev.alloc_from(&asf).unwrap();
+            let bq_b = dev.alloc_from(&bq).unwrap();
+            let bsf_b = dev.alloc_from(&bsf).unwrap();
+            let d1 = dev.alloc(m * n * 4).unwrap();
+            let d2 = dev.alloc(m * n * 4).unwrap();
+            let s = dev.stream().unwrap();
+            k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s)
+                .unwrap();
+            k.gemm_fp8_nt_mfma(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
+                .unwrap();
+            s.synchronize().unwrap();
+            let mut g1 = vec![0.0f32; m * n];
+            let mut g2 = vec![0.0f32; m * n];
+            dev.read(&d1, &mut g1).unwrap();
+            dev.read(&d2, &mut g2).unwrap();
+            let e = rel_err(&g1, &g2);
+            checks.push(Check {
+                name,
+                status: if e < 1e-3 { Status::Pass } else { Status::Fail },
+                metric: e as f64,
+                detail: format!("mfma rel err {e}"),
+            });
+        }
+    }
+
     // 7) Timings (informational; recorded in the artifact).
     {
         let cfg = ModelConfig::v41_tiny();

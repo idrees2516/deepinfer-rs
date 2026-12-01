@@ -892,6 +892,90 @@ impl Device {
         Ok(map)
     }
 
+    /// Encode a rank-3 tiled TMA descriptor over `buf` — the grouped-GEMM
+    /// B operand (`[experts, rows, inner_elems]`, expert-major). The inner
+    /// (fastest) dimension is contiguous; `box_inner`/`box_rows` select the
+    /// tile copied per `cp.async.bulk.tensor.3d` with the expert index as
+    /// the third coordinate (box depth 1). Same swizzle/alignment contract
+    /// as [`Device::encode_tensor_map_2d`].
+    ///
+    /// # Errors
+    /// Same as [`Device::encode_tensor_map_2d`].
+    #[allow(clippy::too_many_arguments)] // the driver API arity, mirrored
+    pub fn encode_tensor_map_3d(
+        &self,
+        buf: &Buffer,
+        dtype: TensorMapDType,
+        inner_elems: usize,
+        rows: usize,
+        experts: usize,
+        box_inner: usize,
+        box_rows: usize,
+        swizzle: TensorMapSwizzle,
+    ) -> Result<TensorMap> {
+        ensure!(
+            inner_elems > 0 && rows > 0 && experts > 0,
+            InvalidArgument,
+            "tensor map dims must be > 0"
+        );
+        ensure!(
+            box_inner > 0 && box_rows > 0,
+            InvalidArgument,
+            "tensor map box must be > 0"
+        );
+        ensure!(
+            inner_elems % 16 == 0,
+            InvalidArgument,
+            "tensor map inner dim ({inner_elems}) must keep the 16-byte stride alignment"
+        );
+        let c = self
+            .gpu
+            .inner
+            .cuda
+            .as_ref()
+            .ok_or_else(|| Error::internal("TMA tensor maps are CUDA-only"))?;
+        let f = c.tensor_map_encode_tiled.ok_or_else(|| {
+            Error::internal("driver does not expose cuTensorMapEncodeTiled (CUDA < 12.0)")
+        })?;
+        let bytes = dtype_bytes(dtype) as u64;
+        let global_dim = [
+            inner_elems as u64,
+            rows as u64,
+            experts as u64,
+        ];
+        let global_strides = [inner_elems as u64 * bytes, inner_elems as u64 * rows as u64 * bytes];
+        let box_dim = [box_inner as u32, box_rows as u32, 1u32];
+        let elem_strides = [1u32, 1u32, 1u32];
+        let mut map = TensorMap { opaque: [0u8; 128] };
+        self.make_current()?;
+        // SAFETY: out-pointer is a valid, 64-byte aligned 128-byte object;
+        // arrays are valid for rank-3 reads; the device pointer refers to a
+        // live allocation owned by `buf`.
+        let r = unsafe {
+            (f)(
+                map.opaque.as_mut_ptr(),
+                dtype.raw(),
+                3,
+                buf.ptr as *mut c_void,
+                global_dim.as_ptr(),
+                global_strides.as_ptr(),
+                box_dim.as_ptr(),
+                elem_strides.as_ptr(),
+                cuda::TMAP_INTERLEAVE_NONE,
+                swizzle.raw(),
+                cuda::TMAP_L2_128B,
+                cuda::TMAP_OOB_NONE,
+            )
+        };
+        ensure!(
+            r == 0,
+            Internal,
+            "cuTensorMapEncodeTiled(3d): {}",
+            c.error_string(r)
+        );
+        Ok(map)
+    }
+
     /// Export an allocation for use by other processes (CUDA IPC).
     ///
     /// The returned 64-byte handle is process- and machine-stable; the peer

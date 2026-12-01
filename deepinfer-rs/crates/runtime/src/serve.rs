@@ -3042,6 +3042,98 @@ impl DeviceModel {
     /// same bound and exit per-segment from the device-resident offsets,
     /// so replays never depend on the actual per-expert counts.
     #[allow(clippy::too_many_arguments)]
+    /// The grouped-contiguous FP8 GEMM with the **tcgen05 fast path**
+    /// (G4): the MoE prefill hot path on the 5th-gen tensor cores,
+    /// with the dense path's sticky fallback to the portable grouped
+    /// kernel on the first driver/JIT rejection.
+    fn serve_gemm_fp8_grouped(
+        &self,
+        a: &Buffer,
+        a_sf: &Buffer,
+        b: &Buffer,
+        b_sf: &Buffer,
+        m_offsets: &Buffer,
+        d: &Buffer,
+        m_total: usize,
+        n: usize,
+        k: usize,
+        g: usize,
+    ) -> Result<()> {
+        if self.k.tcgen05_available()
+            && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
+            && m_total % 128 == 0
+        {
+            match self.k.gemm_fp8_grouped_nt_sm100(
+                a, a_sf, b, b_sf, m_offsets, d, m_total, n, k, g, &self.stream,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
+                        eprintln!(
+                            "[deepinfer] tcgen05 grouped GEMM rejected ({e});                              falling back to the portable kernel (sticky)"
+                        );
+                    }
+                    self.tcgen05_off
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        self.k
+            .gemm_fp8_grouped_nt(a, a_sf, b, b_sf, m_offsets, d, m_total, n, k, g, &self.stream)
+    }
+
+    /// The grouped-masked FP8 GEMM with the **tcgen05 fast path** (G4):
+    /// the MoE decode hot path. `cap % 128 != 0` shapes keep the
+    /// portable masked kernel (a shape property, not a failure); the
+    /// sticky flag covers driver/JIT rejections like the dense path.
+    fn serve_gemm_fp8_grouped_masked(
+        &self,
+        a: &Buffer,
+        a_sf: &Buffer,
+        b: &Buffer,
+        b_sf: &Buffer,
+        masked_m: &Buffer,
+        d: &Buffer,
+        cap: usize,
+        n: usize,
+        k: usize,
+        g: usize,
+    ) -> Result<()> {
+        if self.k.tcgen05_available()
+            && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
+            && cap % 128 == 0
+        {
+            match self.k.gemm_fp8_grouped_masked_nt_sm100(
+                a, a_sf, b, b_sf, masked_m, d, cap, n, k, g, &self.stream,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
+                        eprintln!(
+                            "[deepinfer] tcgen05 masked grouped GEMM rejected ({e});                              falling back to the portable kernel (sticky)"
+                        );
+                    }
+                    self.tcgen05_off
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        self.k.gemm_grouped_masked_nt(
+            a,
+            Some(a_sf),
+            b,
+            Some(b_sf),
+            masked_m,
+            d,
+            cap,
+            n,
+            k,
+            g,
+            GemmDType::Fp8,
+            &self.stream,
+        )
+    }
+
     fn serve_moe_prefill(&self, m: &MoeW, rows: usize, ws: &ServeWs) -> Result<()> {
         let cfg = &self.cfg;
         let hidden = cfg.moe.hidden;
@@ -3088,7 +3180,7 @@ impl DeviceModel {
                 let asf = ws.mpf_asf.as_ref().unwrap();
                 self.k
                     .quant_per_token_group(&perm, aq, asf, bound, hidden, 128, s)?;
-                self.k.gemm_fp8_grouped_nt(
+                self.serve_gemm_fp8_grouped(
                     aq,
                     asf,
                     m.routed_gate_up.q.as_ref().unwrap(),
@@ -3099,7 +3191,6 @@ impl DeviceModel {
                     2 * inter,
                     hidden,
                     e,
-                    s,
                 )?;
             }
             GemmDType::Nvfp4 => {
@@ -3157,7 +3248,7 @@ impl DeviceModel {
                 let asf = ws.mpf_asf2.as_ref().unwrap();
                 self.k
                     .quant_per_token_group(&silu, aq, asf, bound, inter, 128, s)?;
-                self.k.gemm_fp8_grouped_nt(
+                self.serve_gemm_fp8_grouped(
                     aq,
                     asf,
                     m.routed_down.q.as_ref().unwrap(),
@@ -3168,7 +3259,6 @@ impl DeviceModel {
                     hidden,
                     inter,
                     e,
-                    s,
                 )?;
             }
             GemmDType::Nvfp4 => {
@@ -3301,19 +3391,17 @@ impl DeviceModel {
                 let asf = ws.moe_asf.as_ref().unwrap();
                 self.k
                     .quant_per_token_group(&ws.moe_perm, aq, asf, rows, hidden, 128, s)?;
-                self.k.gemm_grouped_masked_nt(
+                self.serve_gemm_fp8_grouped_masked(
                     aq,
-                    Some(asf),
+                    asf,
                     m.routed_gate_up.q.as_ref().unwrap(),
-                    m.routed_gate_up.sf.as_ref(),
+                    m.routed_gate_up.sf.as_ref().unwrap(),
                     &ws.moe_counters,
                     &ws.moe_act,
                     cap,
                     2 * inter,
                     hidden,
                     e,
-                    GemmDType::Fp8,
-                    s,
                 )?;
             }
             GemmDType::Bf16 => {
@@ -3382,19 +3470,17 @@ impl DeviceModel {
                 let asf = ws.moe_asf2.as_ref().unwrap();
                 self.k
                     .quant_per_token_group(&ws.moe_silu, aq, asf, rows, inter, 128, s)?;
-                self.k.gemm_grouped_masked_nt(
+                self.serve_gemm_fp8_grouped_masked(
                     aq,
-                    Some(asf),
+                    asf,
                     m.routed_down.q.as_ref().unwrap(),
-                    m.routed_down.sf.as_ref(),
+                    m.routed_down.sf.as_ref().unwrap(),
                     &ws.moe_counters,
                     &ws.moe_down,
                     cap,
                     hidden,
                     inter,
                     e,
-                    GemmDType::Fp8,
-                    s,
                 )?;
             }
             GemmDType::Bf16 => {

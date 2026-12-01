@@ -40,6 +40,8 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
 pub(crate) const KERNEL_NAMES_SM100: &[&str] = &[
     "di_gemm_fp8_nt_sm100a_kernel",
     "di_gemm_nvfp4_nt_sm100a_kernel",
+    "di_gemm_fp8_grouped_nt_sm100a_kernel",
+    "di_gemm_fp8_grouped_masked_nt_sm100a_kernel",
 ];
 
 /// Kernel entry points defined in `kernels/gemm.cu` under the AMD MFMA
@@ -231,7 +233,7 @@ impl Kernels {
             }
         }
         // Tensor maps (cached; the workspace buffers are stable per site).
-        let key = (a.ptr(), b.ptr(), m, n, k, 0u8);
+        let key = (a.ptr(), b.ptr(), m, n, k, 0usize, 0u8);
         let maps = {
             let mut cache = self.tm_cache.lock().expect("tensor-map cache poisoned");
             if !cache.contains_key(&key) {
@@ -346,7 +348,7 @@ impl Kernels {
         // Packed-operand tensor maps: the inner extent is k/2 BYTES
         // (two e2m1 nibbles each); the 128 B swizzle atoms and box
         // shapes are the fp8 path's.
-        let key = (a_q.ptr(), b_q.ptr(), m, n, k, 1u8);
+        let key = (a_q.ptr(), b_q.ptr(), m, n, k, 0usize, 1u8);
         let maps = {
             let mut cache = self.tm_cache.lock().expect("tensor-map cache poisoned");
             if !cache.contains_key(&key) {
@@ -712,6 +714,229 @@ impl Kernels {
                 .i32(k as i32)
                 .i32(g as i32)
                 .i32(dtype as i32),
+            stream,
+        )
+    }
+    /// **Grouped-contiguous FP8 GEMM on the tcgen05 tensor cores** —
+    /// [`Kernels::gemm_fp8_grouped_nt`] semantics (the MoE prefill hot
+    /// path, DeepGEMM `m_grouped_gemm_nt_contiguous`): the per-expert B
+    /// tiles ride one rank-3 TMA descriptor (`[g, n, k]`, expert-major),
+    /// the scale factors are read per expert, and every CTA derives its
+    /// expert from the 128-aligned `m_offsets` segments. Same tile shape,
+    /// numerics contract (tolerance vs the portable grouped kernel) and
+    /// determinism guarantees as [`Kernels::gemm_fp8_nt_sm100`].
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the module is unavailable
+    /// (non-Blackwell or non-CUDA device) or shapes violate the grouped
+    /// fp8 contract; [`Error::Internal`] on driver/JIT failures.
+    pub fn gemm_fp8_grouped_nt_sm100(
+        &self,
+        a: &Buffer,
+        a_sf: &Buffer,
+        b: &Buffer,
+        b_sf: &Buffer,
+        m_offsets: &Buffer,
+        d: &Buffer,
+        m_total: usize,
+        n: usize,
+        k: usize,
+        g: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        ensure!(
+            self.tcgen05_available(),
+            InvalidArgument,
+            "tcgen05 grouped GEMM unavailable (needs CUDA cc >= 10.0)"
+        );
+        ensure!(
+            g > 0 && n > 0 && k > 0 && k % 128 == 0,
+            InvalidArgument,
+            "grouped gemm bad shape"
+        );
+        ensure!(
+            m_total % 128 == 0,
+            InvalidArgument,
+            "m_total must be 128-aligned (got {m_total})"
+        );
+        let f = self.f("di_gemm_fp8_grouped_nt_sm100a_kernel")?;
+        {
+            let mut set = self
+                .sm100_grouped_smem_set
+                .lock()
+                .expect("sm100 grouped smem flag poisoned");
+            if !*set {
+                f.set_max_dynamic_smem(self.device(), SM100_SMEM_BYTES)?;
+                *set = true;
+            }
+        }
+        // A: the same 2D map as dense over [m_total, k]; B: rank-3 over
+        // [g, n, k] (expert-major, box depth 1).
+        let key = (a.ptr(), b.ptr(), m_total, n, k, g, 1u8);
+        let maps = {
+            let mut cache = self.tm_cache.lock().expect("tensor-map cache poisoned");
+            if !cache.contains_key(&key) {
+                if cache.len() >= SM100_TM_CACHE_CAP {
+                    cache.clear();
+                }
+                let ta = self.device().encode_tensor_map_2d(
+                    a,
+                    TmDType::U8,
+                    k,
+                    m_total,
+                    128,
+                    SM100_BM,
+                    TmSw::Sw128,
+                )?;
+                let tb = self.device().encode_tensor_map_3d(
+                    b,
+                    TmDType::U8,
+                    k,
+                    n,
+                    g,
+                    128,
+                    SM100_BN,
+                    TmSw::Sw128,
+                )?;
+                cache.insert(key, (ta, tb));
+            }
+            *cache.get(&key).expect("just inserted")
+        };
+        let grid = (
+            (n as u64).div_ceil(SM100_BN as u64) as u32,
+            (m_total as u64).div_ceil(SM100_BM as u64) as u32,
+            1,
+        );
+        f.launch(
+            self.device(),
+            Launch {
+                grid,
+                block: (256, 1, 1),
+                shared: SM100_SMEM_BYTES,
+            },
+            &KernelArgs::new()
+                .tensor_map(&maps.0)
+                .tensor_map(&maps.1)
+                .ptr(a_sf)
+                .ptr(b_sf)
+                .ptr(m_offsets)
+                .ptr(d)
+                .i32(m_total as i32)
+                .i32(n as i32)
+                .i32(k as i32)
+                .i32(g as i32),
+            stream,
+        )
+    }
+
+    /// **Grouped-masked FP8 GEMM on the tcgen05 tensor cores** —
+    /// [`Kernels::gemm_grouped_masked_nt`] semantics at `GemmDType::Fp8`
+    /// (the MoE decode hot path): grid `(ceil(N/BN), cap/BM, G)` with
+    /// the expert on `blockIdx.z`, the A side a 2D map over `[g * cap,
+    /// k]` at the expert's row base, `masked_m` read **on device** at
+    /// epilogue time (graph replay picks up the current counts — no host
+    /// readback), and only rows `r < min(masked_m[g], cap)` written.
+    /// Requires `cap % 128 == 0` (the tile-pure expert contract); other
+    /// capacities keep the portable masked kernel.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the module is unavailable, or on
+    /// shape violations; [`Error::Internal`] on driver/JIT failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_fp8_grouped_masked_nt_sm100(
+        &self,
+        a: &Buffer,
+        a_sf: &Buffer,
+        b: &Buffer,
+        b_sf: &Buffer,
+        masked_m: &Buffer,
+        d: &Buffer,
+        cap: usize,
+        n: usize,
+        k: usize,
+        g: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        ensure!(
+            self.tcgen05_available(),
+            InvalidArgument,
+            "tcgen05 grouped GEMM unavailable (needs CUDA cc >= 10.0)"
+        );
+        ensure!(
+            g > 0 && n > 0 && k > 0 && k % 128 == 0 && cap > 0,
+            InvalidArgument,
+            "masked grouped gemm bad shape"
+        );
+        ensure!(
+            cap % 128 == 0,
+            InvalidArgument,
+            "the tcgen05 masked path needs cap % 128 == 0 (got {cap}); keep the portable kernel"
+        );
+        let f = self.f("di_gemm_fp8_grouped_masked_nt_sm100a_kernel")?;
+        {
+            let mut set = self
+                .sm100_grouped_smem_set
+                .lock()
+                .expect("sm100 grouped smem flag poisoned");
+            if !*set {
+                f.set_max_dynamic_smem(self.device(), SM100_SMEM_BYTES)?;
+                *set = true;
+            }
+        }
+        let rows = g * cap;
+        let key = (a.ptr(), b.ptr(), rows, n, k, g, 2u8);
+        let maps = {
+            let mut cache = self.tm_cache.lock().expect("tensor-map cache poisoned");
+            if !cache.contains_key(&key) {
+                if cache.len() >= SM100_TM_CACHE_CAP {
+                    cache.clear();
+                }
+                let ta = self.device().encode_tensor_map_2d(
+                    a,
+                    TmDType::U8,
+                    k,
+                    rows,
+                    128,
+                    SM100_BM,
+                    TmSw::Sw128,
+                )?;
+                let tb = self.device().encode_tensor_map_3d(
+                    b,
+                    TmDType::U8,
+                    k,
+                    n,
+                    g,
+                    128,
+                    SM100_BN,
+                    TmSw::Sw128,
+                )?;
+                cache.insert(key, (ta, tb));
+            }
+            *cache.get(&key).expect("just inserted")
+        };
+        let grid = (
+            (n as u64).div_ceil(SM100_BN as u64) as u32,
+            (cap / SM100_BM) as u32,
+            g as u32,
+        );
+        f.launch(
+            self.device(),
+            Launch {
+                grid,
+                block: (256, 1, 1),
+                shared: SM100_SMEM_BYTES,
+            },
+            &KernelArgs::new()
+                .tensor_map(&maps.0)
+                .tensor_map(&maps.1)
+                .ptr(a_sf)
+                .ptr(b_sf)
+                .ptr(masked_m)
+                .ptr(d)
+                .i32(cap as i32)
+                .i32(n as i32)
+                .i32(k as i32)
+                .i32(g as i32),
             stream,
         )
     }

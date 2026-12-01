@@ -508,7 +508,9 @@ pub struct DeviceModel {
     /// Whether the tcgen05 GEMM path is disabled — by the environment
     /// (`DEEPINFER_TCGEN05=0`) or stickily after the first driver/JIT
     /// rejection (interior mutability: `gemm` takes `&self`).
-    tcgen05_off: std::sync::atomic::AtomicBool,
+    /// Sticky tcgen05 kill switch shared by the dense and grouped fast
+    /// paths (crate-visible: the serve methods route through it too).
+    pub(crate) tcgen05_off: std::sync::atomic::AtomicBool,
 }
 
 /// Converts the config cache format to the device kernel format id.
@@ -4753,6 +4755,147 @@ mod tests {
         let e = rel_err(&g1, &g2);
         assert!(e < 0.2, "tcgen05 nvfp4 vs weight-only rel err {e}");
         assert!(g2.iter().all(|v| v.is_finite()));
+    }
+
+    /// G4 grouped tcgen05: the grouped-contiguous FP8 GEMM vs the
+    /// portable grouped kernel (Blackwell only; skipped elsewhere) —
+    /// same tolerance class as the dense tcgen05-vs-portable golden.
+    #[test]
+    fn tcgen05_grouped_gemm_matches_portable() {
+        let Some(dev) = gpu_device() else { return };
+        let is_sm100 = match dev.props().arch {
+            deepinfer_gpu::GpuArch::Sm(m, _) => m >= 10,
+            _ => false,
+        } && dev.backend() == Backend::Cuda;
+        if !is_sm100 {
+            eprintln!("note: not a Blackwell CUDA device; grouped tcgen05 test skipped");
+            return;
+        }
+        let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
+        assert!(k.tcgen05_available());
+        let (n, kk, g) = (256usize, 256usize, 4usize);
+        // Segments: [0, 128, 384, 512, 640] — m_total = 640 (128-aligned).
+        let seg = [128usize, 256, 128, 128];
+        let m_total: usize = seg.iter().sum();
+        let offsets: Vec<i32> =
+            std::iter::once(0)
+                .chain(seg.iter().scan(0, |acc, &v| {
+                    *acc += v;
+                    Some(*acc as i32)
+                }))
+                .collect();
+        let mut rng = deepinfer_core::rng::Philox::new(9, 4);
+        let a: Vec<f32> = (0..m_total * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
+        let mut bq_all = Vec::new();
+        let mut bsf_all = Vec::new();
+        for _ in 0..g {
+            let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let (bq, bsf) = deepinfer_fp8::quantize_weight_per_block(&b, n, kk, 128, 128).unwrap();
+            bq_all.extend_from_slice(&bq);
+            bsf_all.extend_from_slice(&bsf);
+        }
+        let aq_b = dev.alloc_from(&aq).unwrap();
+        let asf_b = dev.alloc_from(&asf).unwrap();
+        let bq_b = dev.alloc_from(&bq_all).unwrap();
+        let bsf_b = dev.alloc_from(&bsf_all).unwrap();
+        let offs_b = dev.alloc_from(&offsets).unwrap();
+        let d1 = dev.alloc(m_total * n * 4).unwrap();
+        let d2 = dev.alloc(m_total * n * 4).unwrap();
+        let s = dev.stream().unwrap();
+        k.gemm_fp8_grouped_nt(
+            &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s,
+        )
+        .unwrap();
+        k.gemm_fp8_grouped_nt_sm100(
+            &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s,
+        )
+        .unwrap();
+        s.synchronize().unwrap();
+        let mut r1 = vec![0.0f32; m_total * n];
+        let mut r2 = vec![0.0f32; m_total * n];
+        dev.read(&d1, &mut r1).unwrap();
+        dev.read(&d2, &mut r2).unwrap();
+        let e = rel_err(&r1, &r2);
+        assert!(e < 1e-3, "grouped tcgen05 vs portable rel err {e}");
+        assert!(r2.iter().all(|v| v.is_finite()));
+    }
+
+    /// G4 grouped tcgen05: the grouped-MASKED FP8 GEMM vs the portable
+    /// masked kernel (Blackwell only) — only each expert's valid rows
+    /// are written and compared; `masked_m` includes 0, partial and
+    /// saturated experts.
+    #[test]
+    fn tcgen05_masked_grouped_gemm_matches_portable() {
+        let Some(dev) = gpu_device() else { return };
+        let is_sm100 = match dev.props().arch {
+            deepinfer_gpu::GpuArch::Sm(m, _) => m >= 10,
+            _ => false,
+        } && dev.backend() == Backend::Cuda;
+        if !is_sm100 {
+            eprintln!("note: not a Blackwell CUDA device; masked grouped tcgen05 test skipped");
+            return;
+        }
+        let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
+        let (n, kk, g, cap) = (256usize, 256usize, 4usize, 128usize);
+        let masked = [17i32, 128, 0, 64];
+        let rows = g * cap;
+        let mut rng = deepinfer_core::rng::Philox::new(13, 6);
+        let a: Vec<f32> = (0..rows * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
+        let mut bq_all = Vec::new();
+        let mut bsf_all = Vec::new();
+        for _ in 0..g {
+            let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let (bq, bsf) = deepinfer_fp8::quantize_weight_per_block(&b, n, kk, 128, 128).unwrap();
+            bq_all.extend_from_slice(&bq);
+            bsf_all.extend_from_slice(&bsf);
+        }
+        let aq_b = dev.alloc_from(&aq).unwrap();
+        let asf_b = dev.alloc_from(&asf).unwrap();
+        let bq_b = dev.alloc_from(&bq_all).unwrap();
+        let bsf_b = dev.alloc_from(&bsf_all).unwrap();
+        let mm_b = dev.alloc_from(&masked).unwrap();
+        let d1 = dev.alloc(rows * n * 4).unwrap();
+        let d2 = dev.alloc(rows * n * 4).unwrap();
+        let s = dev.stream().unwrap();
+        k.gemm_grouped_masked_nt(
+            &aq_b,
+            Some(&asf_b),
+            &bq_b,
+            Some(&bsf_b),
+            &mm_b,
+            &d1,
+            cap,
+            n,
+            kk,
+            g,
+            deepinfer_kernels::GemmDType::Fp8,
+            &s,
+        )
+        .unwrap();
+        k.gemm_fp8_grouped_masked_nt_sm100(
+            &aq_b, &asf_b, &bq_b, &bsf_b, &mm_b, &d2, cap, n, kk, g, &s,
+        )
+        .unwrap();
+        s.synchronize().unwrap();
+        let mut r1 = vec![0.0f32; rows * n];
+        let mut r2 = vec![0.0f32; rows * n];
+        dev.read(&d1, &mut r1).unwrap();
+        dev.read(&d2, &mut r2).unwrap();
+        // Compare only the valid rows of each expert (masked semantics;
+        // the tcgen05 path leaves invalid rows untouched, so does the
+        // comparison).
+        let mut worst = 0.0f32;
+        for gi in 0..g {
+            let valid = (masked[gi].max(0) as usize).min(cap);
+            for r in 0..valid {
+                let base = (gi * cap + r) * n;
+                worst = worst.max(rel_err(&r1[base..base + n], &r2[base..base + n]));
+            }
+        }
+        assert!(worst < 1e-3, "masked grouped tcgen05 vs portable rel err {worst}");
+        assert!(r2.iter().all(|v| v.is_finite()));
     }
 
     /// The AMD MFMA FP8 GEMM vs the scalar path (Instinct + the
