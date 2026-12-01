@@ -2360,7 +2360,14 @@ enum PdCoord {
         feed: Receiver<deepinfer_pd::PdServerConn>,
         /// Link request id -> (scheduler id, ship-through handle,
         /// shipper).
-        link_ids: HashMap<u64, (u64, deepinfer_pd::PdConnHandle, std::sync::Arc<deepinfer_pd::PdShipper>)>,
+        link_ids: HashMap<
+            u64,
+            (
+                u64,
+                deepinfer_pd::PdConnHandle,
+                std::sync::Arc<deepinfer_pd::PdShipper>,
+            ),
+        >,
     },
 }
 
@@ -2445,8 +2452,7 @@ fn coordinator(
                     for ev in events {
                         match ev {
                             crate::pd::PdClientEvent::Ready { req, chain, anchor } => {
-                                let Some((submit, reply, was_pi, _)) = pending.remove(&req)
-                                else {
+                                let Some((submit, reply, was_pi, _)) = pending.remove(&req) else {
                                     continue;
                                 };
                                 peers[was_pi].parked = peers[was_pi].parked.saturating_sub(1);
@@ -2705,8 +2711,7 @@ fn coordinator(
                         if submit.prompt.len() >= 2 {
                             if !peers.is_empty() && pending.len() < *max_inflight {
                                 for _ in 0..peers.len() {
-                                    let Some(pi) =
-                                        pick_peer(peers, *max_inflight, None, cursor)
+                                    let Some(pi) = pick_peer(peers, *max_inflight, None, cursor)
                                     else {
                                         break;
                                     };
@@ -2908,10 +2913,7 @@ fn coordinator(
                     link_ids.retain(|link_id, (sid, _conn, shipper)| {
                         if *sid == id {
                             if reason != StopReason::Transferred {
-                                shipper.abort(
-                                    *link_id,
-                                    "request failed at the prefill role",
-                                );
+                                shipper.abort(*link_id, "request failed at the prefill role");
                             }
                             false
                         } else {
@@ -4636,9 +4638,7 @@ mod tests {
         let page = deepinfer_kernels::SERVE_PAGE;
         let pp_log = std::sync::Arc::new(std::sync::Mutex::new(StreamLog::default()));
         let dp_log = std::sync::Arc::new(std::sync::Mutex::new(StreamLog::default()));
-        let geometry = StreamEngine::new(64, pp_log.clone())
-            .pd_geometry()
-            .unwrap();
+        let geometry = StreamEngine::new(64, pp_log.clone()).pd_geometry().unwrap();
         let (client, service_conns) = pd::duplex_pair(&geometry, 8).unwrap();
         let pp_metrics = metrics::shared();
         let pp = start_pd(
@@ -4671,9 +4671,10 @@ mod tests {
         )
         .unwrap();
         let mono = start(
-            StreamEngine::new(64, std::sync::Arc::new(std::sync::Mutex::new(
-                StreamLog::default(),
-            ))),
+            StreamEngine::new(
+                64,
+                std::sync::Arc::new(std::sync::Mutex::new(StreamLog::default())),
+            ),
             0,
             stream_sched_cfg(),
             metrics::shared(),
@@ -4755,18 +4756,18 @@ mod tests {
             )))
         }
         fn open(&self) {
-            let mut g = self.0.0.lock().unwrap();
+            let mut g = self.0 .0.lock().unwrap();
             *g = true;
             drop(g);
-            self.0.1.notify_all();
+            self.0 .1.notify_all();
         }
         fn close(&self) {
-            *self.0.0.lock().unwrap() = false;
+            *self.0 .0.lock().unwrap() = false;
         }
         fn wait(&self) {
-            let mut g = self.0.0.lock().unwrap();
+            let mut g = self.0 .0.lock().unwrap();
             while !*g {
-                g = self.0.1.wait(g).unwrap();
+                g = self.0 .1.wait(g).unwrap();
             }
         }
     }

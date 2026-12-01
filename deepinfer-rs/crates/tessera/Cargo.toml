@@ -1,0 +1,15 @@
+[package]
+name = "deepinfer-tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tessera interop for DeepInfer-rs: config/weights bridge to the tessera graph IR, hardware routing to tessera backends (Metal/ROCm/CUDA/CPU), a managed `tessera serve` sidecar speaking the OpenAI API, and a portable KV hand-off format for heterogeneous prefill/decode (see docs/TESSERA.md)"
+
+[lints]
+workspace = true
+
+[dependencies]
+deepinfer-core = { workspace = true }
+deepinfer-pd = { workspace = true }
+deepinfer-runtime = { path = "../runtime" }

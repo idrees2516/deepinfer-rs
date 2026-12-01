@@ -37,6 +37,7 @@ use crate::config::ServerConfig;
 use crate::engine::{Finish, ServingHandle, StreamEvent, Submit};
 use crate::http::{ChunkedWriter, HttpRequest, Response};
 use crate::metrics::{unix_now, SharedMetrics};
+use crate::tessera::ProxyOutcome;
 
 /// Per-connection context shared by all workers.
 pub struct ApiCtx {
@@ -44,6 +45,9 @@ pub struct ApiCtx {
     pub cfg: ServerConfig,
     /// The serving engine.
     pub engine: ServingHandle,
+    /// The tessera sidecar, when the server routes to one (see
+    /// [`crate::tessera`] and `docs/TESSERA.md`).
+    pub tessera: Option<Arc<deepinfer_tessera::sidecar::TesseraServe>>,
     /// Metrics.
     pub metrics: SharedMetrics,
     /// Engine kind label (`cpu` / `gpu`).
@@ -71,6 +75,7 @@ impl ApiCtx {
         ApiCtx {
             cfg,
             engine,
+            tessera: None,
             metrics,
             engine_kind: engine_kind.to_string(),
             tokenizer,
@@ -78,6 +83,16 @@ impl ApiCtx {
             vocab_bytes,
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// Attaches a tessera sidecar (enables the proxy route; see
+    /// [`crate::tessera`]).
+    pub fn with_tessera(
+        mut self,
+        serve: Option<Arc<deepinfer_tessera::sidecar::TesseraServe>>,
+    ) -> ApiCtx {
+        self.tessera = serve;
+        self
     }
 
     fn next_completion_id(&self, prefix: &str) -> String {
@@ -184,6 +199,15 @@ pub fn route(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> Op
         return Some(unavailable(
             "this server runs the P/D prefill role; route generation to the decode-role peer",
         ));
+    }
+
+    // Tessera sidecar proxy: takes the generation routes for
+    // model-matched (or route-all) requests; everything else falls
+    // through to the native engine.
+    match crate::tessera::try_route(ctx, stream, req) {
+        ProxyOutcome::Native => {}
+        ProxyOutcome::Handled(response) => return Some(cors(ctx, response)),
+        ProxyOutcome::Streamed => return None,
     }
 
     match (req.method.as_str(), req.path.as_str()) {

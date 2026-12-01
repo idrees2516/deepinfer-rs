@@ -21,6 +21,7 @@ deepinfer-grammar = { workspace = true }
 deepinfer-mtp = { workspace = true }
 deepinfer-kernels = { path = "../kernels" }
 deepinfer-pd = { workspace = true }
+deepinfer-tessera = { path = "../tessera" }
 
 [[bin]]
 name = "deepinfer-server"

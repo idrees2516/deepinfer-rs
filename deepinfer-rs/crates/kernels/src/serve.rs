@@ -459,7 +459,7 @@ impl Kernels {
             let warps = 8u32; // ATT_WARPS
             let hblocks = nh.div_ceil(8) as u32;
             let jblocks = max_cols.div_ceil(16) as u32; // upper bound of the
-            // quantized prefix (the kernel clips to knb * qb itself)
+                                                        // quantized prefix (the kernel clips to knb * qb itself)
             let tiles = jblocks * hblocks;
             let grid_x = tiles.div_ceil(warps).max(1);
             let fm = self.f("di_serve_thunder_logits_mma_kernel")?;

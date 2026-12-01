@@ -50,6 +50,7 @@ pub mod metrics;
 pub mod pd;
 pub mod prefix;
 pub mod spec;
+pub mod tessera;
 
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -139,15 +140,32 @@ impl Server {
                 },
             )?,
         };
-        let ctx = Arc::new(ApiCtx::new(
-            cfg.clone(),
-            handle.clone(),
-            metrics.clone(),
-            engine_kind,
-            tokenizer,
-            eos_id,
-            vocab_bytes,
-        ));
+        let tessera = match &cfg.tessera {
+            Some(tessera) => {
+                let mut options = deepinfer_tessera::sidecar::TesseraServeOptions::new(
+                    &tessera.binary,
+                    &tessera.model,
+                );
+                options.port = tessera.port;
+                options.ready_timeout = std::time::Duration::from_secs(tessera.ready_timeout_secs);
+                Some(Arc::new(deepinfer_tessera::sidecar::TesseraServe::spawn(
+                    &options,
+                )?))
+            }
+            None => None,
+        };
+        let ctx = Arc::new(
+            ApiCtx::new(
+                cfg.clone(),
+                handle.clone(),
+                metrics.clone(),
+                engine_kind,
+                tokenizer,
+                eos_id,
+                vocab_bytes,
+            )
+            .with_tessera(tessera),
+        );
         let draining = Arc::new(AtomicBool::new(false));
         let conns = Arc::new(AtomicUsize::new(0));
         let accept_listener = listener

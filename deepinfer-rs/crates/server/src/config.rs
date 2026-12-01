@@ -5,6 +5,85 @@
 use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
 
+/// Tessera backend proxy configuration (the "any model" leg of the
+/// tessera bridge — see `docs/TESSERA.md` and the
+/// `deepinfer-tessera` crate): when set, the server spawns a managed
+/// `tessera-serve` sidecar and proxies generation requests to it,
+/// either for every request (`route_all`) or for requests whose
+/// `model` field names the sidecar's model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TesseraConfig {
+    /// The `tessera-serve` binary (PATH is used when bare).
+    pub binary: String,
+    /// The model the sidecar serves: a tessera recipe id
+    /// (`qwen3-0.6b`), an `hf:<owner>/<name>` spec, or a checkpoint
+    /// directory path.
+    pub model: String,
+    /// Route **every** generation request to the sidecar (benchmarks,
+    /// foreign-model-only deployments); `false` routes by the
+    /// request's `model` field only.
+    pub route_all: bool,
+    /// Fixed sidecar port; `None` probes a free loopback port.
+    pub port: Option<u16>,
+    /// How long to wait for the sidecar's `/health` after spawn.
+    pub ready_timeout_secs: u64,
+}
+
+impl Default for TesseraConfig {
+    fn default() -> Self {
+        TesseraConfig {
+            binary: "tessera-serve".to_string(),
+            model: String::new(),
+            route_all: false,
+            port: None,
+            ready_timeout_secs: 120,
+        }
+    }
+}
+
+impl TesseraConfig {
+    /// Parses the `tessera` config object.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on malformed values or unknown
+    /// keys.
+    pub fn from_json(json: &Json) -> Result<TesseraConfig> {
+        let Json::Obj(pairs) = json else {
+            return Err(Error::invalid("tessera config must be an object"));
+        };
+        let mut cfg = TesseraConfig::default();
+        for (key, val) in pairs {
+            match key.as_str() {
+                "binary" => cfg.binary = str_val(val, "tessera.binary")?.to_string(),
+                "model" => cfg.model = str_val(val, "tessera.model")?.to_string(),
+                "route_all" => cfg.route_all = bool_val(val, "tessera.route_all")?,
+                "port" => {
+                    cfg.port = Some(u16::try_from(u64_val(val, "tessera.port")?).map_err(bad)?)
+                }
+                "ready_timeout_secs" => {
+                    cfg.ready_timeout_secs = u64_val(val, "tessera.ready_timeout_secs")?
+                }
+                other => {
+                    return Err(Error::invalid(format!(
+                        "unknown tessera config key {other:?}"
+                    )))
+                }
+            }
+        }
+        ensure!(
+            !cfg.model.is_empty(),
+            InvalidArgument,
+            "tessera config needs a model"
+        );
+        ensure!(
+            cfg.ready_timeout_secs >= 1,
+            InvalidArgument,
+            "tessera.ready_timeout_secs must be >= 1"
+        );
+        Ok(cfg)
+    }
+}
+
 /// Server-side limits and addresses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
@@ -65,6 +144,9 @@ pub struct ServerConfig {
     /// control): requests whose prompt encodes longer are rejected
     /// with a `400` before they reach the scheduler.
     pub max_prompt_tokens: usize,
+    /// Tessera sidecar proxy configuration; `None` serves the native
+    /// model only (see [`TesseraConfig`]).
+    pub tessera: Option<TesseraConfig>,
 }
 
 impl Default for ServerConfig {
@@ -96,6 +178,7 @@ impl Default for ServerConfig {
             pd_peer: None,
             pd_peers: None,
             pd_max_inflight: 32,
+            tessera: None,
         }
     }
 }
@@ -161,6 +244,7 @@ impl ServerConfig {
                     cfg.pd_max_inflight =
                         usize::try_from(u64_val(val, "pd_max_inflight")?).map_err(bad)?
                 }
+                "tessera" => cfg.tessera = Some(TesseraConfig::from_json(val)?),
                 "scheduler" => {
                     let Json::Obj(spairs) = val else {
                         return Err(Error::invalid("scheduler must be an object"));
@@ -305,6 +389,30 @@ impl ServerConfig {
                 self.max_prompt_tokens = n;
             }
         }
+        // Tessera sidecar overrides: `TESSERA_MODEL` alone enables
+        // the proxy with defaults; the rest refine it.
+        if let Some(v) = get("DEEPINFER_SERVER_TESSERA_MODEL") {
+            let mut tessera = self.tessera.take().unwrap_or_default();
+            tessera.model = v;
+            self.tessera = Some(tessera);
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_TESSERA_BINARY") {
+            if let Some(tessera) = self.tessera.as_mut() {
+                tessera.binary = v;
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_TESSERA_ROUTE_ALL") {
+            if let Some(tessera) = self.tessera.as_mut() {
+                tessera.route_all = matches!(v.as_str(), "1" | "true" | "yes");
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_TESSERA_PORT") {
+            if let Ok(p) = v.parse::<u16>() {
+                if let Some(tessera) = self.tessera.as_mut() {
+                    tessera.port = Some(p);
+                }
+            }
+        }
         self
     }
 
@@ -369,6 +477,23 @@ impl ServerConfig {
                 key.len() >= 8,
                 InvalidArgument,
                 "api_key must be at least 8 characters"
+            );
+        }
+        if let Some(tessera) = &self.tessera {
+            ensure!(
+                !tessera.model.is_empty(),
+                InvalidArgument,
+                "tessera config needs a model"
+            );
+            ensure!(
+                !tessera.binary.is_empty(),
+                InvalidArgument,
+                "tessera config needs a binary"
+            );
+            ensure!(
+                tessera.ready_timeout_secs >= 1,
+                InvalidArgument,
+                "tessera.ready_timeout_secs must be >= 1"
             );
         }
         Ok(())

@@ -293,7 +293,11 @@ impl Kernels {
             InvalidArgument,
             "nvfp4 activation quantization needs cols % 16 == 0 (got {cols})"
         );
-        ensure!(rows > 0, InvalidArgument, "nvfp4 quantization needs rows > 0");
+        ensure!(
+            rows > 0,
+            InvalidArgument,
+            "nvfp4 quantization needs rows > 0"
+        );
         let warps_per_block = 256 / self.warp_size() as usize;
         let total_warps = rows * (cols / 16);
         let grid = total_warps.div_ceil(warps_per_block);

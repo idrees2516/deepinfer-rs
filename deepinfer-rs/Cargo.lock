@@ -459,6 +459,7 @@ dependencies = [
  "deepinfer-runtime",
  "deepinfer-sampler",
  "deepinfer-scheduler",
+ "deepinfer-tessera",
 ]
 
 [[package]]
@@ -466,6 +467,15 @@ name = "deepinfer-swa"
 version = "0.1.0"
 dependencies = [
  "deepinfer-core",
+]
+
+[[package]]
+name = "deepinfer-tessera"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+ "deepinfer-pd",
+ "deepinfer-runtime",
 ]
 
 [[package]]

@@ -1,0 +1,19 @@
+[package]
+name = "tessera-bridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The DeepInfer-to-tessera model bridge: maps our DeepSeek-V4.1-Flash configuration onto the real tessera MLA model description, traces it through the real tessera tracer, and emits graph JSON verified by tessera's own verifier (see docs/TESSERA.md)"
+
+# Standalone on purpose: it links both the deepinfer-rs workspace crates
+# and the tessera checkout, so it stays OUT of the deepinfer-rs
+# workspace (whose zero-dependency rule it would break). Run through
+# scripts/tessera-bridge.sh, which checks the checkout out.
+[workspace]
+
+[dependencies]
+deepinfer-core = { path = "../../crates/core" }
+deepinfer-runtime = { path = "../../crates/runtime" }
+deepinfer-tessera = { path = "../../crates/tessera" }
+tessera-models = { path = "../../../tessera-src/engine/models" }
+tessera-graph = { path = "../../../tessera-src/engine/ir/graph" }

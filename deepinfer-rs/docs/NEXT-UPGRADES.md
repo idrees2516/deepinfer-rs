@@ -428,6 +428,7 @@ Everything in the P0/P1 plan above is now implemented:
 | P2-11b multi-peer routing | done | `PdStartup.clients`, least-loaded + re-route, `--pd-peers`, `pd_reroutes` (second batch) |
 | tcgen05 NVFP4 (mxf4nvf4 4X) | done, hardware-gated | `di_gemm_nvfp4_nt_sm100a_kernel`, `di_quant_nvfp4_act_kernel`, dense-GEMM dispatch (second batch) |
 | DSA mma-fragment logits | done, opt-in | `di_serve_thunder_logits_mma_kernel` + vec `tail_only` companion, `DEEPINFER_SERVE_MMA=1` (second batch) |
+| tessera interop (any model / any hardware) | done | `crates/tessera` (`config_map`, `manifest`, `route`, `sidecar`, `kvhandoff`), server `TesseraConfig` + the `/v1` proxy route, `scripts/tessera-bridge` (graph JSON verified by tessera's own verifier — see `docs/TESSERA.md`) |
 
 Also landed with this batch: the **offline CUDA compile gate**
 (`scripts/check-cuda.py`: NVRTC + ptxas over sm_80/90/100/100a/103a — it
@@ -530,8 +531,40 @@ pattern, same tail-split, same golden entry shape.
 
 **Edit**: `crates/kernels/kernels/serve.cu`, `crates/kernels/src/serve.rs`.
 
-### Watch list (unchanged)
+### N7 — Tessera interop follow-ups (the bridge landed; deepen it)
+
+Legs A/B/C of the tessera integration are in (any-hardware graph
+bridge, any-model sidecar proxy, portable KV hand-off —
+`docs/TESSERA.md`; the bridge run is live-validated: a 2264-node
+forward graph that passes tessera's verifier). The follow-ups, in
+value order:
+
+1. **Weights-prep tool + interp parity golden** — materialize the
+   Leg A folds (grouped output-LoRA `W_o = wo·wv` recovery, fused
+   `w_gate_up` splits), bind a real V4.1 checkpoint into
+   `tessera-interp`, and pin a logits-parity golden against our CPU
+   engine. This is the step that turns "the graph verifies" into
+   "the numbers match".
+2. **YOCO cross-decoder upstream** — their description family has
+   no cross-attention-into-earlier-layers form; our self-decoder maps
+   today, the cross stack does not. Watch their `mla`/`decoder`
+   crates for a form, or hand-trace it against their DSL (`Kept` +
+   `Attend` with `Mask::Back` express the ops).
+3. **Tessera-side KV page ingestion** — the decode peer that reads
+   `TKV1` frames into its kept-row pages (descriptor-driven);
+   completes heterogeneous P/D end-to-end.
+4. **DSA indexer parity** — either an upstream description reading
+   the residual stream, or our conv cascade + lightning-quant blocks
+   as a `tessera-guest` recipe module.
+
+**Edit**: `crates/tessera` (new `prepare` module),
+`scripts/tessera-bridge` (checkpoint binding), `docs/TESSERA.md`.
+
+### Watch list (updated)
 
 P2-12 DeepSeek-V4 LSA / neural memory indexer (needs published
-kernels), the JIL security note (no length prediction anywhere), and
-the gRPC question (deferred behind the zero-dependency rule).
+kernels), the JIL security note (no length prediction anywhere), the
+gRPC question (deferred behind the zero-dependency rule), and now the
+tessera upstream itself — its description family (a YOCO form would
+close the biggest Leg A gap), its kept-row dtypes (FP8/FP4 rows) and
+its catalog refresh cadence.

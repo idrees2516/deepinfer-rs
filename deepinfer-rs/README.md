@@ -26,6 +26,7 @@ cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 | Asynchronous scheduling | `deepinfer-scheduler` | Continuous batching, chunked prefill, decode-priority budgets, preemption (recompute), two-thread zero-overlap engine (`EngineOps` boundary, std::mpsc lock-free fast paths, one-step overlap window), batch-invariant determinism |
 | Model runtime | `deepinfer-runtime` | V4.1-Flash model (YOCO split: DSA+MLA self-decoder → cross-attn + SWA cross-decoder, MoE FFNs), HF-style `config.json`, safetensors checkpoint loading with full validation, BPE/byte tokenizers, MTP-integrated `generate()`, structured-output-constrained decoding, `examples/offline_inference.rs` (mirrors upstream `offline_inference.py`) |
 | P/D disaggregation | `deepinfer-pd` | Prefill/decode disaggregation (the NIXL/Mooncake layer): page-granular KV transfer protocol with geometry-checked handshake, session state machines, TCP/Unix/in-memory transports; decode-role parking with local-prefill fallback on every failure path; prefill-role KV export through the normal continuous-batching loop (`StopReason::Transferred`); CPU-snapshot and GPU-paged-block KV units; transferred anchors feed sampling and DSpark at the decode side (see `docs/PD.md`) |
+| Tessera interop | `deepinfer-tessera` | The bridge to the multi-platform tessera engine (Metal/ROCm/CUDA/CPU): our model configs map onto the tessera MLA description with a per-feature coverage report + weights binding manifest (the standalone bridge traces them through the **real** tessera tracer and verifier — graph JSON for any-backend execution), hardware/spec routing (native CUDA vs tessera backends vs hybrid P/D), a managed `tessera-serve` sidecar proxied under our OpenAI API (any tessera recipe model), and a portable `TKV1` KV hand-off frame for heterogeneous prefill/decode (see `docs/TESSERA.md`) |
 
 ## Workspace layout
 
@@ -47,6 +48,9 @@ crates/
 ├── grammar    EBNF/JSON-Schema/Regex → DFA → adaptive token masks
 ├── scheduler  continuous batching + zero-overlap async engine
 ├── pd         P/D disaggregation: KV-transfer protocol, sessions, transports
+├── tessera    the tessera bridge: config/weights mapping, hardware
+│              routing, the `tessera-serve` sidecar proxy, portable KV
+│              hand-off (any model / any hardware — docs/TESSERA.md)
 ├── runtime    the DeepSeek-V4.1-Flash model + generate + checkpoint + example
 │              (+ DeviceModel: the GPU forward path, decode graphs, paged serve)
 ├── gpu        dlopen CUDA/HIP driver + NVRTC/hipRTC JIT layer

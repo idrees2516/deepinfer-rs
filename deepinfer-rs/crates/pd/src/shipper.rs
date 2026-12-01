@@ -39,11 +39,7 @@ const QUEUE_DEPTH: usize = 64;
 /// One shipping instruction (FIFO per connection).
 enum ShipItem {
     /// One KV unit for `req` at block `index`.
-    Unit {
-        req: u64,
-        index: u32,
-        unit: KvUnit,
-    },
+    Unit { req: u64, index: u32, unit: KvUnit },
     /// The final anchor and the sealing commit.
     Seal {
         req: u64,
@@ -51,10 +47,7 @@ enum ShipItem {
         n_tokens: usize,
     },
     /// Abort a request this side could not complete.
-    Abort {
-        req: u64,
-        reason: String,
-    },
+    Abort { req: u64, reason: String },
     /// Run the callback (flush acknowledgement) on the drain thread.
     Wake(Box<dyn FnOnce() + Send>),
     /// Drain the queue and exit (the coordinator drops the link).

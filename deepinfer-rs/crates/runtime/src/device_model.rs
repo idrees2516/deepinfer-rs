@@ -1277,14 +1277,12 @@ impl DeviceModel {
         let (n, kk) = (w.n(), w.k);
         match w.dtype {
             GemmDType::Nvfp4 => {
-                let q = w
-                    .q
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
-                let sf = w
-                    .sf
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
+                let q =
+                    w.q.as_ref()
+                        .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
+                let sf =
+                    w.sf.as_ref()
+                        .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
                 // Blackwell fast path: the 5th-gen tensor cores at the
                 // FULL nvfp4 recipe — the activation quantized to e2m1 +
                 // per-16 E4M3 scales, both operands 4 bits
@@ -1295,12 +1293,16 @@ impl DeviceModel {
                     && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
                     && kk % 256 == 0
                 {
-                    let aq4 = self.ws.act_q4.as_ref().ok_or_else(|| {
-                        Error::internal("nvfp4 activation staging missing")
-                    })?;
-                    let asf4 = self.ws.act_sf4.as_ref().ok_or_else(|| {
-                        Error::internal("nvfp4 scale staging missing")
-                    })?;
+                    let aq4 = self
+                        .ws
+                        .act_q4
+                        .as_ref()
+                        .ok_or_else(|| Error::internal("nvfp4 activation staging missing"))?;
+                    let asf4 = self
+                        .ws
+                        .act_sf4
+                        .as_ref()
+                        .ok_or_else(|| Error::internal("nvfp4 scale staging missing"))?;
                     self.k
                         .quant_nvfp4_act(a_f32, aq4, asf4, m, kk, &self.stream)?;
                     match self
