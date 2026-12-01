@@ -234,18 +234,23 @@ fn chat_completion_nonstream_roundtrip() {
     let (code2, resp2) = post_json(&ts, "/v1/chat/completions", body);
     assert_eq!(code2, 200);
     let strip_id = |r: &str| -> String {
-        r.replace(
-            &format!(
-                "\"id\":\"{}",
-                r.split("\"id\":\"")
-                    .nth(1)
-                    .unwrap_or("")
-                    .split('"')
-                    .next()
-                    .unwrap_or("")
-            ),
-            "\"id\":\"X\"",
-        )
+        let id = r
+            .split("\"id\":\"")
+            .nth(1)
+            .unwrap_or("")
+            .split('"')
+            .next()
+            .unwrap_or("");
+        // ids and timestamps differ by design; everything else must
+        // not. Normalize the `created` epoch seconds too (two requests
+        // may straddle a second boundary).
+        let created = r.split("\"created\":").nth(1).unwrap_or("");
+        let created: String = created
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"")
+            .replace(&format!("\"created\":{created}"), "\"created\":0")
     };
     assert_eq!(
         strip_id(&resp),
@@ -829,5 +834,79 @@ fn prefill_role_gates_generation() {
         resp.contains("deepinfer_pd_submissions_total"),
         "pd series exported: {resp}"
     );
+    ts.stop();
+}
+
+#[test]
+fn completions_penalties_logprobs_and_n() {
+    let mut ts = TestServer::start();
+    // n > 1, penalties, logprob bias and logprobs in one request.
+    let body = r#"{
+        "model": "deepinfer-rs",
+        "prompt": "Once upon a time",
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "seed": 77,
+        "max_tokens": 6,
+        "n": 3,
+        "presence_penalty": 0.6,
+        "frequency_penalty": 0.3,
+        "repetition_penalty": 1.2,
+        "logit_bias": {"65": 0.8, "66": -0.4},
+        "logprobs": true,
+        "top_logprobs": 2
+    }"#;
+    let (code, resp) = post_json(&ts, "/v1/completions", body);
+    assert_eq!(code, 200, "{resp}");
+    // Three choices, distinct by index.
+    assert!(resp.contains("\"index\":0"), "{resp}");
+    assert!(resp.contains("\"index\":1"), "{resp}");
+    assert!(resp.contains("\"index\":2"), "{resp}");
+    // Legacy logprobs arrays present and populated.
+    assert!(resp.contains("\"logprobs\":"), "{resp}");
+    assert!(resp.contains("\"token_logprobs\":"), "{resp}");
+    assert!(resp.contains("\"top_logprobs\":"), "{resp}");
+    // Usage sums all three choices.
+    assert!(resp.contains("\"completion_tokens\":18"), "{resp}");
+
+    // Determinism: the same request (same seed) replays identically
+    // (ids and the created timestamp differ by design).
+    let (code2, resp2) = post_json(&ts, "/v1/completions", body);
+    assert_eq!(code2, 200);
+    let strip = |r: &str| -> String {
+        let id = r
+            .split("\"id\":\"")
+            .nth(1)
+            .unwrap_or("")
+            .split('"')
+            .next()
+            .unwrap_or("");
+        let created: String = r
+            .split("\"created\":")
+            .nth(1)
+            .unwrap_or("")
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"")
+            .replace(&format!("\"created\":{created}"), "\"created\":0")
+    };
+    assert_eq!(strip(&resp), strip(&resp2), "seeded penalized replays match");
+
+    // Validation: out-of-range penalties, top_logprobs without logprobs,
+    // and n past the cap are rejected with 400s.
+    for bad in [
+        r#"{"prompt":"x","max_tokens":2,"presence_penalty":2.5}"#,
+        r#"{"prompt":"x","max_tokens":2,"frequency_penalty":-3.0}"#,
+        r#"{"prompt":"x","max_tokens":2,"repetition_penalty":0.0}"#,
+        r#"{"prompt":"x","max_tokens":2,"logit_bias":{"notanid":1.0}}"#,
+        r#"{"prompt":"x","max_tokens":2,"logit_bias":{"65":1e9}}"#,
+        r#"{"prompt":"x","max_tokens":2,"top_logprobs":5}"#,
+        r#"{"prompt":"x","max_tokens":2,"top_logprobs":25,"logprobs":true}"#,
+        r#"{"prompt":"x","max_tokens":2,"n":9}"#,
+    ] {
+        let (code_bad, body_bad) = post_json(&ts, "/v1/completions", bad);
+        assert_eq!(code_bad, 400, "expected 400 for {bad}: {body_bad}");
+    }
     ts.stop();
 }

@@ -123,6 +123,7 @@ fn main() {
         seq_seed: Some(42),
         so_args: None,
         max_tokens: if tiny { 12 } else { 48 },
+        ..SamplingParams::default()
     };
 
     let requests: Vec<GenerateRequest> = prompts

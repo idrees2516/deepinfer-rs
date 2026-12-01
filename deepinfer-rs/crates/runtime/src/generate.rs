@@ -42,7 +42,9 @@ use deepinfer_mtp::{
     backtrack_steps, verify_greedy, verify_stochastic, Decision, DraftToken, DsparkScheduler,
 };
 use deepinfer_sampler::SchemaType;
-use deepinfer_sampler::{Sampler, SamplingParams, GREEDY_TEMPERATURE_EPS};
+use deepinfer_sampler::{
+    PenaltyTracker, Sampler, SamplingParams, GREEDY_TEMPERATURE_EPS,
+};
 
 use crate::model::DeepSeekModel;
 
@@ -146,6 +148,10 @@ fn generate_one(
     let sampler = Sampler::new(params.clone());
     let mut rng = Sampler::seq_rng(params.seq_seed, seq as u64);
     let greedy = params.temperature <= 0.0 || params.temperature.abs() < GREEDY_TEMPERATURE_EPS;
+    // The penalty history (prompt + committed output tokens); a no-op
+    // when no penalties are configured (see `deepinfer-sampler`).
+    let mut tracker = PenaltyTracker::new(model.config().vocab_size);
+    tracker.observe_prompt(&prompt);
 
     // Structured-output setup.
     let mut grammar = None;
@@ -168,7 +174,14 @@ fn generate_one(
     }
 
     // Speculative path: MTP weights present, nextn > 1, no grammar.
-    let use_mtp = env.use_nextn_decode > 1 && model.has_mtp() && grammar.is_none();
+    // Penalized *stochastic* verification cannot be pre-rewritten (the
+    // acceptance walk interleaves penalty application with categorical
+    // draws), so those requests keep the plain sampled path — the same
+    // rule the serving engine applies.
+    let use_mtp = env.use_nextn_decode > 1
+        && model.has_mtp()
+        && grammar.is_none()
+        && !(params.penalties_active() && !greedy);
     let mut tokens: Vec<u32> = Vec::new();
     let mut finish = String::from("length");
 
@@ -178,6 +191,7 @@ fn generate_one(
             break;
         }
         if use_mtp {
+            let before = tokens.len();
             let stop = speculative_round(
                 model,
                 seq,
@@ -191,7 +205,13 @@ fn generate_one(
                 &params,
                 eos_id,
                 env,
+                &tracker,
             )?;
+            // The round's committed tokens (exactly the prefix that
+            // survived the trims) enter the penalty history.
+            for &t in &tokens[before..] {
+                tracker.observe(t);
+            }
             if let Some(reason) = stop {
                 finish = reason;
                 break;
@@ -199,6 +219,11 @@ fn generate_one(
             continue;
         }
         // ---- plain autoregressive step ----
+        // Penalties rewrite the row before the pipeline (the prompt +
+        // output history; the host reference in `deepinfer-sampler`).
+        if params.penalties_active() {
+            tracker.apply(&params, &mut logits);
+        }
         let mask = if let (Some(g), Some(m)) = (&grammar, &mut masker) {
             let mut mk = m.compute_mask(g, gstate);
             if !g.is_accepting(gstate) {
@@ -225,6 +250,9 @@ fn generate_one(
             }
         }
         tokens.push(tok);
+        // The committed token enters the penalty history (EOS included
+        // — it is part of the output when it ends the request).
+        tracker.observe(tok);
         if tok == eos_id {
             finish = String::from("stop");
             break;
@@ -256,6 +284,7 @@ fn speculative_round(
     params: &SamplingParams,
     eos_id: u32,
     env: &Env,
+    tracker: &PenaltyTracker,
 ) -> Result<Option<String>> {
     let max_tokens = params.max_tokens;
     let mtp = model
@@ -295,6 +324,25 @@ fn speculative_round(
         let (l, h) = model.forward_tokens(seq, &[d.token])?;
         rows.push(l);
         *hidden = h;
+    }
+    // Sampling penalties on the verify rows (greedy rounds only — the
+    // caller excludes penalized stochastic rounds): row j is penalized
+    // by the confirmed history plus drafts[0..j), sequentially
+    // simulated under the greedy rule; the first rejecting row is the
+    // last one penalized (later rows are never consulted). The server
+    // engine applies the identical pre-pass, keeping the offline and
+    // serving paths bit-compatible.
+    if params.penalties_active() && greedy {
+        let mut pref = tracker.clone();
+        for j in 0..rows.len() {
+            pref.apply(params, &mut rows[j]);
+            if j < drafts.len() {
+                match deepinfer_core::math::argmax(&rows[j]) {
+                    Some(t) if t as u32 == drafts[j].token => pref.observe(drafts[j].token),
+                    _ => break,
+                }
+            }
+        }
     }
     let outcome = if greedy {
         verify_greedy(&drafts, &rows)?
@@ -477,6 +525,81 @@ mod tests {
                     let plain = c.borrow().clone().unwrap();
                     assert_eq!(outs, plain, "greedy tokens diverged with MTP nextn={nextn}");
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn penalized_generation_is_deterministic_and_history_sensitive() {
+        // Same params + prompt: identical penalized draws; a different
+        // prompt (a different penalty history) draws differently.
+        let prompt = vec![3u32, 4, 5, 6];
+        let run = |prompt: &[u32]| {
+            let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 99).unwrap();
+            generate(
+                &mut model,
+                vec![GenerateRequest {
+                    prompt: prompt.to_vec(),
+                    params: SamplingParams {
+                        temperature: 0.7,
+                        max_tokens: 10,
+                        presence_penalty: 0.8,
+                        frequency_penalty: 0.5,
+                        repetition_penalty: 1.2,
+                        logit_bias: vec![(2, 1.5), (250, -0.5)],
+                        seq_seed: Some(321),
+                        ..Default::default()
+                    },
+                }],
+                0,
+                &env_nextn(1),
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&prompt), run(&prompt), "deterministic");
+        let other = vec![9u32, 9, 8, 7];
+        // The stochastic stream is seeded identically, so a different
+        // penalized history must shift the draws.
+        assert_ne!(run(&prompt)[0].tokens, run(&other)[0].tokens);
+    }
+
+    #[test]
+    fn penalized_greedy_mtp_on_equals_mtp_off() {
+        // THE speculative-decoding property under penalties: greedy
+        // generation with MTP enabled produces exactly the plain path's
+        // tokens when both carry the same penalty configuration — the
+        // sequential penalty pre-pass keeps verification prefix-exact.
+        let prompts: Vec<Vec<u32>> = vec![vec![7, 7, 7], vec![1, 2, 3, 4], vec![200, 5]];
+        let penalized = |n| SamplingParams {
+            temperature: 0.0,
+            max_tokens: n,
+            presence_penalty: 1.2,
+            frequency_penalty: 0.3,
+            repetition_penalty: 1.3,
+            logit_bias: vec![(65, 0.6), (66, -0.4)],
+            ..Default::default()
+        };
+        let mut reference: Option<Vec<GenerateOutput>> = None;
+        for nextn in [1usize, 2, 4] {
+            let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 5150).unwrap();
+            let reqs: Vec<GenerateRequest> = prompts
+                .iter()
+                .cloned()
+                .map(|p| GenerateRequest {
+                    prompt: p,
+                    params: penalized(10),
+                })
+                .collect();
+            let outs = generate(&mut model, reqs, 0, &env_nextn(nextn)).unwrap();
+            for out in &outs {
+                assert_eq!(out.tokens.len(), 10, "nextn={nextn}: {out:?}");
+            }
+            match &reference {
+                None => reference = Some(outs),
+                Some(r) => assert_eq!(
+                    &outs, r,
+                    "penalized greedy tokens diverged with MTP nextn={nextn}"
+                ),
             }
         }
     }

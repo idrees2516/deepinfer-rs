@@ -24,8 +24,10 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use deepinfer_core::json::Json;
@@ -305,6 +307,14 @@ struct ApiParams {
     stops: Vec<String>,
     so: Option<StructuredOutputArgs>,
     include_usage: bool,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    logit_bias: Vec<(u32, f32)>,
+    logprobs: bool,
+    top_logprobs: usize,
+    /// Parallel completions per request (`1..=8`; OpenAI `n`).
+    n: usize,
 }
 
 fn parse_api_params(ctx: &Arc<ApiCtx>, body: &Json) -> Result<ApiParams> {
@@ -333,6 +343,33 @@ fn parse_api_params(ctx: &Arc<ApiCtx>, body: &Json) -> Result<ApiParams> {
         stops: Vec::new(),
         so: None,
         include_usage: false,
+        presence_penalty: body
+            .get("presence_penalty")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        frequency_penalty: body
+            .get("frequency_penalty")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        repetition_penalty: body
+            .get("repetition_penalty")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        logit_bias: Vec::new(),
+        logprobs: body
+            .get("logprobs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        top_logprobs: body
+            .get("top_logprobs")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(0),
+        n: body
+            .get("n")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(1),
     };
     ensure!(
         p.max_tokens >= 1,
@@ -425,18 +462,101 @@ fn parse_api_params(ctx: &Arc<ApiCtx>, body: &Json) -> Result<ApiParams> {
             p.include_usage = iu;
         }
     }
+    for (name, v) in [
+        ("presence_penalty", p.presence_penalty),
+        ("frequency_penalty", p.frequency_penalty),
+    ] {
+        if let Some(v) = v {
+            ensure!(
+                v.is_finite() && (-2.0..=2.0).contains(&v),
+                InvalidArgument,
+                "{name} must lie in [-2.0, 2.0] (got {v})"
+            );
+        }
+    }
+    if let Some(rp) = p.repetition_penalty {
+        ensure!(
+            rp.is_finite() && rp > 0.0 && rp <= 2.0,
+            InvalidArgument,
+            "repetition_penalty must lie in (0.0, 2.0] (got {rp})"
+        );
+    }
+    if let Some(lb) = body.get("logit_bias") {
+        let obj = match lb {
+            Json::Null => Json::Obj(Vec::new()),
+            Json::Obj(_) => lb.clone(),
+            _ => {
+                return Err(Error::invalid(
+                    "logit_bias must be an object of {token_id: bias}",
+                ))
+            }
+        };
+        let Json::Obj(entries) = &obj else {
+            unreachable!("matched above")
+        };
+        ensure!(
+            entries.len() <= 300,
+            InvalidArgument,
+            "logit_bias supports at most 300 entries (got {})",
+            entries.len()
+        );
+        for (k, v) in entries {
+            let id: u32 = k.parse().map_err(|_| {
+                Error::invalid("logit_bias keys must be numeric token ids")
+            })?;
+            let bias = v
+                .as_f64()
+                .ok_or_else(|| Error::invalid("logit_bias values must be numbers"))?;
+            ensure!(
+                bias.is_finite() && bias.abs() <= 100.0,
+                InvalidArgument,
+                "logit_bias for token {id} must be a finite value in [-100, 100] (got {bias})"
+            );
+            p.logit_bias.push((id, bias as f32));
+        }
+    }
+    ensure!(
+        p.top_logprobs <= 20,
+        InvalidArgument,
+        "top_logprobs must not exceed 20 (got {})",
+        p.top_logprobs
+    );
+    ensure!(
+        p.top_logprobs == 0 || p.logprobs,
+        InvalidArgument,
+        "top_logprobs requires logprobs = true"
+    );
+    ensure!(
+        p.n >= 1 && p.n <= 8,
+        InvalidArgument,
+        "n (parallel completions) must lie in [1, 8] (got {})",
+        p.n
+    );
     Ok(p)
 }
 
-fn build_sampling(api: &ApiParams) -> SamplingParams {
+fn build_sampling(api: &ApiParams, choice: usize) -> SamplingParams {
     SamplingParams {
         temperature: api.temperature.unwrap_or(1.0),
         top_p: api.top_p.unwrap_or(1.0),
         top_k: api.top_k.unwrap_or(0),
         min_p: api.min_p.unwrap_or(0.0),
-        seq_seed: api.seed,
+        seq_seed: match api.seed {
+            Some(s) => Some(s.wrapping_add(choice as u64)),
+            // n > 1 without an explicit seed pins per-choice streams to
+            // (default base + choice index) so replays are reproducible
+            // (the engine's seq-derived seeds depend on arrival order).
+            None if choice == 0 => None,
+            None => Some(deepinfer_sampler::DEFAULT_SEQ_SEED.wrapping_add(choice as u64)),
+        },
         so_args: api.so.clone(),
         max_tokens: api.max_tokens,
+        presence_penalty: api.presence_penalty.unwrap_or(0.0),
+        frequency_penalty: api.frequency_penalty.unwrap_or(0.0),
+        repetition_penalty: api.repetition_penalty.unwrap_or(1.0),
+        logit_bias: api.logit_bias.clone(),
+        logprobs: api.logprobs,
+        top_logprobs: api.top_logprobs,
     }
 }
 
@@ -469,20 +589,51 @@ fn encode_prompt(ctx: &Arc<ApiCtx>, text: &str) -> Result<Vec<u32>> {
 struct GenOutcome {
     text: String,
     completion_tokens: usize,
-    prompt_tokens: usize,
     finish: Finish,
+    /// Per-token logprob payloads (empty unless `logprobs` was
+    /// requested).
+    logprobs: Vec<LogprobEntry>,
+}
+
+/// One token's logprob payload (the OpenAI `logprobs` contract).
+#[derive(Debug, Clone)]
+struct LogprobEntry {
+    /// The token id.
+    token: u32,
+    /// `ln P(token)`; `None` when the engine could not report it.
+    logprob: Option<f32>,
+    /// The `top_logprobs` runner-ups (empty when not requested).
+    top_logprobs: Vec<(u32, f32)>,
+}
+
+/// A streamed delta out of one generation: a text delta (which the
+/// client may reject, aborting the generation), or — for `logprobs`
+/// requests — a token-level logprob event riding alongside the text.
+enum GenDelta<'a> {
+    /// Decoded text bytes.
+    Text(&'a str),
+    /// One token's logprob payload.
+    TokenLogprobs {
+        /// The token id.
+        token: u32,
+        /// `ln P(token)`.
+        logprob: Option<f32>,
+        /// The runner-up list.
+        top_logprobs: &'a [(u32, f32)],
+    },
 }
 
 /// One generation's event drain: converts token events into text
-/// deltas, applies stop strings and the deadline, and reports the
-/// outcome. `on_delta` returns `false` to signal client disconnect
-/// (the generation is aborted; the drain still consumes `Finish`).
+/// deltas and logprob payloads, applies stop strings and the deadline,
+/// and reports the outcome. `on_delta` receives every event (text and
+/// logprobs); returning `false` on a **text** delta signals client
+/// disconnect (the generation is aborted; the drain still consumes
+/// `Finish`).
 fn drain_generation(
     ctx: &Arc<ApiCtx>,
     rx: std::sync::mpsc::Receiver<StreamEvent>,
-    prompt_tokens: usize,
     api: &ApiParams,
-    mut on_delta: impl FnMut(&str) -> bool,
+    mut on_delta: impl FnMut(GenDelta<'_>) -> bool,
     deadline: Instant,
 ) -> GenOutcome {
     let mut decoder = DeltaDecoder::new();
@@ -491,6 +642,8 @@ fn drain_generation(
     let mut finish: Option<Finish> = None;
     let mut request_id: Option<u64> = None;
     let mut stopped = false;
+    let want_lp = api.logprobs;
+    let mut logprobs = Vec::new();
 
     loop {
         if Instant::now() > deadline {
@@ -508,13 +661,31 @@ fn drain_generation(
         };
         match ev {
             StreamEvent::Started { id } => request_id = Some(id),
-            StreamEvent::Token { token, .. } => {
+            StreamEvent::Token {
+                token,
+                logprob,
+                top_logprobs,
+                ..
+            } => {
                 completion_tokens += 1;
+                if want_lp {
+                    let top = top_logprobs.unwrap_or_default();
+                    logprobs.push(LogprobEntry {
+                        token,
+                        logprob,
+                        top_logprobs: top.clone(),
+                    });
+                    let _ = on_delta(GenDelta::TokenLogprobs {
+                        token,
+                        logprob,
+                        top_logprobs: &top,
+                    });
+                }
                 if !stopped && token != ctx.eos_id {
                     let delta = decoder.push(ctx.token_bytes(token));
                     if !delta.is_empty() {
                         text.push_str(&delta);
-                        if !on_delta(&delta) {
+                        if !on_delta(GenDelta::Text(&delta)) {
                             if let Some(id) = request_id {
                                 ctx.engine.abort(id);
                             }
@@ -550,7 +721,7 @@ fn drain_generation(
         let tail = decoder.finish();
         if !tail.is_empty() {
             text.push_str(&tail);
-            let _ = on_delta(&tail);
+            let _ = on_delta(GenDelta::Text(&tail));
             // The flushed tail can itself complete a stop sequence.
             if let Some(pos) = stop_position(&api.stops, &text) {
                 text.truncate(pos);
@@ -561,8 +732,8 @@ fn drain_generation(
     GenOutcome {
         text,
         completion_tokens,
-        prompt_tokens,
         finish: finish.unwrap_or(Finish::Aborted),
+        logprobs,
     }
 }
 
@@ -619,44 +790,135 @@ struct StreamShape {
     delta_field: &'static str,
 }
 
+/// Owned transport form of [`GenDelta`] (crossing a worker thread).
+enum OwnedDelta {
+    /// Decoded text bytes.
+    Text(String),
+    /// One token's logprob payload.
+    Logprobs {
+        /// The token id.
+        token: u32,
+        /// `ln P(token)`.
+        logprob: Option<f32>,
+        /// The runner-up list.
+        top_logprobs: Vec<(u32, f32)>,
+    },
+}
+
+/// A worker-thread event for one streaming choice.
+enum ChoiceEvent {
+    /// A delta (text or logprobs) for choice `usize`.
+    Delta(usize, OwnedDelta),
+    /// The choice finished.
+    Done(usize, GenOutcome),
+}
+
+/// One logprob entry as the OpenAI chat `content` object
+/// (`{"token": ..., "bytes": ..., "logprob": ..., "top_logprobs": [...]}`).
+/// The `token` field carries the token id rendered through the
+/// tokenizer's byte table (lossy for invalid UTF-8); `top_logprobs`
+/// mirrors the entry shape.
+fn logprob_entry_json(ctx: &ApiCtx, token: u32, logprob: Option<f32>, top: &[(u32, f32)]) -> Json {
+    let tok_str = || {
+        String::from_utf8_lossy(ctx.token_bytes(token)).into_owned()
+    };
+    let mut obj = vec![
+        ("token".to_string(), Json::Str(tok_str())),
+        ("logprob".to_string(), match logprob {
+            Some(l) => Json::F64(l as f64),
+            None => Json::Null,
+        }),
+    ];
+    obj.push((
+        "top_logprobs".to_string(),
+        Json::Arr(
+            top.iter()
+                .map(|(t, l)| {
+                    Json::Obj(vec![
+                        (
+                            "token".to_string(),
+                            Json::Str(String::from_utf8_lossy(ctx.token_bytes(*t)).into_owned()),
+                        ),
+                        ("logprob".to_string(), Json::F64(*l as f64)),
+                    ])
+                })
+                .collect(),
+        ),
+    ));
+    Json::Obj(obj)
+}
+
+/// Drives a streaming request end-to-end over SSE for **all** `api.n`
+/// choices: submits the choices, interleaves their deltas (each chunk
+/// carrying its choice `index`), streams per-token `logprobs` entries as
+/// their own empty-delta chunks, and finishes with a finish chunk per
+/// choice, an optional usage chunk and `[DONE]`. Returns the outcomes in
+/// choice order (the response is already written). `Err(status)` is
+/// returned when no choice could even start (a clean JSON error is
+/// written in that case).
+#[allow(clippy::too_many_arguments)]
 fn stream_sse(
     ctx: &Arc<ApiCtx>,
     stream: &mut TcpStream,
-    submit: Submit,
+    prompt: &[u32],
     prompt_tokens: usize,
     api: &ApiParams,
     shape: &StreamShape,
     deadline: Instant,
-) -> std::result::Result<GenOutcome, u16> {
-    // Submit first so pre-stream failures become JSON errors.
-    let rx = match ctx.engine.submit(submit) {
-        Ok(rx) => rx,
-        Err(e) => {
-            let status = if e.to_string().contains("engine failed") {
-                503u16
-            } else {
-                400
-            };
-            return Err(status);
+) -> std::result::Result<Vec<GenOutcome>, u16> {
+    let n = api.n;
+    // Submit every choice first so pre-stream failures become JSON
+    // errors (all-or-nothing: a partial fleet of choices is not useful).
+    let mut rxs = Vec::with_capacity(n);
+    for choice in 0..n {
+        let submit = Submit {
+            prompt: prompt.to_vec(),
+            params: build_sampling(api, choice),
+        };
+        match ctx.engine.submit(submit) {
+            Ok(rx) => rxs.push(rx),
+            Err(e) => {
+                for rx in rxs {
+                    drop(rx);
+                }
+                let status = if e.to_string().contains("engine failed") {
+                    503u16
+                } else {
+                    400
+                };
+                return Err(status);
+            }
         }
-    };
+    }
     let mut writer = match ChunkedWriter::sse(stream) {
         Ok(w) => w,
         Err(_) => return Err(500),
     };
 
-    let chunk = |delta_field: &str, delta: &str, finish: Option<&str>| -> String {
-        let mut choice = vec![("index".to_string(), Json::U64(0))];
+    // Per-choice chunk frame (the `index` field selects the choice).
+    let chunk = |index: usize,
+                 delta_field: &str,
+                 delta: &str,
+                 finish: Option<&str>,
+                 logprobs: Option<Json>|
+     -> String {
+        let mut choice = vec![("index".to_string(), Json::U64(index as u64))];
         match delta_field {
             "content" => {
-                choice.push((
-                    "delta".to_string(),
-                    Json::Obj(vec![("content".to_string(), Json::Str(delta.to_string()))]),
-                ));
+                let mut d = Vec::new();
+                if !delta.is_empty() {
+                    d.push(("content".to_string(), Json::Str(delta.to_string())));
+                }
+                choice.push(("delta".to_string(), Json::Obj(d)));
             }
             _ => {
-                choice.push(("text".to_string(), Json::Str(delta.to_string())));
+                if !delta.is_empty() {
+                    choice.push(("text".to_string(), Json::Str(delta.to_string())));
+                }
             }
+        }
+        if let Some(lp) = logprobs {
+            choice.push(("logprobs".to_string(), lp));
         }
         choice.push((
             "finish_reason".to_string(),
@@ -675,59 +937,142 @@ fn stream_sse(
         .to_json_string()
     };
 
-    // Role chunk (chat only): announces the assistant before any text.
+    // Role chunk per choice (chat only): announces the assistant.
     if shape.delta_field == "content" {
-        let role_chunk = Json::Obj(vec![
-            ("id".to_string(), Json::Str(shape.id.clone())),
-            ("object".to_string(), Json::Str(shape.object.clone())),
-            ("created".to_string(), Json::U64(shape.created)),
-            ("model".to_string(), Json::Str(shape.model.clone())),
-            (
-                "choices".to_string(),
-                Json::Arr(vec![Json::Obj(vec![
-                    ("index".to_string(), Json::U64(0)),
-                    (
-                        "delta".to_string(),
-                        Json::Obj(vec![(
-                            "role".to_string(),
-                            Json::Str("assistant".to_string()),
-                        )]),
-                    ),
-                    ("finish_reason".to_string(), Json::Null),
-                ])]),
-            ),
-        ])
-        .to_json_string();
-        writer.event(&role_chunk);
+        for choice in 0..n {
+            let role_chunk = Json::Obj(vec![
+                ("id".to_string(), Json::Str(shape.id.clone())),
+                ("object".to_string(), Json::Str(shape.object.clone())),
+                ("created".to_string(), Json::U64(shape.created)),
+                ("model".to_string(), Json::Str(shape.model.clone())),
+                (
+                    "choices".to_string(),
+                    Json::Arr(vec![Json::Obj(vec![
+                        ("index".to_string(), Json::U64(choice as u64)),
+                        (
+                            "delta".to_string(),
+                            Json::Obj(vec![(
+                                "role".to_string(),
+                                Json::Str("assistant".to_string()),
+                            )]),
+                        ),
+                        ("finish_reason".to_string(), Json::Null),
+                    ])]),
+                ),
+            ])
+            .to_json_string();
+            writer.event(&role_chunk);
+        }
     }
 
-    let outcome = drain_generation(
-        ctx,
-        rx,
-        prompt_tokens,
-        api,
-        |delta| {
-            let payload = chunk(shape.delta_field, delta, None);
-            writer.event(&payload);
-            writer.is_ok()
-        },
-        deadline,
-    );
+    // Worker threads: one drain per choice, forwarding deltas (and the
+    // finished outcome) through a shared channel; a per-choice
+    // disconnect flag aborts that choice's generation.
+    let (tx, ev_rx) = mpsc::channel::<ChoiceEvent>();
+    let dead: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let dead = Arc::new(dead);
+    let mut handles = Vec::with_capacity(n);
+    for (choice, rx) in rxs.into_iter().enumerate() {
+        let tx = tx.clone();
+        let ctx = Arc::clone(ctx);
+        let api = api.clone();
+        let dead = Arc::clone(&dead);
+        handles.push(thread::spawn(move || {
+            let outcome = drain_generation(
+                &ctx,
+                rx,
+                &api,
+                |d| {
+                    let owned = match d {
+                        GenDelta::Text(t) => OwnedDelta::Text(t.to_string()),
+                        GenDelta::TokenLogprobs {
+                            token,
+                            logprob,
+                            top_logprobs,
+                        } => OwnedDelta::Logprobs {
+                            token,
+                            logprob,
+                            top_logprobs: top_logprobs.to_vec(),
+                        },
+                    };
+                    tx.send(ChoiceEvent::Delta(choice, owned)).is_ok()
+                        && !dead[choice].load(Ordering::Relaxed)
+                },
+                deadline,
+            );
+            let _ = tx.send(ChoiceEvent::Done(choice, outcome));
+        }));
+    }
+    drop(tx);
 
-    // Final chunk with the finish reason (empty delta), optional usage
-    // chunk, then [DONE]. If the client disconnected mid-stream we
-    // skip the terminator (the connection is dead anyway).
+    // The writer loop: chunks as deltas arrive; logprob events ride
+    // their own empty-delta chunks (token boundaries and text deltas
+    // do not align under byte detokenization — documented).
+    let mut outcomes: Vec<Option<GenOutcome>> = (0..n).map(|_| None).collect();
+    for ev in ev_rx {
+        match ev {
+            ChoiceEvent::Delta(i, OwnedDelta::Text(delta)) => {
+                if !writer.is_ok() {
+                    dead[i].store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let payload = chunk(i, shape.delta_field, &delta, None, None);
+                writer.event(&payload);
+                if !writer.is_ok() {
+                    dead[i].store(true, Ordering::Relaxed);
+                }
+            }
+            ChoiceEvent::Delta(i, OwnedDelta::Logprobs {
+                token,
+                logprob,
+                top_logprobs,
+            }) => {
+                if !writer.is_ok() {
+                    dead[i].store(true, Ordering::Relaxed);
+                    continue;
+                }
+                let lp = logprob_entry_json(ctx, token, logprob, &top_logprobs);
+                let payload = chunk(i, shape.delta_field, "", None, Some(lp));
+                writer.event(&payload);
+                if !writer.is_ok() {
+                    dead[i].store(true, Ordering::Relaxed);
+                }
+            }
+            ChoiceEvent::Done(i, outcome) => {
+                outcomes[i] = Some(outcome);
+            }
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let outcomes: Vec<GenOutcome> = outcomes
+        .into_iter()
+        .map(|o| o.unwrap_or(GenOutcome {
+            text: String::new(),
+            completion_tokens: 0,
+            finish: Finish::Aborted,
+            logprobs: Vec::new(),
+        }))
+        .collect();
+
+    // Final chunk per choice (empty delta), optional usage chunk (the
+    // sum over choices), then [DONE]. A dead writer skips the
+    // terminator (the connection is gone anyway).
     if writer.is_ok() {
-        let fin = chunk(shape.delta_field, "", Some(outcome.finish.api_string()));
-        writer.event(&fin);
+        for (i, o) in outcomes.iter().enumerate() {
+            let fin = chunk(i, shape.delta_field, "", Some(o.finish.api_string()), None);
+            writer.event(&fin);
+        }
         if api.include_usage {
+            let completion: usize = outcomes.iter().map(|o| o.completion_tokens).sum();
             let usage = Json::Obj(vec![
                 ("id".to_string(), Json::Str(shape.id.clone())),
                 ("object".to_string(), Json::Str(shape.object.clone())),
                 ("created".to_string(), Json::U64(shape.created)),
                 ("model".to_string(), Json::Str(shape.model.clone())),
                 ("choices".to_string(), Json::Arr(vec![])),
-                usage_json(outcome.prompt_tokens, outcome.completion_tokens),
+                usage_json(prompt_tokens, completion),
             ])
             .to_json_string();
             writer.event(&usage);
@@ -735,13 +1080,74 @@ fn stream_sse(
         let _ = writer.finish();
     }
     let _ = stream.flush();
-    Ok(outcome)
+    Ok(outcomes)
+}
+
+/// Runs all `api.n` choices of a non-streaming request in parallel (one
+/// engine submission per choice; the per-choice Philox streams come from
+/// [`build_sampling`]), recording TTFT on the first text delta of the
+/// fleet. Outcomes return in choice order; a submit failure becomes that
+/// choice's error outcome.
+fn run_choices(
+    ctx: &Arc<ApiCtx>,
+    prompt: &[u32],
+    api: &ApiParams,
+    deadline: Instant,
+    ttft_started: Instant,
+) -> Vec<GenOutcome> {
+    let n = api.n;
+    let ttft_done = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::with_capacity(n);
+    for choice in 0..n {
+        let submit = Submit {
+            prompt: prompt.to_vec(),
+            params: build_sampling(api, choice),
+        };
+        let ctx = Arc::clone(ctx);
+        let api = api.clone();
+        let ttft_done = Arc::clone(&ttft_done);
+        handles.push(thread::spawn(move || {
+            let rx = match ctx.engine.submit(submit) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    return GenOutcome {
+                        text: String::new(),
+                        completion_tokens: 0,
+                        finish: Finish::Error(e.to_string()),
+                        logprobs: Vec::new(),
+                    };
+                }
+            };
+            drain_generation(&ctx, rx, &api, |d| {
+                if let GenDelta::Text(_) = d {
+                    if !ttft_done.swap(true, Ordering::Relaxed) {
+                        ctx.metrics
+                            .ttft
+                            .observe(ttft_started.elapsed().as_secs_f64());
+                    }
+                }
+                true
+            }, deadline)
+        }));
+    }
+    handles
+        .into_iter()
+        .map(|h| {
+            h.join().unwrap_or(GenOutcome {
+                text: String::new(),
+                completion_tokens: 0,
+                finish: Finish::Aborted,
+                logprobs: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
 // /v1/chat/completions
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn chat_completions(
     ctx: &Arc<ApiCtx>,
     stream: &mut TcpStream,
@@ -821,10 +1227,6 @@ fn chat_completions(
     }
 
     let prompt_tokens = prompt_ids.len();
-    let submit = Submit {
-        prompt: prompt_ids,
-        params: build_sampling(&api),
-    };
     let deadline = started + Duration::from_secs(ctx.cfg.request_timeout_secs);
     let shape = StreamShape {
         id: ctx.next_completion_id("chatcmpl"),
@@ -833,19 +1235,17 @@ fn chat_completions(
         model: ctx.cfg.model_name.clone(),
         delta_field: "content",
     };
-    let mut ttft_recorded = false;
-    let record_ttft = |ttft_recorded: &mut bool| {
-        if !*ttft_recorded {
-            ctx.metrics
-                .ttft
-                .observe(ttft_started.elapsed().as_secs_f64());
-            *ttft_recorded = true;
-        }
-    };
-
     if api.stream {
         ctx.metrics.active_streams.add(1);
-        let outcome = match stream_sse(ctx, stream, submit, prompt_tokens, &api, &shape, deadline) {
+        let outcome = match stream_sse(
+            ctx,
+            stream,
+            &prompt_ids,
+            prompt_tokens,
+            &api,
+            &shape,
+            deadline,
+        ) {
             Ok(o) => o,
             Err(status) => {
                 ctx.metrics.active_streams.sub(1);
@@ -864,44 +1264,61 @@ fn chat_completions(
         ctx.metrics
             .request_latency
             .observe(started.elapsed().as_secs_f64());
-        if matches!(outcome.finish, Finish::Error(_)) {
+        if outcome.iter().any(|o| matches!(o.finish, Finish::Error(_))) {
             ctx.metrics.failures[route_idx].add(1);
         }
         None
     } else {
-        let rx = match ctx.engine.submit(submit) {
-            Ok(rx) => rx,
-            Err(e) => {
-                ctx.metrics.failures[route_idx].add(1);
-                return Some(if e.to_string().contains("engine failed") {
-                    unavailable("engine degraded; restart the server")
-                } else {
-                    internal_error(&e.to_string())
-                });
-            }
-        };
-        let outcome = drain_generation(
-            ctx,
-            rx,
-            prompt_tokens,
-            &api,
-            |_| {
-                record_ttft(&mut ttft_recorded);
-                true
-            },
-            deadline,
-        );
+        // n parallel completions (one engine submission per choice).
+        let outcomes = run_choices(ctx, &prompt_ids, &api, deadline, ttft_started);
         ctx.metrics
             .request_latency
             .observe(started.elapsed().as_secs_f64());
-        let finish_reason = outcome.finish.api_string();
-        let error_detail = match &outcome.finish {
-            Finish::Error(msg) => Some(msg.clone()),
-            _ => None,
-        };
+        let error_detail = outcomes
+            .iter()
+            .find_map(|o| match &o.finish {
+                Finish::Error(msg) => Some(msg.clone()),
+                _ => None,
+            });
         if error_detail.is_some() {
             ctx.metrics.failures[route_idx].add(1);
         }
+        let choices: Vec<Json> = outcomes
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let mut choice = vec![
+                    ("index".to_string(), Json::U64(i as u64)),
+                    (
+                        "message".to_string(),
+                        Json::Obj(vec![
+                            ("role".to_string(), Json::Str("assistant".to_string())),
+                            ("content".to_string(), Json::Str(o.text.clone())),
+                        ]),
+                    ),
+                    (
+                        "finish_reason".to_string(),
+                        Json::Str(o.finish.api_string().to_string()),
+                    ),
+                ];
+                if api.logprobs && !o.logprobs.is_empty() {
+                    choice.push((
+                        "logprobs".to_string(),
+                        Json::Obj(vec![(
+                            "content".to_string(),
+                            Json::Arr(
+                                o.logprobs
+                                    .iter()
+                                    .map(|e| logprob_entry_json(ctx, e.token, e.logprob, &e.top_logprobs))
+                                    .collect(),
+                            ),
+                        )]),
+                    ));
+                }
+                Json::Obj(choice)
+            })
+            .collect();
+        let completion: usize = outcomes.iter().map(|o| o.completion_tokens).sum();
         let mut resp_obj = vec![
             ("id".to_string(), Json::Str(shape.id)),
             (
@@ -910,24 +1327,8 @@ fn chat_completions(
             ),
             ("created".to_string(), Json::U64(shape.created)),
             ("model".to_string(), Json::Str(shape.model)),
-            (
-                "choices".to_string(),
-                Json::Arr(vec![Json::Obj(vec![
-                    ("index".to_string(), Json::U64(0)),
-                    (
-                        "message".to_string(),
-                        Json::Obj(vec![
-                            ("role".to_string(), Json::Str("assistant".to_string())),
-                            ("content".to_string(), Json::Str(outcome.text.clone())),
-                        ]),
-                    ),
-                    (
-                        "finish_reason".to_string(),
-                        Json::Str(finish_reason.to_string()),
-                    ),
-                ])]),
-            ),
-            usage_json(outcome.prompt_tokens, outcome.completion_tokens),
+            ("choices".to_string(), Json::Arr(choices)),
+            usage_json(prompt_tokens, completion),
         ];
         if let Some(detail) = error_detail {
             resp_obj.push((
@@ -947,9 +1348,11 @@ fn chat_completions(
 // /v1/completions
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> Option<Response> {
     let route_idx = crate::metrics::Metrics::route_index("/v1/completions");
     let started = Instant::now();
+    let ttft_started = started;
 
     let body = match parse_body(req) {
         Ok(b) => b,
@@ -1022,10 +1425,6 @@ fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> 
     }
 
     let prompt_tokens = prompt_ids.len();
-    let submit = Submit {
-        prompt: prompt_ids,
-        params: build_sampling(&api),
-    };
     let deadline = started + Duration::from_secs(ctx.cfg.request_timeout_secs);
     let shape = StreamShape {
         id: ctx.next_completion_id("cmpl"),
@@ -1037,14 +1436,17 @@ fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> 
 
     if api.stream {
         ctx.metrics.active_streams.add(1);
-        let result = stream_sse(ctx, stream, submit, prompt_tokens, &api, &shape, deadline);
+        let result = stream_sse(ctx, stream, &prompt_ids, prompt_tokens, &api, &shape, deadline);
         ctx.metrics.active_streams.sub(1);
         match result {
-            Ok(outcome) => {
+            Ok(outcomes) => {
                 ctx.metrics
                     .request_latency
                     .observe(started.elapsed().as_secs_f64());
-                if matches!(outcome.finish, Finish::Error(_)) {
+                if outcomes
+                    .iter()
+                    .any(|o| matches!(o.finish, Finish::Error(_)))
+                {
                     ctx.metrics.failures[route_idx].add(1);
                 }
                 None
@@ -1062,24 +1464,101 @@ fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> 
             }
         }
     } else {
-        let outcome = match ctx.engine.submit(submit) {
-            Ok(rx) => drain_generation(ctx, rx, prompt_tokens, &api, |_| true, deadline),
-            Err(e) => {
-                ctx.metrics.failures[route_idx].add(1);
-                return Some(internal_error(&e.to_string()));
-            }
-        };
+        let outcomes = run_choices(ctx, &prompt_ids, &api, deadline, ttft_started);
         ctx.metrics
             .request_latency
             .observe(started.elapsed().as_secs_f64());
-        let finish_reason = outcome.finish.api_string();
-        let error_detail = match &outcome.finish {
+        let error_detail = outcomes.iter().find_map(|o| match &o.finish {
             Finish::Error(msg) => Some(msg.clone()),
             _ => None,
-        };
+        });
         if error_detail.is_some() {
             ctx.metrics.failures[route_idx].add(1);
         }
+        let choices: Vec<Json> = outcomes
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let mut choice = vec![
+                    ("index".to_string(), Json::U64(i as u64)),
+                    ("text".to_string(), Json::Str(o.text.clone())),
+                    (
+                        "finish_reason".to_string(),
+                        Json::Str(o.finish.api_string().to_string()),
+                    ),
+                ];
+                if api.logprobs && !o.logprobs.is_empty() {
+                    // Legacy completions shape: parallel token/logprob
+                    // arrays (empty string when the engine could not
+                    // report a position).
+                    choice.push((
+                        "logprobs".to_string(),
+                        Json::Obj(vec![
+                            (
+                                "tokens".to_string(),
+                                Json::Arr(
+                                    o.logprobs
+                                        .iter()
+                                        .map(|e| {
+                                            Json::Str(
+                                                String::from_utf8_lossy(ctx.token_bytes(e.token))
+                                                    .into_owned(),
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "token_logprobs".to_string(),
+                                Json::Arr(
+                                    o.logprobs
+                                        .iter()
+                                        .map(|e| match e.logprob {
+                                            Some(l) => Json::F64(l as f64),
+                                            None => Json::Null,
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                            (
+                                "top_logprobs".to_string(),
+                                Json::Arr(
+                                    o.logprobs
+                                        .iter()
+                                        .map(|e| {
+                                            Json::Arr(
+                                                e.top_logprobs
+                                                    .iter()
+                                                    .map(|(t, l)| {
+                                                        Json::Obj(vec![
+                                                            (
+                                                                "token".to_string(),
+                                                                Json::Str(
+                                                                    String::from_utf8_lossy(
+                                                                        ctx.token_bytes(*t),
+                                                                    )
+                                                                    .into_owned(),
+                                                                ),
+                                                            ),
+                                                            (
+                                                                "logprob".to_string(),
+                                                                Json::F64(*l as f64),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            )
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    ));
+                }
+                Json::Obj(choice)
+            })
+            .collect();
+        let completion: usize = outcomes.iter().map(|o| o.completion_tokens).sum();
         let mut resp_obj = vec![
             ("id".to_string(), Json::Str(shape.id)),
             (
@@ -1088,18 +1567,8 @@ fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> 
             ),
             ("created".to_string(), Json::U64(shape.created)),
             ("model".to_string(), Json::Str(shape.model)),
-            (
-                "choices".to_string(),
-                Json::Arr(vec![Json::Obj(vec![
-                    ("index".to_string(), Json::U64(0)),
-                    ("text".to_string(), Json::Str(outcome.text.clone())),
-                    (
-                        "finish_reason".to_string(),
-                        Json::Str(finish_reason.to_string()),
-                    ),
-                ])]),
-            ),
-            usage_json(outcome.prompt_tokens, outcome.completion_tokens),
+            ("choices".to_string(), Json::Arr(choices)),
+            usage_json(prompt_tokens, completion),
         ];
         if let Some(detail) = error_detail {
             resp_obj.push((

@@ -43,7 +43,7 @@ use deepinfer_grammar::{Grammar, TokenMaskComputer};
 use deepinfer_mtp::{Decision, DraftToken, DsparkScheduler};
 use deepinfer_runtime::PrefixState;
 use deepinfer_sampler::pipeline::Sampler;
-use deepinfer_sampler::{SamplingParams, StructuredOutputArgs};
+use deepinfer_sampler::{PenaltyTracker, SampleInfo, SamplingParams, StructuredOutputArgs};
 use deepinfer_scheduler::{BatchPlan, Request, Scheduler, SchedulerConfig, StopReason};
 
 use crate::metrics::SharedMetrics;
@@ -565,6 +565,12 @@ pub enum StreamEvent {
         id: u64,
         /// The token id.
         token: u32,
+        /// `ln P(token)` when the request asked for `logprobs` (the
+        /// device-sampled fast path produces no logprobs — those
+        /// requests take the host distribution path).
+        logprob: Option<f32>,
+        /// The `top_logprobs` runner-up list when requested.
+        top_logprobs: Option<Vec<(u32, f32)>>,
     },
     /// The request finished; no further events will arrive.
     Finish {
@@ -651,8 +657,9 @@ enum RemoteReq {
 /// One decoded position's outcome.
 #[derive(Debug, Clone, PartialEq)]
 enum TokOut {
-    /// A token was sampled.
-    Tok(u32),
+    /// A token was sampled (with its logprob payload when the request
+    /// asked for `logprobs`).
+    Tok(u32, Option<SampleInfo>),
     /// The grammar admitted no continuation.
     Dead,
     /// Sampling failed for this request only.
@@ -713,6 +720,10 @@ struct ReqCtx {
     /// The request's current effective draft depth (adaptive
     /// speculation; starts at the configured depth).
     spec_k: usize,
+    /// The penalty history (prompt + committed output tokens); drives
+    /// `presence_penalty` / `frequency_penalty` / `repetition_penalty`
+    /// / `logit_bias` (a no-op allocation when none are configured).
+    tracker: PenaltyTracker,
 }
 
 /// The serving engine handle: cheap to clone (the worker threads are
@@ -1082,6 +1093,8 @@ impl<E: TokenEngine> EngineState<E> {
         let sampler = Sampler::new(submit.params.clone());
         let rng = Sampler::seq_rng(submit.params.seq_seed, seq as u64);
         let stochastic = submit.params.temperature > 0.0;
+        let mut tracker = PenaltyTracker::new(self.engine.vocab_size());
+        tracker.observe_prompt(&submit.prompt);
         self.ctxs.insert(
             id,
             ReqCtx {
@@ -1103,6 +1116,7 @@ impl<E: TokenEngine> EngineState<E> {
                 remote,
                 spec_ema: None,
                 spec_k: self.spec_len,
+                tracker,
             },
         );
     }
@@ -1119,12 +1133,26 @@ impl<E: TokenEngine> EngineState<E> {
     ///
     /// The vocabulary cap (byte-mode serving) intersects every mask:
     /// tokens at or above the tokenizer's vocabulary can never be
-    /// emitted — they would not survive detokenization.
+    /// emitted — they would not survive detokenization. Sampling
+    /// penalties and `logit_bias` are applied first (the host penalty
+    /// reference; the device-sampled fast path routes penalized or
+    /// `logprobs`-reporting requests here), and the committed token
+    /// enters the penalty history.
     fn sample(&mut self, id: u64, logits: &[f32]) -> TokOut {
         let Some(ctx) = self.ctxs.get_mut(&id) else {
             return TokOut::Err("unknown request".to_string());
         };
         let cap = self.vocab_cap;
+        // Penalties rewrite the row before the pipeline (a private
+        // work copy — the engine's anchor logits stay raw).
+        let work: Vec<f32> = if ctx.sampler.params().penalties_active() {
+            let mut w = logits.to_vec();
+            ctx.tracker.apply(ctx.sampler.params(), &mut w);
+            w
+        } else {
+            Vec::new()
+        };
+        let logits: &[f32] = if work.is_empty() { logits } else { &work };
         let mask = if let (Some(g), Some(m)) = (&ctx.grammar, &mut ctx.masker) {
             let mut mk = m.compute_mask(g, ctx.gstate);
             if !g.is_accepting(ctx.gstate) {
@@ -1148,9 +1176,21 @@ impl<E: TokenEngine> EngineState<E> {
         } else {
             None
         };
-        let tok = match ctx.sampler.sample(logits, mask.as_ref(), &mut ctx.rng) {
-            Ok(t) => t,
-            Err(e) => return TokOut::Err(format!("sampling failed: {e}")),
+        let (tok, info) = if ctx.sampler.params().logprobs {
+            match ctx.sampler.sample_with_info(
+                logits,
+                mask.as_ref(),
+                &mut ctx.rng,
+                ctx.sampler.params().top_logprobs,
+            ) {
+                Ok(i) => (i.token, Some(i)),
+                Err(e) => return TokOut::Err(format!("sampling failed: {e}")),
+            }
+        } else {
+            match ctx.sampler.sample(logits, mask.as_ref(), &mut ctx.rng) {
+                Ok(t) => (t, None),
+                Err(e) => return TokOut::Err(format!("sampling failed: {e}")),
+            }
         };
         if let (Some(g), Some(m)) = (&ctx.grammar, &ctx.masker) {
             match m.advance_token(g, ctx.gstate, tok) {
@@ -1158,7 +1198,9 @@ impl<E: TokenEngine> EngineState<E> {
                 None => return TokOut::Dead,
             }
         }
-        TokOut::Tok(tok)
+        // The token is committed: it enters the penalty history.
+        ctx.tracker.observe(tok);
+        TokOut::Tok(tok, info)
     }
 
     fn execute(&mut self, plan: &BatchPlan) -> Result<Vec<(u64, TokOut)>> {
@@ -1233,7 +1275,14 @@ impl<E: TokenEngine> EngineState<E> {
                         && self
                             .ctxs
                             .get(&p.id)
-                            .map(|c| c.grammar.is_none())
+                            .map(|c| {
+                                c.grammar.is_none()
+                                    // Penalties and logprob reporting
+                                    // need the host logits row (the
+                                    // same split grammar masks use).
+                                    && !c.sampler.params().penalties_active()
+                                    && !c.sampler.params().logprobs
+                            })
                             .unwrap_or(false)
                 });
             if fast_ok {
@@ -1311,7 +1360,7 @@ impl<E: TokenEngine> EngineState<E> {
                         }
                     } else {
                         let t = self.sample(p.id, &fo.logits);
-                        if let TokOut::Tok(tok) = t {
+                        if let TokOut::Tok(tok, _) = t {
                             if let Some(ctx) = self.ctxs.get_mut(&p.id) {
                                 ctx.last_tok = tok;
                                 ctx.generated += 1;
@@ -1584,7 +1633,7 @@ impl<E: TokenEngine> EngineState<E> {
                     }
                 } else {
                     let t = self.sample(p.id, &fo.logits);
-                    if let TokOut::Tok(tok) = t {
+                    if let TokOut::Tok(tok, _) = t {
                         if let Some(ctx) = self.ctxs.get_mut(&p.id) {
                             ctx.last_tok = tok;
                             ctx.generated += 1;
@@ -1603,8 +1652,12 @@ impl<E: TokenEngine> EngineState<E> {
                         if let Some(ctx) = self.ctxs.get_mut(&p.id) {
                             ctx.last_tok = r.token;
                             ctx.generated += 1;
+                            // The device-sampled token is committed:
+                            // it enters the penalty history (for the
+                            // rounds that follow a fallback).
+                            ctx.tracker.observe(r.token);
                         }
-                        out.push((p.id, TokOut::Tok(r.token)));
+                        out.push((p.id, TokOut::Tok(r.token, None)));
                     }
                 }
                 Err(e) if is_per_request(&e) => {
@@ -1705,7 +1758,7 @@ impl<E: TokenEngine> EngineState<E> {
             self.spec_round(id, out, pending)?;
         } else {
             let t = self.sample(id, &fo.logits);
-            if let TokOut::Tok(tok) = t {
+            if let TokOut::Tok(tok, _) = t {
                 if let Some(ctx) = self.ctxs.get_mut(&id) {
                     ctx.last_tok = tok;
                     ctx.generated += 1;
@@ -1958,6 +2011,21 @@ impl<E: TokenEngine> EngineState<E> {
             None
         };
 
+        // 0. Penalized stochastic verification cannot be pre-rewritten
+        //    (the acceptance walk interleaves penalty application with
+        //    categorical draws), so those requests keep the plain
+        //    sampled-decode path this round — identical results, one
+        //    token per step. Penalized greedy rounds verify normally
+        //    (the penalty pre-pass below).
+        if ctx.stochastic && !spec_greedy && ctx.sampler.params().penalties_active() {
+            pending.push(PendingDecode {
+                id,
+                token: anchor.tok,
+                bonus: false,
+            });
+            return Ok(());
+        }
+
         // 1. Dead grammar at the anchor state (mirrors `sample`).
         if let (Some(g), Some(m)) = (&ctx.grammar, &mut ctx.masker) {
             if !crate::spec::state_mask(m, g, ctx.gstate, eos).any() {
@@ -2081,6 +2149,27 @@ impl<E: TokenEngine> EngineState<E> {
             }
         }
 
+        // 4.5 Sampling penalties on the host rows: row j is penalized
+        //     by the confirmed history plus drafts[0..j), sequentially
+        //     simulated under the greedy rule (penalized stochastic
+        //     rounds never reach here — see step 0). The first
+        //     rejecting row is the last one penalized; rows beyond it
+        //     are never consulted. `verify_greedy` re-walks the same
+        //     argmaxes, so the outcome matches this simulation exactly.
+        if ctx.sampler.params().penalties_active() {
+            let params = ctx.sampler.params().clone();
+            let mut pref = ctx.tracker.clone();
+            for j in 0..rows.len() {
+                pref.apply(&params, &mut rows[j]);
+                if j < drafts.len() {
+                    match deepinfer_core::math::argmax(&rows[j]) {
+                        Some(t) if t as u32 == drafts[j].token => pref.observe(drafts[j].token),
+                        _ => break,
+                    }
+                }
+            }
+        }
+
         // 5. Verify (greedy argmax rule or stochastic resample). The
         // greedy-draft mode forces the one-hot argmax rule even for
         // stochastic requests (SGLang's `SGLANG_DSPARK_USE_GREEDY`).
@@ -2104,6 +2193,22 @@ impl<E: TokenEngine> EngineState<E> {
         };
         let accepted = outcome.accepted;
         let bonus = outcome.next_token;
+
+        // `logprobs` payloads: each emitted token reports under the
+        // distribution its decision came from — accepted drafts from
+        // their (penalized) verify rows, the bonus from the
+        // continuation row (greedy rounds: raw softmax; stochastic
+        // rounds: the temperature-scaled softmax).
+        let want_lp = ctx.sampler.params().logprobs;
+        let lp_k = ctx.sampler.params().top_logprobs;
+        let lp_temp = if ctx.stochastic && !spec_greedy {
+            ctx.sampler.params().temperature
+        } else {
+            1.0
+        };
+        let lp = |row: Option<&Vec<f32>>, tok: u32| -> Option<SampleInfo> {
+            row.and_then(|r| deepinfer_sampler::row_info(r, tok, lp_temp, lp_k))
+        };
 
         // Adaptive depth (the vLLM dynamic-speculative-decoding
         // controller): the acceptance EMA drives the next round's draft
@@ -2138,8 +2243,9 @@ impl<E: TokenEngine> EngineState<E> {
                     }
                 }
                 ctx.generated += keep;
-                for d in &drafts[..keep] {
-                    out.push((id, TokOut::Tok(d.token)));
+                for (j, d) in drafts[..keep].iter().enumerate() {
+                    ctx.tracker.observe(d.token);
+                    out.push((id, TokOut::Tok(d.token, if want_lp { lp(rows.get(j), d.token) } else { None })));
                 }
                 ctx.anchor = None;
                 out.push((id, TokOut::Dead));
@@ -2200,13 +2306,22 @@ impl<E: TokenEngine> EngineState<E> {
             }
         }
 
-        // 9. Emit the accepted prefix (+ bonus).
+        // 9. Emit the accepted prefix (+ bonus). Emitted tokens enter
+        //    the penalty history in emission order.
         let mut emitted = keep;
-        for d in &drafts[..keep] {
-            out.push((id, TokOut::Tok(d.token)));
+        for (j, d) in drafts[..keep].iter().enumerate() {
+            ctx.tracker.observe(d.token);
+            out.push((
+                id,
+                TokOut::Tok(d.token, if want_lp { lp(rows.get(j), d.token) } else { None }),
+            ));
         }
         if include_bonus {
-            out.push((id, TokOut::Tok(bonus)));
+            ctx.tracker.observe(bonus);
+            out.push((
+                id,
+                TokOut::Tok(bonus, if want_lp { lp(rows.get(accepted), bonus) } else { None }),
+            ));
             emitted += 1;
         }
         ctx.generated += emitted;
@@ -3010,12 +3125,18 @@ fn fold_results(
     let mut report: Vec<(u64, u32)> = Vec::with_capacity(toks.len());
     for &(id, ref t) in toks {
         match t {
-            TokOut::Tok(tok) => {
+            TokOut::Tok(tok, info) => {
                 report.push((id, *tok));
                 *completions.entry(id).or_insert(0) += 1;
                 metrics.completion_tokens.add(1);
                 if let Some(sub) = subs.get(&id) {
-                    if sub.send(StreamEvent::Token { id, token: *tok }).is_err() {
+                    let event = StreamEvent::Token {
+                        id,
+                        token: *tok,
+                        logprob: info.as_ref().map(|i| i.logprob),
+                        top_logprobs: info.as_ref().map(|i| i.top_logprobs.clone()),
+                    };
+                    if sub.send(event).is_err() {
                         // Subscriber gone: abort.
                         sched.abort_request(id);
                         metrics.aborted_requests.add(1);
@@ -3108,6 +3229,7 @@ mod tests {
             seq_seed: None,
             so_args: None,
             max_tokens,
+            ..SamplingParams::default()
         }
     }
 
@@ -3280,6 +3402,131 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outs[0].tokens, got, "serving stream must match generate()");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn real_cpu_model_penalties_match_generate() {
+        // The critical cross-engine contract: a penalized greedy stream
+        // through the serving engine is token-identical to the offline
+        // `generate` path with the same penalty configuration (both the
+        // plain decode path and the DSpark pre-pass).
+        let cfg = ModelConfig::v41_tiny();
+        let model = DeepSeekModel::random_init(&cfg, 7).unwrap();
+        let eos = 0u32;
+        let m = metrics::shared();
+        let handle = start(
+            CpuTokenEngine::new(model),
+            eos,
+            SchedulerConfig::default(),
+            m,
+            0,
+        )
+        .unwrap();
+        let params = SamplingParams {
+            temperature: 0.0,
+            max_tokens: 8,
+            presence_penalty: 1.1,
+            frequency_penalty: 0.4,
+            repetition_penalty: 1.25,
+            logit_bias: vec![(65, 0.75), (66, -0.35)],
+            ..SamplingParams::default()
+        };
+        let rx = handle
+            .submit(Submit {
+                prompt: vec![9, 9, 8, 7],
+                params: params.clone(),
+            })
+            .unwrap();
+        let mut got = Vec::new();
+        for ev in rx {
+            if let StreamEvent::Token { token, .. } = ev {
+                got.push(token);
+            }
+        }
+        assert_eq!(got.len(), 8);
+
+        let mut model2 = DeepSeekModel::random_init(&cfg, 7).unwrap();
+        let env = deepinfer_core::env::Env::default();
+        let outs = deepinfer_runtime::generate(
+            &mut model2,
+            vec![deepinfer_runtime::GenerateRequest {
+                prompt: vec![9, 9, 8, 7],
+                params,
+            }],
+            eos,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            outs[0].tokens, got,
+            "penalized serving stream must match generate()"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn logprobs_ride_along_without_perturbing_the_stream() {
+        // `logprobs` reporting must not change the drawn tokens, and the
+        // reported payloads must be valid log probabilities ranked
+        // descending.
+        let cfg = ModelConfig::v41_tiny();
+        let model = DeepSeekModel::random_init(&cfg, 7).unwrap();
+        let eos = 0u32;
+        let m = metrics::shared();
+        let handle = start(
+            CpuTokenEngine::new(model),
+            eos,
+            SchedulerConfig::default(),
+            m,
+            0,
+        )
+        .unwrap();
+        let prompt = vec![4u32, 5, 6, 7];
+        let base = greedy_params(6);
+        let run = |lp: bool| {
+            let params = SamplingParams {
+                logprobs: lp,
+                top_logprobs: if lp { 3 } else { 0 },
+                ..base.clone()
+            };
+            let rx = handle
+                .submit(Submit {
+                    prompt: prompt.clone(),
+                    params,
+                })
+                .unwrap();
+            let mut toks = Vec::new();
+            let mut entries = Vec::new();
+            for ev in rx {
+                if let StreamEvent::Token {
+                    token,
+                    logprob,
+                    top_logprobs,
+                    ..
+                } = ev
+                {
+                    toks.push(token);
+                    entries.push((token, logprob, top_logprobs));
+                }
+            }
+            (toks, entries)
+        };
+        let (plain, _) = run(false);
+        let (with_lp, entries) = run(true);
+        assert_eq!(plain, with_lp, "logprobs must not perturb sampling");
+        assert_eq!(entries.len(), plain.len());
+        for (tok, logprob, top) in &entries {
+            let lp = logprob.expect("greedy rows always report a logprob");
+            assert!(lp.is_finite() && lp <= 0.0, "bad logprob {lp}");
+            assert!(lp.exp() <= 1.0 + 1e-5);
+            assert_eq!(top.as_ref().map(|t| t.len()), Some(3));
+            for w in top.as_ref().unwrap().windows(2) {
+                assert!(w[1].1 <= w[0].1, "unsorted top_logprobs");
+            }
+            // The greedy pick is the top-ranked entry.
+            assert_eq!(top.as_ref().unwrap()[0].0, *tok);
+        }
         handle.shutdown();
     }
 
@@ -3499,6 +3746,7 @@ mod tests {
                 schema: "[0-9]{8}".to_string(),
             }),
             max_tokens,
+            ..SamplingParams::default()
         };
         let prompt = vec![5u32, 6, 7];
 
@@ -3576,6 +3824,7 @@ mod tests {
                 schema: "[0-9]+".to_string(),
             }),
             max_tokens: 10,
+            ..SamplingParams::default()
         };
         let rx_a = handle
             .submit(Submit {
@@ -3827,6 +4076,7 @@ mod tests {
                             seq_seed: Some(1234),
                             so_args: None,
                             max_tokens: 9,
+                            ..SamplingParams::default()
                         },
                     })
                     .unwrap(),
@@ -4161,6 +4411,7 @@ mod tests {
                         seq_seed: Some(77),
                         so_args: None,
                         max_tokens: 16,
+                        ..SamplingParams::default()
                     },
                 })
                 .unwrap(),

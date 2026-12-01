@@ -9,6 +9,18 @@
 //! lives in `deepinfer-grammar`, which defines its own copy of
 //! [`SchemaType`] / [`StructuredOutputArgs`] — the runtime converts
 //! between the two so the crates stay decoupled (no dependency cycle).
+//!
+//! Two parameter groups are *not* applied by [`crate::pipeline::Sampler`]
+//! itself because they depend on the request's token history, which the
+//! sampler never sees:
+//!
+//! * the OpenAI-style penalties (`presence_penalty`,
+//!   `frequency_penalty`, `repetition_penalty`) and `logit_bias`, applied
+//!   by [`crate::penalties::PenaltyTracker`] **before** the sampling
+//!   pipeline;
+//! * the `logprobs` / `top_logprobs` routing flags, consumed by the
+//!   serving engine to pick the host-side distribution path (see
+//!   [`crate::pipeline::Sampler::sample_with_info`]).
 
 use deepinfer_core::{ensure, Result};
 
@@ -36,7 +48,10 @@ pub struct StructuredOutputArgs {
 ///
 /// Defaults: `temperature` 1.0, `top_p` 1.0 (off), `top_k` 0 (off),
 /// `min_p` 0.0 (off), `seq_seed` `None`, `so_args` `None`,
-/// `max_tokens` 64 — i.e. plain temperature-1 categorical sampling.
+/// `max_tokens` 64, all penalties off (`presence_penalty` 0,
+/// `frequency_penalty` 0, `repetition_penalty` 1.0, `logit_bias`
+/// empty), `logprobs` off, `top_logprobs` 0 — i.e. plain temperature-1
+/// categorical sampling.
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     /// Softmax temperature. `0` — or any magnitude below
@@ -65,6 +80,34 @@ pub struct SamplingParams {
     pub so_args: Option<StructuredOutputArgs>,
     /// Maximum number of tokens to generate for the request (`>= 1`).
     pub max_tokens: usize,
+    /// OpenAI presence penalty, applied by
+    /// [`crate::penalties::PenaltyTracker`]: any token seen at least once
+    /// in the request's prompt+output history has its logit reduced by
+    /// this amount. `0` disables. Must lie in `[-2.0, 2.0]`.
+    pub presence_penalty: f32,
+    /// OpenAI frequency penalty, applied by
+    /// [`crate::penalties::PenaltyTracker`]: a token seen `n` times in
+    /// the request's history has its logit reduced by
+    /// `frequency_penalty * n`. `0` disables. Must lie in `[-2.0, 2.0]`.
+    pub frequency_penalty: f32,
+    /// HuggingFace-style repetition penalty, applied by
+    /// [`crate::penalties::PenaltyTracker`]: a seen token's logit is
+    /// divided by this value when positive and multiplied by it when
+    /// negative. `1.0` disables. Must lie in `(0.0, 2.0]`.
+    pub repetition_penalty: f32,
+    /// Sparse logit bias `{token id -> bias}` applied by
+    /// [`crate::penalties::PenaltyTracker`] **before** the penalties (the
+    /// OpenAI order). Empty disables. Ids must be `< vocab`, biases
+    /// finite (the server additionally caps the magnitude at 100).
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Routing flag: the serving engine reports per-token log
+    /// probabilities (see
+    /// [`crate::pipeline::Sampler::sample_with_info`]). The sampling
+    /// pipeline itself ignores it. Defaults to `false`.
+    pub logprobs: bool,
+    /// How many runner-up tokens accompany each `logprobs` entry (0 = none;
+    /// OpenAI caps this at 20). Requires `logprobs = true`.
+    pub top_logprobs: usize,
 }
 
 impl Default for SamplingParams {
@@ -77,6 +120,12 @@ impl Default for SamplingParams {
             seq_seed: None,
             so_args: None,
             max_tokens: 64,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            logit_bias: Vec::new(),
+            logprobs: false,
+            top_logprobs: 0,
         }
     }
 }
@@ -87,7 +136,10 @@ impl SamplingParams {
     /// Rejects: non-positive vocab; non-finite or negative `temperature`;
     /// `top_p` outside `(0, 1]`; `top_k > vocab`; `min_p` outside `[0, 1]`;
     /// `max_tokens < 1`; an empty (whitespace-only) structured-output
-    /// schema.
+    /// schema; `presence_penalty` / `frequency_penalty` outside
+    /// `[-2.0, 2.0]`; `repetition_penalty` outside `(0.0, 2.0]`;
+    /// `logit_bias` ids `>= vocab`, non-finite biases or more than 300
+    /// entries; `top_logprobs > 20` or `> 0` without `logprobs`.
     pub fn validate(&self, vocab: usize) -> Result<()> {
         ensure!(
             vocab >= 1,
@@ -136,7 +188,61 @@ impl SamplingParams {
                 "validate: structured-output schema must be a non-empty string"
             );
         }
+        for (name, v) in [
+            ("presence_penalty", self.presence_penalty),
+            ("frequency_penalty", self.frequency_penalty),
+        ] {
+            ensure!(
+                v.is_finite() && (-2.0..=2.0).contains(&v),
+                OutOfRange,
+                "validate: {name} must lie in [-2.0, 2.0] (got {v})"
+            );
+        }
+        let rp = self.repetition_penalty;
+        ensure!(
+            rp.is_finite() && rp > 0.0 && rp <= 2.0,
+            OutOfRange,
+            "validate: repetition_penalty must lie in (0.0, 2.0] (got {rp})"
+        );
+        ensure!(
+            self.logit_bias.len() <= 300,
+            InvalidArgument,
+            "validate: logit_bias supports at most 300 entries (got {})",
+            self.logit_bias.len()
+        );
+        for &(id, bias) in &self.logit_bias {
+            ensure!(
+                (id as usize) < vocab,
+                OutOfRange,
+                "validate: logit_bias token id {id} outside the vocabulary ({vocab})"
+            );
+            ensure!(
+                bias.is_finite(),
+                OutOfRange,
+                "validate: logit_bias for token {id} must be finite (got {bias})"
+            );
+        }
+        ensure!(
+            self.top_logprobs <= 20,
+            OutOfRange,
+            "validate: top_logprobs must not exceed 20 (got {})",
+            self.top_logprobs
+        );
+        ensure!(
+            self.top_logprobs == 0 || self.logprobs,
+            InvalidArgument,
+            "validate: top_logprobs requires logprobs = true"
+        );
         Ok(())
+    }
+
+    /// Whether any penalty or bias is configured (i.e. whether a
+    /// [`crate::penalties::PenaltyTracker`] would modify the logits).
+    pub fn penalties_active(&self) -> bool {
+        self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repetition_penalty != 1.0
+            || !self.logit_bias.is_empty()
     }
 }
 
@@ -154,6 +260,13 @@ mod tests {
         assert_eq!(p.seq_seed, None);
         assert_eq!(p.so_args, None);
         assert_eq!(p.max_tokens, 64);
+        assert_eq!(p.presence_penalty, 0.0);
+        assert_eq!(p.frequency_penalty, 0.0);
+        assert_eq!(p.repetition_penalty, 1.0);
+        assert!(p.logit_bias.is_empty());
+        assert!(!p.logprobs);
+        assert_eq!(p.top_logprobs, 0);
+        assert!(!p.penalties_active());
         assert!(p.validate(128).is_ok());
     }
 
@@ -231,5 +344,91 @@ mod tests {
             ..base
         };
         assert!(p.validate(128).is_ok(), "valid schema");
+    }
+
+    #[test]
+    fn validate_rejects_bad_penalties() {
+        let base = SamplingParams::default();
+        for bad in [-2.5f32, 2.5, f32::NAN] {
+            let p = SamplingParams {
+                presence_penalty: bad,
+                ..base.clone()
+            };
+            assert!(p.validate(128).is_err(), "presence {bad}");
+            let p = SamplingParams {
+                frequency_penalty: bad,
+                ..base.clone()
+            };
+            assert!(p.validate(128).is_err(), "frequency {bad}");
+        }
+        for bad in [0.0f32, -0.5, 2.5, f32::NAN] {
+            let p = SamplingParams {
+                repetition_penalty: bad,
+                ..base.clone()
+            };
+            assert!(p.validate(128).is_err(), "repetition {bad}");
+        }
+        // Boundaries are legal.
+        for ok in [-2.0f32, 2.0, 0.0] {
+            let p = SamplingParams {
+                presence_penalty: ok,
+                frequency_penalty: ok,
+                ..base.clone()
+            };
+            assert!(p.validate(128).is_ok(), "boundary {ok}");
+        }
+        let p = SamplingParams {
+            repetition_penalty: 2.0,
+            ..base.clone()
+        };
+        assert!(p.validate(128).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_bad_logit_bias() {
+        let base = SamplingParams::default();
+        let p = SamplingParams {
+            logit_bias: vec![(200, 1.0)],
+            ..base.clone()
+        };
+        assert!(p.validate(128).is_err(), "id >= vocab");
+        let p = SamplingParams {
+            logit_bias: vec![(5, f32::NAN)],
+            ..base.clone()
+        };
+        assert!(p.validate(128).is_err(), "non-finite bias");
+        let p = SamplingParams {
+            logit_bias: (0..301).map(|i| (i, 0.1)).collect(),
+            ..base.clone()
+        };
+        assert!(p.validate(512).is_err(), "too many entries");
+        let p = SamplingParams {
+            logit_bias: vec![(5, 3.5), (7, -1.25)],
+            ..base.clone()
+        };
+        assert!(p.validate(128).is_ok());
+        assert!(p.penalties_active());
+    }
+
+    #[test]
+    fn validate_rejects_bad_logprob_flags() {
+        let base = SamplingParams::default();
+        let p = SamplingParams {
+            top_logprobs: 21,
+            logprobs: true,
+            ..base.clone()
+        };
+        assert!(p.validate(128).is_err(), "top_logprobs > 20");
+        let p = SamplingParams {
+            top_logprobs: 4,
+            ..base.clone()
+        };
+        assert!(p.validate(128).is_err(), "top_logprobs without logprobs");
+        let p = SamplingParams {
+            top_logprobs: 4,
+            logprobs: true,
+            ..base
+        };
+        assert!(p.validate(128).is_ok());
     }
 }

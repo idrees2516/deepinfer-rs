@@ -14,6 +14,12 @@
 //! (`temperature <= 0`, or below [`GREEDY_TEMPERATURE_EPS`]) short-circuits
 //! to argmax with ties resolved to the lowest token id.
 //!
+//! History-dependent knobs — the OpenAI `presence_penalty` /
+//! `frequency_penalty`, the HuggingFace `repetition_penalty` and
+//! `logit_bias` — live in [`penalties`] and are applied by the caller
+//! **before** this pipeline. `logprobs` reporting is
+//! [`pipeline::Sampler::sample_with_info`].
+//!
 //! ## Determinism and batch invariance
 //!
 //! A sequence's draws depend only on `(logits, params, seed, seq_id)`:
@@ -32,7 +38,11 @@
 #![warn(missing_docs)]
 
 pub mod params;
+pub mod penalties;
 pub mod pipeline;
 
 pub use params::{SamplingParams, SchemaType, StructuredOutputArgs};
-pub use pipeline::{Sampler, DEFAULT_SEQ_SEED, GREEDY_TEMPERATURE_EPS};
+pub use penalties::PenaltyTracker;
+pub use pipeline::{
+    row_info, SampleInfo, Sampler, DEFAULT_SEQ_SEED, GREEDY_TEMPERATURE_EPS,
+};
