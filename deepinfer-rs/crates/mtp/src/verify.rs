@@ -392,6 +392,89 @@ pub fn verify_greedy_blockwise(
     })
 }
 
+/// Predicted acceptance rates by draft position (upstream `7008148`
+/// `target_sampling.py` / `asc/sampler.py`: "mean per-request
+/// confidence prefix products by position"): position `i` carries the
+/// product of the target's (temperature-scaled) probability of the
+/// drafted tokens through `i` — the confidence that a chain of `i + 1`
+/// drafts all match under the verification rule that was applied.
+/// Only positions that were actually verified carry a rate: the run
+/// truncates after the rejected position (`i <= accepted`, the
+/// rejected one included), exactly like the kernel's
+/// `predicted_accept_rates[step] = sum / max(count, 1)` over the
+/// requests still verified at `step`.
+///
+/// `target_logits` must hold the verification rows (row `i` produced
+/// draft `i`); the same rows the acceptance rule scored — penalized
+/// rows yield the honest prediction for the penalized rule. `None`
+/// when the rows do not cover the drafts or a row holds no finite
+/// distribution (the slim device-side walk carries no host rows at
+/// all, yielding `None` — upstream computes the confidence inside the
+/// kernel there). Rates are in `[0, 1]`.
+///
+/// Panics never: malformed shapes and non-finite rows yield `None`
+/// or per-position `0.0` scores.
+pub fn predicted_accept_rates(
+    drafts: &[DraftToken],
+    target_logits: &[Vec<f32>],
+    accepted: usize,
+    temperature: f32,
+) -> Option<Vec<f64>> {
+    if target_logits.len() < drafts.len() || drafts.is_empty() {
+        return None;
+    }
+    let temp = if temperature.is_finite() && temperature > 0.0 {
+        temperature
+    } else {
+        1.0
+    };
+    let mut rates = Vec::with_capacity(drafts.len().min(accepted + 1));
+    let mut conf = 1.0f64;
+    for i in 0..drafts.len() {
+        if i > accepted {
+            break;
+        }
+        let row = target_logits.get(i)?;
+        let p = token_prob(row, drafts[i].token, temp);
+        conf *= p;
+        rates.push(conf.clamp(0.0, 1.0));
+    }
+    Some(rates)
+}
+
+/// Softmax probability of `tok` under `row` at temperature `temp`
+/// (non-finite entries never win, mirroring [`greedy_pick`]): the
+/// stable max-shifted form. A row without any finite entry or an
+/// out-of-range / non-finite token scores `0.0`.
+fn token_prob(row: &[f32], tok: u32, temp: f32) -> f64 {
+    let t = tok as usize;
+    if row.is_empty() || t >= row.len() {
+        return 0.0;
+    }
+    let mut max = f32::NEG_INFINITY;
+    for &v in row {
+        if v.is_finite() && v > max {
+            max = v;
+        }
+    }
+    if !max.is_finite() {
+        return 0.0; // no distribution to score against
+    }
+    let mut z = 0.0f64;
+    for &v in row {
+        if v.is_finite() {
+            z += f64::exp(((v - max) / temp) as f64);
+        }
+    }
+    if z.is_nan() || z <= 0.0 {
+        return 0.0;
+    }
+    if !row[t].is_finite() {
+        return 0.0;
+    }
+    (f64::exp(((row[t] - max) / temp) as f64) / z).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,5 +964,96 @@ mod tests {
             );
             Ok(())
         });
+    }
+}
+
+#[cfg(test)]
+mod predicted_tests {
+    use super::*;
+
+    fn dt(token: u32) -> DraftToken {
+        DraftToken {
+            token,
+            confidence: 1.0,
+            logits: vec![0.0; 4],
+        }
+    }
+
+    /// Row whose greedy pick is `tok` (finite spike; also ~one-hot
+    /// after softmax).
+    fn spiked(tok: u32, vocab: usize) -> Vec<f32> {
+        let mut r = vec![0.0f32; vocab];
+        r[tok as usize] = 40.0;
+        r
+    }
+
+    /// Prefix products: a one-hot chain at `temp 1` yields 1.0 rates
+    /// for every verified position, truncated after the rejected one.
+    #[test]
+    fn one_hot_chain_rates_are_one() {
+        let drafts = [dt(1), dt(2), dt(3)];
+        let rows = [spiked(1, 4), spiked(2, 4), spiked(3, 4), spiked(0, 4)];
+        let rates = predicted_accept_rates(&drafts, &rows, 2, 1.0).unwrap();
+        assert_eq!(rates.len(), 3);
+        assert!(rates.iter().all(|r| (*r - 1.0).abs() < 1e-9));
+        // Rejected at position 1: only positions 0 and 1 carry rates
+        // (the rejected one included), position 1's product < 1.
+        let drafts2 = [dt(1), dt(9), dt(3)];
+        let rates = predicted_accept_rates(&drafts2, &rows, 1, 1.0).unwrap();
+        assert_eq!(rates.len(), 2);
+        assert!((rates[0] - 1.0).abs() < 1e-9);
+        assert!(rates[1] < 1e-6, "spiked row gives draft-9 ~0: {}", rates[1]);
+    }
+
+    /// Uniform rows at `temp 1` give p = 1/vocab; prefix products are
+    /// its powers.
+    #[test]
+    fn uniform_rows_prefix_products() {
+        let drafts = [dt(0), dt(1)];
+        let rows = [vec![0.0f32; 4], vec![0.0f32; 4], vec![0.0f32; 4]];
+        let rates = predicted_accept_rates(&drafts, &rows, 2, 1.0).unwrap();
+        let e = 0.25f64;
+        assert!((rates[0] - e).abs() < 1e-12);
+        assert!((rates[1] - e * e).abs() < 1e-12);
+    }
+
+    /// Temperature scales the confidence (higher temp → flatter row →
+    /// lower rate for the same spiked draft).
+    #[test]
+    fn temperature_scales_confidence() {
+        let drafts = [dt(0)];
+        let rows = [spiked(0, 4), spiked(0, 4)];
+        let cold = predicted_accept_rates(&drafts, &rows, 1, 1.0).unwrap()[0];
+        let hot = predicted_accept_rates(&drafts, &rows, 1, 4.0).unwrap()[0];
+        assert!(hot < cold, "hot {hot} must be below cold {cold}");
+        assert!(hot > 0.0);
+    }
+
+    /// Degenerate shapes and non-finite rows degrade gracefully —
+    /// `None` or zero scores, never a panic.
+    #[test]
+    fn degenerate_rows_degrade_gracefully() {
+        let drafts = [dt(1)];
+        assert!(predicted_accept_rates(&drafts, &[], 1, 1.0).is_none());
+        assert!(predicted_accept_rates(&[], &[], 0, 1.0).is_none());
+        // All -inf rows: no distribution → zero confidence.
+        let rows = [vec![f32::NEG_INFINITY; 4], vec![f32::NEG_INFINITY; 4]];
+        assert_eq!(
+            predicted_accept_rates(&drafts, &rows, 1, 1.0),
+            Some(vec![0.0])
+        );
+        // Out-of-range draft token scores 0.
+        let rows = [spiked(1, 4), spiked(1, 4)];
+        let drafts_oob = [dt(99)];
+        assert_eq!(
+            predicted_accept_rates(&drafts_oob, &rows, 1, 1.0),
+            Some(vec![0.0])
+        );
+        // NaN logits never win / never poison the score.
+        let mut nan_row = spiked(1, 4);
+        nan_row[0] = f32::NAN;
+        let drafts2 = [dt(1)];
+        let rates = predicted_accept_rates(&drafts2, &[nan_row.clone(), nan_row], 1, 1.0).unwrap();
+        assert!(rates[0] > 0.9);
     }
 }

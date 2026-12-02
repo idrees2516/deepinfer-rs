@@ -380,6 +380,9 @@ fn chat_completion_with_speculation_matches_offline_generate() {
         "spec series present"
     );
     assert!(text.contains("deepinfer_spec_draft_tokens_total"));
+    // U10: the predicted-acceptance gauge (upstream `7008148`
+    // `avg_predicted_accept_rate`) is exposed once spec rounds ran.
+    assert!(text.contains("deepinfer_spec_predicted_accept_rate"));
     ts.stop();
 }
 

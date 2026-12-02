@@ -19,7 +19,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod block_alloc;
 pub mod config;
+pub mod copy_stream;
 pub mod device_model;
 pub mod generate;
 pub mod gpu_span;

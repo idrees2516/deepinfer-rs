@@ -5,3 +5,4 @@ Cargo.lock.orig
 .idea/
 .vscode/
 scripts/tessera-bridge/target/
+trace-deepinfer-*

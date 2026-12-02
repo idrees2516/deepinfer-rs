@@ -91,9 +91,9 @@ struct Node {
     /// Scale bytes completing inside this block (see [`ksf_seg_range`]).
     k_sf: Vec<u8>,
     /// SWA-ring device snapshot at the block's end; `Some` makes the
-    /// node a match endpoint. An empty `Vec` is a valid snapshot for
-    /// zero cross-layer configs.
-    rings: Option<Vec<Buffer>>,
+    /// node a match endpoint. An empty snapshot is a valid snapshot
+    /// for zero cross-layer configs.
+    rings: Option<RingSnap>,
     /// Child edges keyed by the child's chained hash.
     children: HashMap<u64, usize>,
     /// Arena index of the parent (0 = the root).
@@ -104,6 +104,35 @@ struct Node {
     units: usize,
     /// Arena slot in use.
     alive: bool,
+}
+
+/// An endpoint ring snapshot: the per-cross-layer device buffers,
+/// plus — under the upstream `7008148` copy-stream batch layout — the
+/// one shared allocation backing them (the views borrow it; the
+/// parent is declared last so it drops after the views).
+pub(crate) struct RingSnap {
+    /// One buffer per cross layer (views into `parent` when present).
+    pub(crate) bufs: Vec<Buffer>,
+    /// The shared allocation backing `bufs`; `None` for independent
+    /// per-ring allocations.
+    pub(crate) parent: Option<Buffer>,
+}
+
+impl RingSnap {
+    /// Independent (separately allocated) ring buffers — the classic
+    /// device-to-device snapshot path.
+    pub(crate) fn independent(bufs: Vec<Buffer>) -> RingSnap {
+        RingSnap { bufs, parent: None }
+    }
+}
+
+impl std::fmt::Debug for RingSnap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingSnap")
+            .field("bufs", &self.bufs.len())
+            .field("shared_parent", &self.parent.is_some())
+            .finish()
+    }
 }
 
 /// Counters and gauges mirroring the CPU engine's prefix index.
@@ -267,7 +296,7 @@ impl GpuPrefixTree {
 
     /// The leaf's ring-snapshot buffers (the device source of a spill).
     pub(crate) fn node_rings(&self, idx: usize) -> Option<&[Buffer]> {
-        self.nodes[idx].rings.as_deref()
+        self.nodes[idx].rings.as_ref().map(|s| s.bufs.as_slice())
     }
 
     /// Advance the LRU clock one step.
@@ -365,7 +394,10 @@ impl GpuPrefixTree {
     /// blocks (the device source for the restore copies).
     pub(crate) fn endpoint_rings(&self, tokens: &[u32], blocks: usize) -> Option<&[Buffer]> {
         let path = self.path_idx(tokens, blocks)?;
-        self.nodes[*path.last()?].rings.as_deref()
+        self.nodes[*path.last()?]
+            .rings
+            .as_ref()
+            .map(|s| s.bufs.as_slice())
     }
 
     /// Leading blocks of `tokens` already cached (LRU-touched): the
@@ -433,7 +465,7 @@ impl GpuPrefixTree {
         b: usize,
         page: u32,
         k_sf: Vec<u8>,
-        rings: Option<Vec<Buffer>>,
+        rings: Option<RingSnap>,
     ) -> Result<()> {
         ensure!(self.enabled(), Internal, "prefix cache disabled");
         ensure!(
@@ -737,13 +769,19 @@ mod tests {
     }
 
     /// Insert helper: fake pages 1000+b, one k_sf byte per block, and
-    /// empty ring snapshots (`Some(vec![])` = a zero-layer endpoint).
+    /// empty ring snapshots (`Some(RingSnap::independent(Vec::new()))` = a zero-layer endpoint).
     /// Skips blocks already cached (the caller's shared-blocks walk).
     fn ins(tree: &mut GpuPrefixTree, tokens: &[u32], upto_blocks: usize) {
         let start = tree.shared_blocks(tokens);
         for b in start..upto_blocks {
-            tree.insert_block(tokens, b, 1000 + b as u32, vec![b as u8], Some(vec![]))
-                .unwrap();
+            tree.insert_block(
+                tokens,
+                b,
+                1000 + b as u32,
+                vec![b as u8],
+                Some(RingSnap::independent(Vec::new())),
+            )
+            .unwrap();
         }
     }
 
@@ -833,7 +871,8 @@ mod tests {
             t.insert_block(&a, b, 10 + b as u32, Vec::new(), None)
                 .unwrap();
         }
-        t.insert_block(&a, 2, 12, vec![2], Some(vec![])).unwrap();
+        t.insert_block(&a, 2, 12, vec![2], Some(RingSnap::independent(Vec::new())))
+            .unwrap();
         assert_eq!(t.match_blocks(&a), 3);
         let mut shorter = a[..2 * PAGE].to_vec();
         shorter.push(1);
@@ -845,8 +884,14 @@ mod tests {
         // ... but it still extends: a deeper cached prompt matches through it.
         let mut longer = a.clone();
         longer.extend(toks(PAGE, 8, 8));
-        t.insert_block(&longer, 3, 13, vec![3], Some(vec![]))
-            .unwrap();
+        t.insert_block(
+            &longer,
+            3,
+            13,
+            vec![3],
+            Some(RingSnap::independent(Vec::new())),
+        )
+        .unwrap();
         assert_eq!(t.match_blocks(&longer), 4);
     }
 
@@ -858,9 +903,25 @@ mod tests {
         ins(&mut t, &a, 2);
         assert_eq!(t.shared_blocks(&a), 2);
         // Re-inserting an existing block is a caller bug.
-        assert!(t.insert_block(&a, 1, 99, Vec::new(), Some(vec![])).is_err());
+        assert!(t
+            .insert_block(
+                &a,
+                1,
+                99,
+                Vec::new(),
+                Some(RingSnap::independent(Vec::new()))
+            )
+            .is_err());
         // Out-of-order inserts are refused.
-        assert!(t.insert_block(&a, 3, 99, Vec::new(), Some(vec![])).is_err());
+        assert!(t
+            .insert_block(
+                &a,
+                3,
+                99,
+                Vec::new(),
+                Some(RingSnap::independent(Vec::new()))
+            )
+            .is_err());
         // Extending the path works.
         ins(&mut t, &a, 3);
         assert_eq!(t.shared_blocks(&a), 3);
@@ -922,7 +983,15 @@ mod tests {
         assert!(!t.enabled());
         assert_eq!(t.match_blocks(&a), 0);
         assert_eq!(t.shared_blocks(&a), 0);
-        assert!(t.insert_block(&a, 0, 1, Vec::new(), Some(vec![])).is_err());
+        assert!(t
+            .insert_block(
+                &a,
+                0,
+                1,
+                Vec::new(),
+                Some(RingSnap::independent(Vec::new()))
+            )
+            .is_err());
         assert_eq!(t.stats().budget_tokens, 0);
     }
 

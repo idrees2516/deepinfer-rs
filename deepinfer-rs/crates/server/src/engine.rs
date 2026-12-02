@@ -2161,14 +2161,26 @@ impl<E: TokenEngine> EngineState<E> {
             && !ctx.sampler.params().penalties_active()
             && !ctx.sampler.params().logprobs;
         let outcome = if slim_ok {
+            // U11 (upstream `7008148` `structure_output/mask.py`):
+            // verification failures stay local to the affected
+            // request — raising here would kill every request in the
+            // batch. A degenerate anchor row is this request's data
+            // problem alone.
             let anchor_pick = {
                 let mut arow = anchor.logits.clone();
                 if let Some(cm) = &cap_mask {
                     crate::spec::mask_row(&mut arow, cm);
                 }
-                deepinfer_core::math::argmax(&arow)
-                    .ok_or_else(|| Error::internal("spec_round: argmax over the anchor row"))?
-                    as u32
+                match deepinfer_core::math::argmax(&arow) {
+                    Some(a) => a as u32,
+                    None => {
+                        out.push((
+                            id,
+                            TokOut::Err("verify failed: degenerate anchor row".to_string()),
+                        ));
+                        return Ok(());
+                    }
+                }
             };
             match engine.verify_greedy_slim(seq, &tokens, anchor_pick, vocab_cap) {
                 // The slim walk is exactly `verify_greedy` over
@@ -2251,13 +2263,27 @@ impl<E: TokenEngine> EngineState<E> {
                 // 5. Verify (greedy argmax rule or stochastic resample). The
                 // greedy-draft mode forces the one-hot argmax rule even for
                 // stochastic requests (SGLang's `SGLANG_DSPARK_USE_GREEDY`).
+                // U11: these rows are this request's own verification
+                // data — a degenerate row set kills only this request,
+                // never the whole batch (upstream's localized SO
+                // failures doctrine).
                 if ctx.stochastic && !spec_greedy {
                     let temp = ctx.sampler.params().temperature;
-                    verify_stochastic(&drafts, &rows, &mut ctx.rng, temp)
-                        .map_err(|e| Error::internal(format!("verification failed: {e}")))?
+                    match verify_stochastic(&drafts, &rows, &mut ctx.rng, temp) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            out.push((id, TokOut::Err(format!("verify failed: {e}"))));
+                            return Ok(());
+                        }
+                    }
                 } else {
-                    verify_greedy(&drafts, &rows)
-                        .map_err(|e| Error::internal(format!("verification failed: {e}")))?
+                    match verify_greedy(&drafts, &rows) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            out.push((id, TokOut::Err(format!("verify failed: {e}"))));
+                            return Ok(());
+                        }
+                    }
                 }
             }
         };
@@ -2279,6 +2305,29 @@ impl<E: TokenEngine> EngineState<E> {
         let lp = |row: Option<&Vec<f32>>, tok: u32| -> Option<SampleInfo> {
             row.and_then(|r| deepinfer_sampler::row_info(r, tok, lp_temp, lp_k))
         };
+
+        // U10 (upstream `7008148` `target_sampling`): predicted
+        // acceptance by draft position — per-position confidence
+        // prefix products under the same (possibly penalized)
+        // verification rows the acceptance rule scored, truncated
+        // after the rejected position. The slim device-side walk
+        // carries no host rows, so those rounds report no rates
+        // (upstream computes the confidence inside its kernel).
+        let predicted = if rows.is_empty() {
+            None
+        } else {
+            deepinfer_mtp::predicted_accept_rates(&drafts, &rows, accepted, lp_temp)
+        };
+        // Accumulate the weighted mean (upstream's stats_logger sums
+        // rate x verified-count across the window; the per-request
+        // rounds here average to the same thing).
+        let mut predicted_units = 0u64;
+        if let Some(rates) = &predicted {
+            for &r in rates {
+                predicted_units += (r.clamp(0.0, 1.0) * 1.0e6).round() as u64;
+            }
+        }
+        let predicted_steps = predicted.as_ref().map_or(0, |r| r.len()) as u64;
 
         // Adaptive depth (the vLLM dynamic-speculative-decoding
         // controller): the acceptance EMA drives the next round's draft
@@ -2332,6 +2381,8 @@ impl<E: TokenEngine> EngineState<E> {
                 metrics.spec_rounds.add(1);
                 metrics.spec_draft_tokens.add(d_len as u64);
                 metrics.spec_accepted_tokens.add(keep as u64);
+                metrics.spec_predicted_rate_units.add(predicted_units);
+                metrics.spec_predicted_steps.add(predicted_steps);
                 if d_len > keep {
                     metrics.spec_rollbacks.add(1);
                     metrics.spec_rollback_tokens.add((d_len - keep) as u64);
@@ -2443,6 +2494,8 @@ impl<E: TokenEngine> EngineState<E> {
         metrics.spec_rounds.add(1);
         metrics.spec_draft_tokens.add(d_len as u64);
         metrics.spec_accepted_tokens.add(keep as u64);
+        metrics.spec_predicted_rate_units.add(predicted_units);
+        metrics.spec_predicted_steps.add(predicted_steps);
         if include_bonus {
             metrics.spec_bonus_tokens.add(1);
         }

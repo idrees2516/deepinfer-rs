@@ -38,7 +38,7 @@ use crate::device_model::{
     kv_row_bytes, DeviceModel, MoeW, Precision, DEVICE_MAX_PREFILL_TOKENS, MOE_ALIGN,
     MOE_CHUNK_TOKENS,
 };
-use crate::prefix_cache::{ksf_seg_range, GpuPrefixTree, PrefixCacheStats};
+use crate::prefix_cache::{ksf_seg_range, GpuPrefixTree, PrefixCacheStats, RingSnap};
 
 /// Page size (kept in lockstep with the kernels).
 const PAGE: usize = deepinfer_kernels::SERVE_PAGE;
@@ -240,9 +240,12 @@ struct ServeWs {
 /// The paged-cache state of a [`DeviceModel`].
 pub(crate) struct PagedState {
     layers: Vec<LayerPools>,
-    /// The one shared free list (page ids are global across layers/kinds).
-    free: Vec<u32>,
-    /// Per-page lease counts: a page is in `free` iff its count is 0.
+    /// The one shared allocation policy over all pages (page ids are
+    /// global across layers/kinds): upstream `7008148`'s freelist
+    /// (default; behavior-identical with the historical `Vec` stack) or
+    /// buddy (`DEEPINFER_KV_BLOCK_ALLOCATOR`).
+    alloc: crate::block_alloc::BlockAllocator,
+    /// Per-page lease counts: a page is free iff its count is 0.
     /// Lease holders: attached sequences and radix-tree nodes.
     refs: Vec<u32>,
     /// The prefix cache (block-granular radix tree over the pools).
@@ -267,7 +270,7 @@ impl PagedState {
     pub(crate) fn empty() -> PagedState {
         PagedState {
             layers: Vec::new(),
-            free: Vec::new(),
+            alloc: crate::block_alloc::BlockAllocator::Freelist { free: Vec::new() },
             refs: Vec::new(),
             prefix: GpuPrefixTree::new(0, 0),
             page_units_bytes: 1,
@@ -336,8 +339,18 @@ impl DeviceModel {
         let idx_dim = cfg.dsa.num_heads * cfg.dsa.head_dim;
         let row_bytes_per_layer = kv_rb + idx_dim * 4 + idx_dim * 4 + idx_dim + idx_dim * 4;
         let page_units_bytes = row_bytes_per_layer * PAGE * cfg.n_self_layers;
+        // Upstream `7008148` block-allocator policy selection
+        // (`DEEPINFER_KV_BLOCK_ALLOCATOR`): the freelist default is
+        // behavior-identical with the historical `Vec` stack; `buddy`
+        // keeps page tables physically contiguous (block 0 reserved as
+        // the merge guard — one page less of capacity).
+        let policy = std::env::var("DEEPINFER_KV_BLOCK_ALLOCATOR")
+            .ok()
+            .as_deref()
+            .and_then(deepinfer_core::env::KvBlockAllocator::parse)
+            .unwrap_or_default();
         self.paged = PagedState {
-            free: (0..pages_per_layer as u32).rev().collect(),
+            alloc: crate::block_alloc::BlockAllocator::new(policy, pages_per_layer)?,
             refs: vec![0; pages_per_layer],
             prefix: GpuPrefixTree::new(0, 0),
             page_units_bytes,
@@ -626,7 +639,14 @@ impl DeviceModel {
 
     /// Detach a sequence; its page leases drop (pages shared with the
     /// radix tree or other sequences survive until their last lease
-    /// ends; only then do they return to the free list).
+    /// ends; only then do they return to the free pool).
+    ///
+    /// Under the buddy policy the detach takes upstream `7008148`'s
+    /// `free_blocks_nolock` shape: the table is walked from the tail
+    /// and each maximal suffix of pages whose final lease just dropped
+    /// is freed through one batch call (the buddy run fast path). The
+    /// freelist default keeps the historical per-page ascending release
+    /// so the modeled traces stay byte-identical.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for an unknown sequence.
@@ -636,8 +656,19 @@ impl DeviceModel {
             .seqs
             .remove(&seq)
             .ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
-        for p in s.pages {
-            self.release_page(p);
+        if matches!(
+            self.paged.alloc,
+            crate::block_alloc::BlockAllocator::Buddy(_)
+        ) {
+            crate::block_alloc::free_refcounted(
+                &s.pages,
+                &mut self.paged.refs,
+                &mut self.paged.alloc,
+            );
+        } else {
+            for p in s.pages {
+                self.release_page(p);
+            }
         }
         Ok(())
     }
@@ -681,8 +712,12 @@ impl DeviceModel {
     }
 
     /// Grow `seq`'s page table to cover `total` rows and upload it.
-    /// Page grants run through the pressure valve: when the free list
-    /// runs dry, radix-tree leaves are evicted before the call fails.
+    /// Page grants run through the pressure valve: when the policy
+    /// holds no free page, radix-tree leaves are evicted before the
+    /// call fails. Appends prefer the sequence's current tail page
+    /// via `allocate_next` (upstream's contiguity-preserving
+    /// `allocate_next_nolock`; the freelist default ignores the tail,
+    /// matching the historical stack exactly).
     fn serve_ensure_pages(&mut self, seq: u32, total: usize) -> Result<()> {
         let need = total.div_ceil(PAGE);
         ensure!(
@@ -701,10 +736,18 @@ impl DeviceModel {
         };
         if need > have {
             let take = need - have;
+            // The predecessor the next grant should extend: the
+            // sequence's current tail, then each freshly granted page
+            // (0 = no predecessor). The freelist default ignores it,
+            // matching the historical stack exactly.
+            let mut last = self.paged.seqs[&seq].pages.last().copied().unwrap_or(0);
             let mut granted = Vec::with_capacity(take);
             for _ in 0..take {
-                match self.serve_alloc_page() {
-                    Ok(p) => granted.push(p),
+                match self.serve_alloc_after(last) {
+                    Ok(p) => {
+                        granted.push(p);
+                        last = p;
+                    }
                     Err(e) => {
                         // Return what we took before failing.
                         for p in granted {
@@ -725,15 +768,16 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Pop a page from the free list; when empty, evict radix-tree
-    /// leaves (the prefix cache is the pressure valve — live sequences
-    /// always outrank cached prefixes) until a page frees.
+    /// Pop a page from the allocation policy; when it holds no free
+    /// page, evict radix-tree leaves (the prefix cache is the pressure
+    /// valve — live sequences always outrank cached prefixes) until a
+    /// page frees.
     ///
     /// # Errors
     /// [`Error::CapacityExceeded`] when the pools are exhausted even
     /// after evicting the whole tree.
     fn serve_alloc_page(&mut self) -> Result<u32> {
-        if let Some(p) = self.paged.free.pop() {
+        if let Some(p) = self.paged.alloc.allocate_single() {
             return Ok(p);
         }
         while self.paged.prefix.holds_pages() {
@@ -741,7 +785,14 @@ impl DeviceModel {
                 break;
             };
             if self.release_page(p) {
-                return Ok(p);
+                // The policy just took `p` back, so it can serve one
+                // more grant (the freelist hands `p` itself back;
+                // buddy may prefer a different free block).
+                return self
+                    .paged
+                    .alloc
+                    .allocate_single()
+                    .ok_or_else(|| Error::internal("allocator lost a freed page"));
             }
         }
         Err(Error::CapacityExceeded(format!(
@@ -750,15 +801,31 @@ impl DeviceModel {
         )))
     }
 
-    /// Drop one lease on `p`; the page returns to the free list iff
-    /// that was the last one. Returns whether the page was freed.
+    /// Grant one page, preferring `last + 1` when the policy can
+    /// (upstream `allocate_next`; the freelist default grants its stack
+    /// top regardless). When the policy holds no free page this is
+    /// exactly [`DeviceModel::serve_alloc_page`] (eviction valve
+    /// included).
+    ///
+    /// # Errors
+    /// [`Error::CapacityExceeded`] as [`DeviceModel::serve_alloc_page`].
+    fn serve_alloc_after(&mut self, last: u32) -> Result<u32> {
+        if let Some(p) = self.paged.alloc.allocate_next(last) {
+            return Ok(p);
+        }
+        self.serve_alloc_page()
+    }
+
+    /// Drop one lease on `p`; the page returns to the allocation
+    /// policy iff that was the last one. Returns whether the page was
+    /// freed.
     fn release_page(&mut self, p: u32) -> bool {
         let r = &mut self.paged.refs[p as usize];
         if *r > 0 {
             *r -= 1;
         }
         if *r == 0 {
-            self.paged.free.push(p);
+            self.paged.alloc.free_single(p);
             true
         } else {
             false
@@ -768,6 +835,30 @@ impl DeviceModel {
     // ------------------------------------------------------------------
     // GPU prefix caching (block radix tree over the shared pools)
     // ------------------------------------------------------------------
+
+    /// Upstream `to_device` (`csrc/copy_streams.cpp`): one shared
+    /// device allocation for the whole batch, small sources coalesced
+    /// into one staging DMA, large ones direct, then the compute
+    /// stream waits on one event. The dedicated copy stream (upstream
+    /// `7008148`: one per single-device worker, created lazily on
+    /// first use) is preferred; a driver that declines extra streams
+    /// falls back to the compute stream. Returns the shared parent
+    /// allocation plus the per-source views (empty sources yield no
+    /// view), which must stay owned together.
+    ///
+    /// # Errors
+    /// As [`crate::copy_stream::to_device`] (allocation, DMA or event
+    /// failure).
+    fn serve_copy_batch(&mut self, sources: &[Vec<u8>]) -> Result<(Buffer, Vec<Option<Buffer>>)> {
+        let refs: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
+        if self.copy_stream.is_none() {
+            self.copy_stream = self.dev.stream().ok();
+        }
+        match &self.copy_stream {
+            Some(copy) => crate::copy_stream::to_device(copy, &self.dev, &self.stream, &refs),
+            None => crate::copy_stream::to_device(&self.stream, &self.dev, &self.stream, &refs),
+        }
+    }
 
     /// Configure the GPU prefix cache: at most `budget_tokens` prompt
     /// tokens of shared pages plus ring snapshots (0 disables; the
@@ -1065,7 +1156,7 @@ impl DeviceModel {
             if self
                 .paged
                 .prefix
-                .insert_block(&tokens, b, p, seg, rings)
+                .insert_block(&tokens, b, p, seg, rings.map(RingSnap::independent))
                 .is_err()
             {
                 // Never fail the serving step for a cache insert.
@@ -1255,7 +1346,13 @@ impl DeviceModel {
             if self
                 .paged
                 .prefix
-                .insert_block(tokens, b, page, blob.k_sf.clone(), rings)
+                .insert_block(
+                    tokens,
+                    b,
+                    page,
+                    blob.k_sf.clone(),
+                    rings.map(RingSnap::independent),
+                )
                 .is_err()
             {
                 self.release_page(page);
@@ -1519,30 +1616,41 @@ impl DeviceModel {
         }
         // Ring buffers for the endpoint (device allocs, H2D) — only
         // when the final block was freshly uploaded (an already-cached
-        // endpoint keeps its own snapshot).
+        // endpoint keeps its own snapshot). The uploads run through
+        // the upstream `7008148` copy-stream batch: one shared
+        // allocation, one staging DMA for the (small) snapshot prefix
+        // and per-source DMAs beyond it, one event making the compute
+        // stream wait.
         let n_rings = endpoint_rings.as_ref().map_or(0, |r| r.len());
-        let mut ring_bufs: Option<Vec<Buffer>> = if n_rings > 0 && nb > start {
-            let bufs: Result<Vec<Buffer>> =
-                (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
-            match bufs {
-                Ok(dst) => {
-                    let rs = endpoint_rings.as_ref().expect("checked");
-                    for (d, bytes) in dst.iter().zip(rs.iter()) {
-                        if bytes.len() == ring_bytes
-                            && self.stream.write_async(&self.dev, d, bytes).is_err()
-                        {
-                            for &p in &pages {
-                                self.release_page(p);
-                            }
-                            return Err(Error::Io("serve_pd_import: ring upload failed".into()));
+        let mut ring_bufs: Option<RingSnap> = if n_rings > 0 && nb > start {
+            let rs = endpoint_rings.as_ref().expect("checked");
+            let matched = rs.iter().all(|v| v.len() == ring_bytes);
+            if matched {
+                match self.serve_copy_batch(rs) {
+                    Ok((parent, views)) => Some(RingSnap {
+                        bufs: views.into_iter().flatten().collect(),
+                        parent: Some(parent),
+                    }),
+                    Err(_) => {
+                        for &p in &pages {
+                            self.release_page(p);
                         }
+                        return Err(Error::Io("serve_pd_import: ring upload failed".into()));
                     }
-                    Some(dst)
                 }
-                Err(_) => None, // VRAM pressure: walk-through import
+            } else {
+                // Snapshot geometry mismatch (legacy walk-through):
+                // buffers without uploads, exactly the previous
+                // behavior for mismatched ring sizes.
+                let bufs: Result<Vec<Buffer>> =
+                    (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
+                match bufs {
+                    Ok(dst) => Some(RingSnap::independent(dst)),
+                    Err(_) => None, // VRAM pressure: walk-through import
+                }
             }
         } else if n_rings == 0 && endpoint_rings.is_some() {
-            Some(Vec::new()) // a valid zero-cross-layer endpoint
+            Some(RingSnap::independent(Vec::new())) // a valid zero-cross-layer endpoint
         } else {
             None
         };

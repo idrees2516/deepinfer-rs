@@ -215,7 +215,14 @@ model loop per the original blueprint, plus the three tracked follow-ups:
    freelist is the behavior-identical default, while the buddy policy
    keeps block tables physically contiguous (append allocations prefer
    the physically-next page via `allocate_next`), mirroring upstream
-   `csrc/engine/block_allocator.cpp`.
+   `csrc/engine/block_allocator.cpp` (buddy reserves page 0 as the
+   merge guard — one page less of capacity; detaches take upstream's
+   `free_blocks_nolock` tail-walk shape, batching each maximal
+   last-lease suffix into one run free). P/D imports upload their ring
+   snapshots through the same sync's **copy-stream batch**
+   (`runtime/src/copy_stream.rs`, `csrc/copy_streams.cpp`): one shared
+   allocation per batch, small sources coalesced into a single staging
+   DMA, one event making the compute stream wait.
 3. **Prefill** (multi-token, eager kernels): rmsnorm -> fused q_a|kv_a ->
    latent norm -> RoPE -> cache encode -> DSA (projections from the raw
    residual, per-head norm, lightning quant, thunder + conv + gating +

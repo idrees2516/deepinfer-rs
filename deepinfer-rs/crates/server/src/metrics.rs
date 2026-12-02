@@ -123,6 +123,16 @@ pub struct Metrics {
     pub spec_rollbacks: Counter,
     /// Tokens rolled back out of the caches on rejection (serve path).
     pub spec_rollback_tokens: Counter,
+    /// U10 (upstream `7008148` `stats_logger`): predicted-acceptance
+    /// accumulation — the sum of per-position confidence prefix
+    /// products in micro-units (rate x 1e6), one per **verified** draft
+    /// position (the rejected one included). Divided by
+    /// [`Metrics::spec_predicted_steps`] it is upstream's
+    /// `avg_predicted_accept_rate`.
+    pub spec_predicted_rate_units: Counter,
+    /// Verified draft positions the predicted rates accumulate over
+    /// (serve path; see [`Metrics::spec_predicted_rate_units`]).
+    pub spec_predicted_steps: Counter,
     /// Prefix-cache admissions that reused cached state.
     pub prefix_cache_hits: Counter,
     /// Prompt tokens served from cached prefix state instead of a
@@ -194,6 +204,8 @@ impl Default for Metrics {
             spec_bonus_tokens: Counter::default(),
             spec_rollbacks: Counter::default(),
             spec_rollback_tokens: Counter::default(),
+            spec_predicted_rate_units: Counter::default(),
+            spec_predicted_steps: Counter::default(),
             prefix_cache_hits: Counter::default(),
             prefix_cache_reused_tokens: Counter::default(),
             prefix_cache_inserts: Counter::default(),
@@ -439,6 +451,20 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
         ));
         out.push_str(&format!("{name} {}\n", c.get()));
     }
+
+    // U10 (upstream `7008148` `stats_logger`): the served average of
+    // predicted acceptance — per-position confidence prefix products
+    // weighted by verified draft positions (upstream's
+    // `avg_predicted_accept_rate` log line as a gauge).
+    let predicted = if m.spec_predicted_steps.get() > 0 {
+        m.spec_predicted_rate_units.get() as f64 / m.spec_predicted_steps.get() as f64 / 1e6
+    } else {
+        0.0
+    };
+    out.push_str(&format!(
+        "# HELP deepinfer_spec_predicted_accept_rate Predicted acceptance of speculative drafts (confidence prefix products, mean over verified positions).\n# TYPE deepinfer_spec_predicted_accept_rate gauge\ndeepinfer_spec_predicted_accept_rate {}\n",
+        fmt_f64(predicted)
+    ));
 
     for (name, help, h) in [
         (

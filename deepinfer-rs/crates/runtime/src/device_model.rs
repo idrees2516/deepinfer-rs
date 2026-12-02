@@ -485,6 +485,12 @@ pub struct DeviceModel {
     pub(crate) cfg: ModelConfig,
     pub(crate) dev: Device,
     pub(crate) stream: Stream,
+    /// Upstream `7008148` copy streams: the worker's dedicated batch
+    /// H2D stream, created lazily on first use (deferred until the
+    /// device is selected); `None` while unused or when the driver
+    /// declines a second stream (the batch then runs on the compute
+    /// stream — still correct, just not overlapped).
+    pub(crate) copy_stream: Option<Stream>,
     pub(crate) k: Kernels,
     pub(crate) prec: Precision,
     pub(crate) root: RootW,
@@ -879,6 +885,7 @@ impl DeviceModel {
             cfg: cfg.clone(),
             dev: dev.clone(),
             stream,
+            copy_stream: None,
             k,
             prec,
             root,
