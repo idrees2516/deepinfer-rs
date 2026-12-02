@@ -738,7 +738,7 @@ Not ported (documented rationale, not oversights):
   resume them; our recompute-with-prefix-reuse preemption is
   intentional and golden-pinned (documented divergence).
 
-House-contract state: 855 tests / 22 crates green, `clippy -D warnings`
+House-contract state: 857 tests / 22 crates green, `clippy -D warnings`
 clean workspace-wide, `cargo fmt --check` clean, the deterministic
 modeled-trace lane hash-verified unchanged.
 
@@ -750,7 +750,7 @@ modeled-trace lane hash-verified unchanged.
 | D1 | Block drafter (DFlash pattern) on the existing verify path + acceptance-length telemetry | `mtp/src/block.rs` (the drafter head, CPU golden), `runtime` loader/model attach, `server` `spec_drafter = block` + `admit_draft` shared pick walk + `deepinfer_spec_block_*` series; `mtp/examples/block_bench.rs` profiling lane | **done** (device-side fused block head + the reference's cross-round draft KV cache are the follow-ups; the acceptance path is shared with the chain drafter, so greedy parity is golden-pinned end-to-end) |
 | D5 | Distribution guardrails (SOL double-sliced + representation-space MMD metrics in the golden suite) | `core/src/dists.rs` (std-only `prof` cannot carry the Philox/math dependency; hand-computed goldens inline, `core/examples/dists_bench.rs` profiling lane) | **done** (SOL estimator choices documented; linear-time MMD estimator is the follow-up for large pooled samples) |
 | E1 | Energy telemetry lane (`EnergyHead` trait + scalar ring + prof spans) | `core/src/energy.rs` (trait + NLL head + ring), `server/src/engine.rs` (per-pass recording on decode + spec rounds), `server/src/metrics.rs` (`deepinfer_energy_*` series) | **done** (CPU-golden host lane; the device-side epilogue + pinned readback ride the slim-readback lane when the sampler fuses it) |
-| E3 | EBM rerank on `n>1` completions (absorbs D4) | `server/src/api.rs` (`run_choices`), energy head | open |
+| E3 | EBM rerank on `n>1` completions (absorbs D4) | `engine.rs` (`ServingHandle::score` + `Command::Score` engine scoring pass), `api.rs` (`run_choices` rerank + `ebm_energy` in the response), `config` (`ebm_rerank` + `DEEPINFER_SERVER_EBM_RERANK`) | **done** (non-streaming n>1; streaming keeps arrival order — the rerank needs complete choices) |
 | L1-L3 | LoopSpec topology / per-pass KV planes / K-bucketed graphs | `runtime` config/weights/loader, `mla` caches, `device_model` | open |
 | D2/D3 | Concept-level requests / remasking-safe cache policy | server engine, allocator policy | open (behind tessera / a dLM checkpoint) |
 

@@ -609,6 +609,12 @@ struct GenOutcome {
     /// Per-token logprob payloads (empty unless `logprobs` was
     /// requested).
     logprobs: Vec<LogprobEntry>,
+    /// The completion's token ids (the E3 scoring input).
+    tokens: Vec<u32>,
+    /// E3 (EBM rerank): the sequence energy the engine scored this
+    /// choice with (`None` until rerank runs, or when this choice did
+    /// not complete).
+    energy: Option<f64>,
 }
 
 /// One token's logprob payload (the OpenAI `logprobs` contract).
@@ -660,6 +666,7 @@ fn drain_generation(
     let mut stopped = false;
     let want_lp = api.logprobs;
     let mut logprobs = Vec::new();
+    let mut tokens: Vec<u32> = Vec::new();
 
     loop {
         if Instant::now() > deadline {
@@ -684,6 +691,7 @@ fn drain_generation(
                 ..
             } => {
                 completion_tokens += 1;
+                tokens.push(token);
                 if want_lp {
                     let top = top_logprobs.unwrap_or_default();
                     logprobs.push(LogprobEntry {
@@ -750,6 +758,8 @@ fn drain_generation(
         completion_tokens,
         finish: finish.unwrap_or(Finish::Aborted),
         logprobs,
+        tokens,
+        energy: None,
     }
 }
 
@@ -1074,6 +1084,8 @@ fn stream_sse(
                 completion_tokens: 0,
                 finish: Finish::Aborted,
                 logprobs: Vec::new(),
+                tokens: Vec::new(),
+                energy: None,
             })
         })
         .collect();
@@ -1137,6 +1149,8 @@ fn run_choices(
                         completion_tokens: 0,
                         finish: Finish::Error(e.to_string()),
                         logprobs: Vec::new(),
+                        tokens: Vec::new(),
+                        energy: None,
                     };
                 }
             };
@@ -1158,7 +1172,7 @@ fn run_choices(
             )
         }));
     }
-    handles
+    let mut outcomes: Vec<GenOutcome> = handles
         .into_iter()
         .map(|h| {
             h.join().unwrap_or(GenOutcome {
@@ -1166,9 +1180,50 @@ fn run_choices(
                 completion_tokens: 0,
                 finish: Finish::Aborted,
                 logprobs: Vec::new(),
+                tokens: Vec::new(),
+                energy: None,
             })
         })
-        .collect()
+        .collect();
+
+    // E3 (EBM rerank; absorbs D4): score every completed choice with
+    // the sequence energy head and move the argmin-energy choice to
+    // the front — the EBM-lens statement of verifier-BoN. Only
+    // complete generations score (Stop/Length); aborted or failed
+    // choices keep their arrival position behind them. Energies go
+    // into the response (the `ebm_energy` field) so the pick is
+    // auditable.
+    if n > 1 && ctx.cfg.ebm_rerank {
+        let mut scored = 0u64;
+        for o in outcomes.iter_mut() {
+            let complete = matches!(o.finish, Finish::Stop | Finish::Length);
+            if complete && !o.tokens.is_empty() {
+                if let Ok(e) = ctx.engine.score(prompt, &o.tokens) {
+                    o.energy = Some(e);
+                    scored += 1;
+                }
+            }
+        }
+        if scored > 0 {
+            let best = outcomes
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.energy.is_some())
+                .min_by(|a, b| {
+                    a.1.energy
+                        .partial_cmp(&b.1.energy)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i);
+            if let Some(i) = best {
+                let b = outcomes.remove(i);
+                outcomes.insert(0, b);
+            }
+            ctx.metrics.ebm_rerank_requests.add(1);
+            ctx.metrics.ebm_rerank_choices.add(scored);
+        }
+    }
+    outcomes
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,6 +1397,11 @@ fn chat_completions(
                             ),
                         )]),
                     ));
+                }
+                // E3: the sequence energy the rerank scored this choice
+                // with (`ebm_rerank` requests only).
+                if let Some(e) = o.energy {
+                    choice.push(("ebm_energy".to_string(), Json::F64(e)));
                 }
                 Json::Obj(choice)
             })
@@ -1590,6 +1650,11 @@ fn completions(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> 
                             ),
                         ]),
                     ));
+                }
+                // E3: the sequence energy the rerank scored this choice with
+                // (`ebm_rerank` requests only).
+                if let Some(e) = o.energy {
+                    choice.push(("ebm_energy".to_string(), Json::F64(e)));
                 }
                 Json::Obj(choice)
             })

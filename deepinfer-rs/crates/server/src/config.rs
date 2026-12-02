@@ -157,6 +157,10 @@ pub struct ServerConfig {
     /// drafter keep the chain — see
     /// [`crate::engine::ServeTuning::spec_drafter`]).
     pub spec_drafter: SpecDrafterChoice,
+    /// E3 (EBM rerank): score every `n > 1` choice with the sequence
+    /// energy head and move the argmin-energy choice first (energies
+    /// in the response as `ebm_energy`). Non-streaming requests only.
+    pub ebm_rerank: bool,
     /// Prefix-cache token budget (SGLang-RadixAttention-style prompt
     /// prefix reuse): the maximum number of prompt tokens covered by
     /// live snapshots; 0 disables the feature.
@@ -223,6 +227,7 @@ impl Default for ServerConfig {
             spec_draft_len: 5,
             spec_adaptive: true,
             spec_drafter: SpecDrafterChoice::default(),
+            ebm_rerank: false,
             prefix_cache_tokens: 4096,
             max_prompt_tokens: 32768,
             pd_role: "monolithic".to_string(),
@@ -280,6 +285,7 @@ impl ServerConfig {
                         usize::try_from(u64_val(val, "spec_draft_len")?).map_err(bad)?
                 }
                 "spec_adaptive" => cfg.spec_adaptive = bool_val(val, "spec_adaptive")?,
+                "ebm_rerank" => cfg.ebm_rerank = bool_val(val, "ebm_rerank")?,
                 "spec_drafter" => {
                     let raw = str_val(val, "spec_drafter")?;
                     cfg.spec_drafter = SpecDrafterChoice::parse(raw).ok_or_else(|| {
@@ -433,6 +439,11 @@ impl ServerConfig {
         if let Some(v) = get("DEEPINFER_SERVER_SPEC_ADAPTIVE") {
             if let Some(b) = deepinfer_core::env::parse_bool(&v) {
                 self.spec_adaptive = b;
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_EBM_RERANK") {
+            if let Some(b) = deepinfer_core::env::parse_bool(&v) {
+                self.ebm_rerank = b;
             }
         }
         if let Some(v) = get("DEEPINFER_SERVER_SPEC_DRAFTER") {

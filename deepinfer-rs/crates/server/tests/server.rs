@@ -343,6 +343,92 @@ fn chat_completion_matches_offline_generate() {
 }
 
 #[test]
+fn engine_score_sequence_matches_the_model_nll() {
+    // E3: the engine-side scoring pass must equal the NLL of the
+    // completion under the model's own rows — recomputed independently
+    // (a fresh model of the same seed gives bit-identical rows).
+    use deepinfer_core::energy::{EnergyHead, NllEnergy};
+    use deepinfer_server::engine::{start, ServeTuning};
+
+    let prompt = vec![1u32, 2, 3];
+    let completion = vec![4u32, 5, 6];
+
+    // Independent: the model's rows, direct.
+    let mut m = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 9).unwrap();
+    let out = m.prefill(7, &prompt).unwrap();
+    let mut want = NllEnergy.energy(&out, completion[0]).unwrap();
+    let rows = m
+        .verify_tokens(7, &completion[..completion.len() - 1])
+        .unwrap();
+    for (j, &tok) in completion[1..].iter().enumerate() {
+        want += NllEnergy.energy(&rows[j], tok).unwrap();
+    }
+
+    // The engine pass.
+    let engine =
+        CpuTokenEngine::new(DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 9).unwrap());
+    let handle = start(
+        engine,
+        0,
+        deepinfer_scheduler::SchedulerConfig::default(),
+        metrics::shared(),
+        ServeTuning::PLAIN,
+    )
+    .unwrap();
+    let got = handle.score(&prompt, &completion).unwrap();
+    assert!((got - want).abs() < 1e-9, "engine {got} vs model {want}");
+    // Determinism: the same score twice.
+    let got2 = handle.score(&prompt, &completion).unwrap();
+    assert_eq!(got, got2);
+    // An empty completion scores exactly 0.
+    assert_eq!(handle.score(&prompt, &[]).unwrap(), 0.0);
+    handle.shutdown();
+}
+
+#[test]
+fn ebm_rerank_moves_the_lowest_energy_choice_first() {
+    // E3: `n = 2` with `ebm_rerank` — both choices carry `ebm_energy`,
+    // and choice 0 has the minimum (the seeded per-choice streams make
+    // the two completions differ).
+    let mut ts = TestServer::start_with(|cfg| ServerConfig {
+        ebm_rerank: true,
+        ..cfg
+    });
+    let body = r#"{
+        "messages": [{"role": "user", "content": "qq"}],
+        "temperature": 1.5,
+        "seed": 7,
+        "n": 2,
+        "max_tokens": 6
+    }"#;
+    let (code, resp) = post_json(&ts, "/v1/chat/completions", body);
+    assert_eq!(code, 200, "{resp}");
+    let json = deepinfer_core::json::Json::parse(&resp).unwrap();
+    let choices = json
+        .get("choices")
+        .and_then(|c| c.as_arr())
+        .expect("choices");
+    assert_eq!(choices.len(), 2);
+    let energy =
+        |i: usize| -> Option<f64> { choices[i].get("ebm_energy").and_then(|e| e.as_f64()) };
+    let (e0, e1) = (energy(0), energy(1));
+    let (e0, e1) = (e0.expect("choice 0 energy"), e1.expect("choice 1 energy"));
+    assert!(e0 <= e1, "choice 0 must be the argmin energy ({e0} > {e1})");
+    // The rerank series is exposed.
+    let mut stream = ts.connect();
+    let raw = "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut text = String::new();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.read_to_string(&mut text);
+    assert!(text.contains("deepinfer_ebm_rerank_requests_total"));
+    assert!(text.contains("deepinfer_ebm_rerank_choices_total"));
+    ts.stop();
+}
+
+#[test]
 fn energy_telemetry_is_exposed_and_output_neutral() {
     // E1: the per-pass energy lane is pure telemetry — the served
     // output equals plain generation (the parity oracle the whole

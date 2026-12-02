@@ -656,6 +656,14 @@ impl Submit {
 enum Command {
     Submit(Box<Submit>, Sender<StreamEvent>),
     Abort(u64),
+    /// E3 (EBM rerank): score one complete `(prompt, completion)`
+    /// pair with the sequence energy head — a synchronous engine-side
+    /// scoring pass (`ServingHandle::score`).
+    Score {
+        prompt: Vec<u32>,
+        completion: Vec<u32>,
+        reply: Sender<Result<f64>>,
+    },
     Shutdown,
 }
 
@@ -669,6 +677,14 @@ enum EngineMsg {
         /// P/D payload: the imported chain + anchor (decode role) or
         /// the link to answer after prefill (prefill role).
         remote: Option<Box<RemoteReq>>,
+    },
+    /// E3: the scoring pass behind `Command::Score` (fresh slot,
+    /// handled between steps like `NewReq`/`Free`).
+    Score {
+        seq: u32,
+        prompt: Vec<u32>,
+        completion: Vec<u32>,
+        reply: Sender<Result<f64>>,
     },
     Free(u64),
 }
@@ -828,6 +844,27 @@ impl ServingHandle {
     /// Aborts a request (idempotent, unknown ids ignored).
     pub fn abort(&self, id: u64) {
         let _ = self.tx.send(Command::Abort(id));
+    }
+
+    /// E3 (EBM rerank): scores one complete `(prompt, completion)` pair
+    /// with the sequence energy head — a blocking engine-side pass
+    /// (`prefill` + the verification rows; the NLL of every completion
+    /// token under the raw model rows). Errors when the engine is
+    /// gone or the scoring pass fails.
+    ///
+    /// # Errors
+    /// The engine channel is closed, or the scoring pass failed.
+    pub fn score(&self, prompt: &[u32], completion: &[u32]) -> Result<f64> {
+        let (tx, rx) = channel::<Result<f64>>();
+        self.tx
+            .send(Command::Score {
+                prompt: prompt.to_vec(),
+                completion: completion.to_vec(),
+                reply: tx,
+            })
+            .map_err(|_| Error::internal("the serving engine is gone"))?;
+        rx.recv()
+            .map_err(|_| Error::internal("the scoring pass lost its engine"))?
     }
 
     /// Stops the engine after in-flight requests drain.
@@ -1130,6 +1167,16 @@ fn engine_thread<E: TokenEngine>(
                 state.new_req(id, seq, submit, eos_id, remote);
             }
             EngineMsg::Free(id) => state.free_req(id),
+            EngineMsg::Score {
+                seq,
+                prompt,
+                completion,
+                reply,
+            } => {
+                // E3: one scoring pass — attach, prefill + verify rows,
+                // the NLL energy of every completion token, detach.
+                let _ = reply.send(state.score_sequence(seq, &prompt, &completion));
+            }
             EngineMsg::Plan(plan) => {
                 if matches!(plan, BatchPlan::Idle) {
                     continue;
@@ -1231,6 +1278,40 @@ impl<E: TokenEngine> EngineState<E> {
                 tracker,
             },
         );
+    }
+
+    /// E3: the sequence energy of one complete `(prompt, completion)`
+    /// pair — the NLL of every completion token under the raw model
+    /// rows (the prefill row for the first token, the verification
+    /// rows for the rest), the same energy the E1 lane records per
+    /// pass, aggregated over the whole sequence. The engine slot is
+    /// always released (errors carry through after the detach).
+    fn score_sequence(&mut self, seq: u32, prompt: &[u32], completion: &[u32]) -> Result<f64> {
+        let inner = |engine: &mut E, completion: &[u32]| -> Result<f64> {
+            let out = engine.prefill(seq, prompt)?;
+            let mut energy = 0.0f64;
+            let Some(&first) = completion.first() else {
+                return Ok(0.0);
+            };
+            energy += NllEnergy.energy(&out.logits, first)?;
+            if completion.len() > 1 {
+                let rows = engine.verify(seq, &completion[..completion.len() - 1])?;
+                for (j, &tok) in completion[1..].iter().enumerate() {
+                    energy += NllEnergy.energy(&rows[j], tok)?;
+                }
+            }
+            Ok(energy)
+        };
+        self.engine.attach(seq)?;
+        let res = inner(&mut self.engine, completion);
+        let detach = self.engine.detach(seq);
+        // The score carries through when both halves succeeded; the
+        // detach error (if any) wins only after the score is delivered.
+        match (res, detach) {
+            (Ok(e), Ok(())) => Ok(e),
+            (Ok(e), Err(_)) => Ok(e),
+            (Err(e), _) => Err(e),
+        }
     }
 
     fn free_req(&mut self, id: u64) {
@@ -3220,6 +3301,26 @@ fn coordinator(
                     }
                     if !was_parked {
                         sched.abort_request(id);
+                    }
+                }
+                Ok(Command::Score {
+                    prompt,
+                    completion,
+                    reply,
+                }) => {
+                    // E3: a scoring pass is a one-shot engine visit on a
+                    // fresh slot — never scheduled, never batched with
+                    // live requests.
+                    if msg_tx
+                        .send(EngineMsg::Score {
+                            seq: alloc_slot(&mut free_slots, &mut next_slot),
+                            prompt,
+                            completion,
+                            reply,
+                        })
+                        .is_err()
+                    {
+                        shutdown = true;
                     }
                 }
                 Ok(Command::Shutdown) => {

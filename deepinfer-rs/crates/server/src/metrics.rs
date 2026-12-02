@@ -136,6 +136,11 @@ pub struct Metrics {
     /// E1: model passes whose energy was recorded (decode steps and
     /// spec rounds; the per-pass energy lane).
     pub energy_passes: Counter,
+    /// E3 (EBM rerank): requests whose `n > 1` choices were reranked
+    /// by sequence energy.
+    pub ebm_rerank_requests: Counter,
+    /// E3: choices scored by the sequence energy head.
+    pub ebm_rerank_choices: Counter,
     /// E1: emitted tokens the recorded energies cover.
     pub energy_tokens: Counter,
     /// E1: accumulated pass energies in micro-nats (energy x 1e6).
@@ -227,6 +232,8 @@ impl Default for Metrics {
             spec_block_rounds: Counter::default(),
             spec_block_accept_units: Counter::default(),
             energy_passes: Counter::default(),
+            ebm_rerank_requests: Counter::default(),
+            ebm_rerank_choices: Counter::default(),
             energy_tokens: Counter::default(),
             energy_units: Counter::default(),
             prefix_cache_hits: Counter::default(),
@@ -379,6 +386,16 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             "deepinfer_spec_rollback_tokens_total",
             "Tokens rolled back on draft rejection.",
             &m.spec_rollback_tokens,
+        ),
+        (
+            "deepinfer_ebm_rerank_requests_total",
+            "Requests whose n>1 choices were reranked by sequence energy.",
+            &m.ebm_rerank_requests,
+        ),
+        (
+            "deepinfer_ebm_rerank_choices_total",
+            "Choices scored by the sequence energy head.",
+            &m.ebm_rerank_choices,
         ),
         (
             "deepinfer_energy_passes_total",
