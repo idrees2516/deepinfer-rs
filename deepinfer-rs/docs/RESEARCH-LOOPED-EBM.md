@@ -5,7 +5,9 @@ Research grounding for the next architecture tier: **looped transformers**
 engine. All claims are web-sourced (§9, accessed 2026-12-02); where a number
 is a single-vendor claim it is attributed as such. This is analysis plus a
 plan (the L-series, §7) — no code in this batch. Companion edits:
-`docs/NEXT-UPGRADES.md` §9.
+`docs/NEXT-UPGRADES.md` §9; the diffusion / next-concept half of this
+program lives in `docs/RESEARCH-DIFFUSION-NEXT-CONCEPT.md` (same date,
+merged roadmap in its §6).
 
 ---
 
