@@ -182,6 +182,7 @@ impl Default for ServerConfig {
                 max_batch_tokens: 8192,
                 chunked_prefill_size: 2048,
                 batch_invariant: false,
+                zero_overhead_scheduling: true,
             },
             spec_draft_len: 5,
             spec_adaptive: true,
@@ -387,7 +388,7 @@ impl ServerConfig {
             }
         }
         if let Some(v) = get("DEEPINFER_SERVER_SPEC_ADAPTIVE") {
-            if let Ok(b) = v.parse::<bool>() {
+            if let Some(b) = deepinfer_core::env::parse_bool(&v) {
                 self.spec_adaptive = b;
             }
         }
@@ -432,7 +433,10 @@ impl ServerConfig {
         }
         if let Some(v) = get("DEEPINFER_SERVER_TESSERA_ROUTE_ALL") {
             if let Some(tessera) = self.tessera.as_mut() {
-                tessera.route_all = matches!(v.as_str(), "1" | "true" | "yes");
+                // Upstream 5537415 strict booleans: `1`/`true` enable,
+                // `0`/`false`/empty disable, anything else (the old
+                // permissive `yes`) is ignored — the default (off) stays.
+                tessera.route_all = deepinfer_core::env::parse_bool(&v).unwrap_or(false);
             }
         }
         if let Some(v) = get("DEEPINFER_SERVER_TESSERA_PORT") {

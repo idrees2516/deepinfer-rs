@@ -20,6 +20,17 @@
 //!   folds in any results that arrive and builds step *N+1*'s plan —
 //!   results of step *N* are folded at the top of the *N+1* scheduling
 //!   pass, so scheduling work overlaps execution.
+//! * **ZOS in-flight accounting** (upstream commit `7008148`,
+//!   `csrc/engine/{scheduler,sequence}.hpp`): every issued row — prefill
+//!   chunk tokens and decode verification rows alike — is accounted as
+//!   *in flight* until its step's outputs fold
+//!   ([`Scheduler::step_results_folded`]), the final prefill chunk
+//!   hands placeholder pad drafts to the first decode step
+//!   ([`Scheduler::first_decode_pad_drafts`]), aborting an in-flight
+//!   request requires a flush first ([`Scheduler::abort_request_strict`]),
+//!   and preemption recomputes (resets) the in-flight counter.
+//!   `DEEPINFER_ZERO_OVERHEAD_SCHEDULING=0` restores the legacy
+//!   accounting-free behaviour.
 //!
 //! Determinism contract: scheduling decisions depend only on the request
 //! set and the step counter — never on wall-clock time — so identical
@@ -49,6 +60,13 @@ pub struct SchedulerConfig {
     /// on the request set and step counter (already true here; the flag
     /// is honoured for API compatibility and asserted in tests).
     pub batch_invariant: bool,
+    /// `DEEPINFER_ZERO_OVERHEAD_SCHEDULING` (upstream commit `7008148`,
+    /// on by default like upstream's NORMAL/COMPLETION engine types):
+    /// track in-flight rows, hand pad drafts to the first decode step,
+    /// and require a flush before aborting an in-flight request. When
+    /// `false`, the accounting-free legacy behaviour is restored
+    /// exactly (all inflight counters stay zero).
+    pub zero_overhead_scheduling: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -58,6 +76,7 @@ impl Default for SchedulerConfig {
             max_batch_tokens: 8192,
             chunked_prefill_size: 2048,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         }
     }
 }
@@ -67,6 +86,7 @@ impl SchedulerConfig {
     pub fn from_env(env: &Env) -> SchedulerConfig {
         SchedulerConfig {
             batch_invariant: env.batch_invariant,
+            zero_overhead_scheduling: env.zero_overhead_scheduling,
             ..SchedulerConfig::default()
         }
     }
@@ -190,6 +210,49 @@ pub enum BatchPlan {
     },
 }
 
+/// In-flight step accounting per request — the port of upstream
+/// `SequenceScheduleState` (csrc/engine/sequence.hpp, commit `7008148`):
+/// `total_inflight_tokens` counts every issued row whose step outputs
+/// have not yet been folded, `last_inflight_tokens` the rows of the most
+/// recently issued step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InflightState {
+    /// All issued-but-unfolded rows (`total_inflight_tokens`).
+    pub total: usize,
+    /// Rows of the newest issued step (`last_inflight_tokens`).
+    pub last: usize,
+}
+
+impl InflightState {
+    /// Upstream `start_inflight_step(n)`: `total += n; last = n` — multiple
+    /// steps may be in flight at once (chunked prefill), each replacing
+    /// `last` while accumulating `total`.
+    pub fn start_step(&mut self, n: usize) {
+        self.total = self.total.saturating_add(n);
+        self.last = n;
+    }
+
+    /// Upstream `finish_inflight_step()`: when `total == last` every
+    /// in-flight step's outputs were consumed and both reset to zero;
+    /// otherwise an older step completed while a newer one is still in
+    /// flight, so `total` collapses to the newest step's rows.
+    pub fn finish_step(&mut self) {
+        if self.total == self.last {
+            self.total = 0;
+            self.last = 0;
+        } else {
+            self.total = self.last;
+        }
+    }
+
+    /// Upstream `reset_for_recompute()`: preemption discards all
+    /// in-flight rows (the recompute path re-issues them).
+    pub fn reset_for_recompute(&mut self) {
+        self.total = 0;
+        self.last = 0;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ReqState {
     req: Request,
@@ -200,6 +263,14 @@ struct ReqState {
     /// by the admission path, which starts the first chunk at this
     /// offset (see [`Scheduler::skip_prefill`]).
     reuse: usize,
+    /// In-flight row accounting (ZOS; see [`InflightState`]).
+    inflight: InflightState,
+    /// Placeholder pad drafts handed to the first decode step by the
+    /// ZOS prefill handoff (upstream assigns `nextn` copies of the pad
+    /// token `vocab_size - 1`; the count is the engine-consumable
+    /// part). Zero when MTP is off, the prefill is unfinished, or ZOS
+    /// is disabled.
+    first_decode_pads: usize,
 }
 
 /// Continuous-batching scheduler (single-threaded, deterministic).
@@ -239,6 +310,8 @@ impl Scheduler {
             req,
             phase: Phase::Waiting,
             reuse: 0,
+            inflight: InflightState::default(),
+            first_decode_pads: 0,
         });
         id
     }
@@ -261,9 +334,13 @@ impl Scheduler {
     /// Aborts a not-yet-finished request: it transitions to
     /// [`Phase::Finished`] with [`StopReason::Aborted`] immediately (any
     /// in-flight step result for it is ignored by [`Scheduler::report_tokens`]).
-    /// Returns `true` when the request was active and is now aborted;
-    /// `false` for unknown or already-finished requests. Called by the
-    /// serving layer when a client disconnects or a deadline expires.
+    /// Any in-flight rows are dropped with the request — the
+    /// flush-then-abort sequence of upstream `LLMEngine.abort` (see the
+    /// strict variant [`Scheduler::abort_request_strict`] for upstream's
+    /// TORCH_CHECK contract). Returns `true` when the request was active
+    /// and is now aborted; `false` for unknown or already-finished
+    /// requests. Called by the serving layer when a client disconnects or
+    /// a deadline expires.
     pub fn abort_request(&mut self, id: u64) -> bool {
         let Some(state) = self.states.iter_mut().find(|s| s.req.id == id) else {
             return false;
@@ -271,6 +348,8 @@ impl Scheduler {
         if matches!(state.phase, Phase::Finished { .. }) {
             return false;
         }
+        state.inflight.reset_for_recompute();
+        state.first_decode_pads = 0;
         state.phase = Phase::Finished {
             reason: StopReason::Aborted,
         };
@@ -415,6 +494,11 @@ impl Scheduler {
                 } else {
                     // Evicted: newest prefills lose their progress.
                     self.states[idx].phase = Phase::Waiting;
+                    // Preempted in flight: the recompute path re-issues
+                    // the chunk, so its rows stop counting as in flight
+                    // (upstream reset_for_recompute, commit 7008148).
+                    self.states[idx].inflight.reset_for_recompute();
+                    self.states[idx].first_decode_pads = 0;
                 }
             }
         }
@@ -451,10 +535,42 @@ impl Scheduler {
         if decode_reqs.is_empty() && prefill_reqs.is_empty() {
             return BatchPlan::Idle;
         }
+        if self.cfg.zero_overhead_scheduling {
+            // ZOS: every issued row is in flight until its step's outputs
+            // fold (upstream `start_inflight_step(prompt ? seqlen_q :
+            // max_seqlen_q)` in `_schedule`, commit 7008148). Decode
+            // steps bill their full verification width (one golden row
+            // plus one per draft position); prefill steps bill the chunk
+            // length.
+            for &id in &decode_reqs {
+                self.start_inflight_step(id, self.decode_cost_of(id));
+            }
+            for &(id, _start, len) in &prefill_reqs {
+                self.start_inflight_step(id, len);
+            }
+        }
         BatchPlan::Step {
             decode_reqs,
             prefill_reqs,
         }
+    }
+
+    /// Issues `n` in-flight rows for a request (ZOS bookkeeping;
+    /// upstream `SequenceScheduleState::start_inflight_step`).
+    fn start_inflight_step(&mut self, id: u64, n: usize) {
+        if let Some(state) = self.states.iter_mut().find(|s| s.req.id == id) {
+            state.inflight.start_step(n);
+        }
+    }
+
+    /// The per-step verification-width charge of a request
+    /// ([`Request::decode_cost`]).
+    fn decode_cost_of(&self, id: u64) -> usize {
+        self.states
+            .iter()
+            .find(|s| s.req.id == id)
+            .map(|s| s.req.decode_cost())
+            .unwrap_or(1)
     }
 
     /// Folds one step's generated tokens in: `(req_id, token)`. Only
@@ -487,6 +603,10 @@ impl Scheduler {
 
     /// Commits prefill progress for a `(id, chunk_start, chunk_len)`
     /// plan slice; promotes to `Decoding` when the prompt is complete.
+    /// With ZOS on, the completing chunk hands placeholder pad drafts
+    /// to the first decode step (upstream assigns `nextn` copies of the
+    /// pad token `vocab_size - 1`; see
+    /// [`Scheduler::first_decode_pad_drafts`]).
     pub fn commit_prefill(&mut self, id: u64, chunk_start: usize, chunk_len: usize) {
         let Some(state) = self.states.iter_mut().find(|s| s.req.id == id) else {
             return;
@@ -494,10 +614,107 @@ impl Scheduler {
         let done = chunk_start + chunk_len;
         if done >= state.req.prompt.len() {
             state.phase = Phase::Decoding { generated: 0 };
+            if self.cfg.zero_overhead_scheduling {
+                state.first_decode_pads = state.req.spec_len;
+            }
         } else {
             state.phase = Phase::Prefilling { chunk: done };
         }
     }
+
+    /// The in-flight row accounting of a request —
+    /// `(total_inflight_tokens, last_inflight_tokens)`, or `None` for an
+    /// unknown id. Zero when ZOS is disabled.
+    pub fn inflight_tokens(&self, id: u64) -> Option<(usize, usize)> {
+        self.states
+            .iter()
+            .find(|s| s.req.id == id)
+            .map(|s| (s.inflight.total, s.inflight.last))
+    }
+
+    /// Number of requests carrying in-flight rows (the upstream
+    /// `_prefill_inflight` observable — in our one-step-window pipeline
+    /// the same accounting covers prefill chunks and decode rows alike,
+    /// so the displaced-step bookkeeping of upstream's
+    /// `_prefill_inflight + step_id` pair is structural here: a step's
+    /// rows are folded before the next plan is built).
+    pub fn num_inflight(&self) -> usize {
+        self.states.iter().filter(|s| s.inflight.total > 0).count()
+    }
+
+    /// Marks one step's results as folded: every in-flight request runs
+    /// its `finish_inflight_step` (upstream post-process of step *N*
+    /// completing while step *N+1* is already launched). Idempotent and
+    /// cheap; called by [`AsyncEngine`] after each result batch folds.
+    pub fn step_results_folded(&mut self) {
+        for state in &mut self.states {
+            state.inflight.finish_step();
+        }
+    }
+
+    /// Flushes one request's in-flight step without waiting for a fold
+    /// (upstream `Worker::flush_inflight_reqs`, the prerequisite of the
+    /// strict abort path). Returns whether the request carried in-flight
+    /// rows.
+    pub fn flush_inflight(&mut self, id: u64) -> bool {
+        let Some(state) = self.states.iter_mut().find(|s| s.req.id == id) else {
+            return false;
+        };
+        let had = state.inflight.total > 0;
+        state.inflight.finish_step();
+        had
+    }
+
+    /// Placeholder pad drafts handed to the first decode step after the
+    /// ZOS prefill handoff — one per draft position
+    /// ([`Request::spec_len`]). `Some(0)` once MTP is off, `None` for an
+    /// unknown id. Always `Some(0)` when ZOS is disabled.
+    pub fn first_decode_pad_drafts(&self, id: u64) -> Option<usize> {
+        self.states
+            .iter()
+            .find(|s| s.req.id == id)
+            .map(|s| s.first_decode_pads)
+    }
+
+    /// Strict abort mirroring upstream's invariant (csrc/engine/
+    /// scheduler.hpp, commit `7008148`: `TORCH_CHECK(... "Flush in-flight
+    /// prefill before aborting request X")`): aborting a request with
+    /// in-flight rows is refused until [`Scheduler::flush_inflight`] (or
+    /// a fold) clears them. Returns the lenient
+    /// [`Scheduler::abort_request`] result once the request is not in
+    /// flight. Serving layers that abort on client disconnect use the
+    /// lenient path directly (it flushes internally).
+    pub fn abort_request_strict(&mut self, id: u64) -> Result<bool> {
+        if let Some(state) = self.states.iter().find(|s| s.req.id == id) {
+            if state.inflight.total > 0 {
+                return Err(deepinfer_core::Error::invalid(format!(
+                    "Flush in-flight prefill before aborting request {id}"
+                )));
+            }
+        }
+        Ok(self.abort_request(id))
+    }
+}
+
+/// KV block reservation for a request, mirroring upstream
+/// `Sequence::get_num_blocks` (csrc/engine/sequence.hpp, commit
+/// `7008148`):
+/// `ceil((max(len, cached + 1 + total_inflight) + nextn_len) /
+/// block_size)` — a prefill reserves for the whole prompt (`len`), a
+/// decode for `cached + 1` golden row plus every in-flight (issued but
+/// unfolded, ZOS) row, and `nextn_len` draft slots cover the
+/// verification width. A `block_size` of zero is treated as one (the
+/// panic-free input contract).
+#[must_use]
+pub fn reserved_blocks(
+    len: usize,
+    cached: usize,
+    total_inflight: usize,
+    nextn_len: usize,
+    block_size: usize,
+) -> usize {
+    let base = len.max(cached.saturating_add(1).saturating_add(total_inflight));
+    base.saturating_add(nextn_len).div_ceil(block_size.max(1))
 }
 
 /// The engine interface implemented by the runtime (keeps this crate
@@ -621,6 +838,10 @@ impl<E: EngineOps + 'static> AsyncEngine<E> {
                         match res_rx.try_recv() {
                             Ok(Ok(tokens)) => {
                                 sched.report_tokens(&tokens, eos_sched.load(Ordering::SeqCst));
+                                // Post-process of the folded step completes
+                                // its in-flight rows (ZOS, upstream
+                                // commit 7008148).
+                                sched.step_results_folded();
                                 in_flight = in_flight.saturating_sub(1);
                             }
                             Ok(Err(e)) => {
@@ -661,6 +882,7 @@ impl<E: EngineOps + 'static> AsyncEngine<E> {
                     match res_rx.recv() {
                         Ok(Ok(tokens)) => {
                             sched.report_tokens(&tokens, eos_sched.load(Ordering::SeqCst));
+                            sched.step_results_folded();
                             in_flight -= 1;
                         }
                         Ok(Err(e)) => {
@@ -717,6 +939,7 @@ mod tests {
             max_batch_tokens: 8192,
             chunked_prefill_size: 2048,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         });
         let id = s.add_request(Request::new(vec![7u32; 5000], 4));
         let p1 = s.schedule();
@@ -748,6 +971,7 @@ mod tests {
             max_batch_tokens: 2,
             chunked_prefill_size: 2,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         });
         let a = s.add_request(Request::new(vec![1, 1], 3));
         let b = s.add_request(Request::new(vec![2, 2], 3));
@@ -784,6 +1008,7 @@ mod tests {
             max_batch_tokens: 64,
             chunked_prefill_size: 8,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         });
         let a = s.add_request(Request::new(vec![1], 2));
         let b = s.add_request(Request::new(vec![2], 2));
@@ -868,6 +1093,7 @@ mod tests {
                 max_batch_tokens: 16,
                 chunked_prefill_size: 4,
                 batch_invariant: true,
+                zero_overhead_scheduling: true,
             });
             s.add_request(Request::new(vec![1, 2, 3, 4, 5, 6], 3));
             s.add_request(Request::new(vec![9, 9], 2));
@@ -935,6 +1161,7 @@ mod tests {
                 max_batch_tokens: 64,
                 chunked_prefill_size: 8,
                 batch_invariant: true,
+                zero_overhead_scheduling: true,
             },
             mock,
         );
@@ -1008,6 +1235,7 @@ mod tests {
             max_batch_tokens: 5,
             chunked_prefill_size: 4,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         });
         let a = s.add_request(Request::new(vec![1], 5).with_spec_len(3));
         let c = s.add_request(Request::new(vec![7, 7, 7, 7, 7, 7], 5));
@@ -1064,6 +1292,7 @@ mod tests {
             max_batch_tokens: 5,
             chunked_prefill_size: 4,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         });
         let a2 = s2.add_request(Request::new(vec![1], 5));
         let c2 = s2.add_request(Request::new(vec![7, 7, 7, 7, 7, 7], 5));
@@ -1094,6 +1323,7 @@ mod tests {
             max_batch_tokens: 64,
             chunked_prefill_size: 4,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         });
         let prompt: Vec<u32> = (0..10).collect();
         let id = s.add_request(Request::new(prompt, 5));
@@ -1115,5 +1345,292 @@ mod tests {
         assert!(!s.skip_prefill(999, 1));
         s.commit_prefill(id2, 0, 4); // admit partially
         assert!(!s.skip_prefill(id2, 2), "already admitted: no reuse");
+    }
+
+    /// ZOS in-flight accounting across consecutive chunks, mirroring
+    /// upstream `tests/engine/test_prefill_zos.py::
+    /// test_consecutive_chunks_and_first_decode` (commit `7008148`),
+    /// adapted to the token-budget scheduler: a 40-token prompt in
+    /// 16-token chunks stays in flight across the chunks; the final
+    /// chunk hands pad drafts to the first decode step, whose rows
+    /// (1 golden + `spec_len` pads) enter the accounting.
+    #[test]
+    fn zos_inflight_accounting_across_chunks_and_first_decode() {
+        let mut s = Scheduler::new(SchedulerConfig {
+            max_running_requests: 8,
+            max_batch_tokens: 8192,
+            chunked_prefill_size: 16,
+            batch_invariant: false,
+            zero_overhead_scheduling: true,
+        });
+        let id = s.add_request(Request::new(vec![7u32; 40], 8).with_spec_len(2));
+        // Chunk 1 (16 tokens): issued, not yet folded.
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        assert_eq!(prefill_reqs, &vec![(id, 0, 16)]);
+        for &(rid, cs, cl) in prefill_reqs {
+            s.commit_prefill(rid, cs, cl);
+        }
+        assert_eq!(s.inflight_tokens(id), Some((16, 16)));
+        assert_eq!(s.num_inflight(), 1);
+        // Chunk 2 (16 more): two steps now in flight — the older one's
+        // results fold between the schedules in the real pipeline.
+        s.step_results_folded();
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        assert_eq!(prefill_reqs, &vec![(id, 16, 16)]);
+        for &(rid, cs, cl) in prefill_reqs {
+            s.commit_prefill(rid, cs, cl);
+        }
+        assert_eq!(s.inflight_tokens(id), Some((16, 16)));
+        // Final chunk (8 tokens) completes the prompt and hands 2 pad
+        // drafts (spec_len) to the first decode step.
+        s.step_results_folded();
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        assert_eq!(prefill_reqs, &vec![(id, 32, 8)]);
+        for &(rid, cs, cl) in prefill_reqs {
+            s.commit_prefill(rid, cs, cl);
+        }
+        assert!(matches!(s.phase(id), Some(Phase::Decoding { .. })));
+        assert_eq!(s.first_decode_pad_drafts(id), Some(2));
+        assert_eq!(s.inflight_tokens(id), Some((8, 8)));
+        // First decode step: billed the full verification width —
+        // 1 golden + 2 pad drafts = 3 rows (upstream: total_inflight == 3
+        // with nextn = 2).
+        s.step_results_folded();
+        let p = s.schedule();
+        let BatchPlan::Step {
+            decode_reqs,
+            prefill_reqs,
+        } = p
+        else {
+            panic!("expected a step");
+        };
+        assert_eq!(decode_reqs, vec![id]);
+        assert!(prefill_reqs.is_empty());
+        assert_eq!(s.inflight_tokens(id), Some((3, 3)));
+        assert_eq!(s.num_inflight(), 1);
+        s.commit_prefill(id, 0, 0); // no-op for decodes; keeps the shape
+                                    // Fold the decode step: everything drains.
+        s.step_results_folded();
+        assert_eq!(s.inflight_tokens(id), Some((0, 0)));
+        assert_eq!(s.num_inflight(), 0);
+    }
+
+    /// `DEEPINFER_ZERO_OVERHEAD_SCHEDULING=0` restores the legacy
+    /// accounting-free behaviour exactly (all inflight counters zero, no
+    /// pad-draft handoff) while the plan sequence stays identical.
+    #[test]
+    fn zos_off_matches_legacy_accounting() {
+        let run = |zos: bool| {
+            let mut s = Scheduler::new(SchedulerConfig {
+                max_running_requests: 4,
+                max_batch_tokens: 16,
+                chunked_prefill_size: 4,
+                batch_invariant: false,
+                zero_overhead_scheduling: zos,
+            });
+            let a = s.add_request(Request::new(vec![1, 2, 3, 4, 5, 6], 6).with_spec_len(2));
+            let mut plans = Vec::new();
+            for _ in 0..6 {
+                let p = s.schedule();
+                if let BatchPlan::Step { prefill_reqs, .. } = &p {
+                    for &(id, cs, cl) in prefill_reqs {
+                        s.commit_prefill(id, cs, cl);
+                    }
+                }
+                plans.push(p);
+                s.step_results_folded();
+            }
+            (s, a, plans)
+        };
+        let (s_on, a_on, plans_on) = run(true);
+        let (s_off, a_off, plans_off) = run(false);
+        assert_eq!(plans_on, plans_off, "plans must not depend on the knob");
+        // ZOS off: accounting is inert all the way through.
+        assert_eq!(s_off.inflight_tokens(a_off), Some((0, 0)));
+        assert_eq!(s_off.num_inflight(), 0);
+        assert_eq!(s_off.first_decode_pad_drafts(a_off), Some(0));
+        // ZOS on: the final-chunk handoff recorded the pad drafts.
+        assert!(s_on.first_decode_pad_drafts(a_on).unwrap() > 0);
+    }
+
+    /// Aborting an in-flight request is refused until it is flushed,
+    /// mirroring upstream's TORCH_CHECK ("Flush in-flight prefill before
+    /// aborting request X"); after the flush the abort succeeds and the
+    /// request finishes aborted (upstream `test_flush_before_abort...`,
+    /// commit `7008148`).
+    #[test]
+    fn zos_abort_inflight_requires_flush() {
+        let mut s = Scheduler::new(SchedulerConfig {
+            max_running_requests: 4,
+            max_batch_tokens: 16,
+            chunked_prefill_size: 8,
+            batch_invariant: false,
+            zero_overhead_scheduling: true,
+        });
+        let id = s.add_request(Request::new(vec![3u32; 24], 4));
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        for &(rid, cs, cl) in prefill_reqs {
+            s.commit_prefill(rid, cs, cl);
+        }
+        assert_eq!(s.inflight_tokens(id), Some((8, 8)));
+        // Refused while in flight.
+        let err = s.abort_request_strict(id).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Flush in-flight prefill before aborting request"),
+            "{err}"
+        );
+        assert!(matches!(s.phase(id), Some(Phase::Prefilling { .. })));
+        // Flush first, then abort.
+        assert!(s.flush_inflight(id));
+        assert!(s.abort_request_strict(id).unwrap());
+        assert!(matches!(
+            s.phase(id),
+            Some(Phase::Finished {
+                reason: StopReason::Aborted
+            })
+        ));
+        assert_eq!(s.take_finished(), vec![(id, StopReason::Aborted)]);
+        assert!(s.is_done());
+        // A folded step clears the in-flight rows for everyone, so a
+        // later strict abort succeeds without an explicit flush.
+        let id2 = s.add_request(Request::new(vec![5u32; 16], 4));
+        let p = s.schedule();
+        if let BatchPlan::Step { prefill_reqs, .. } = &p {
+            for &(rid, cs, cl) in prefill_reqs {
+                s.commit_prefill(rid, cs, cl);
+            }
+        }
+        s.step_results_folded();
+        assert!(s.abort_request_strict(id2).unwrap());
+    }
+
+    /// A request finishing during its final prefill chunk is still
+    /// reported finished by the next pass (upstream
+    /// `test_last_prefill_output_is_collected_before_drain`).
+    #[test]
+    fn zos_finished_during_prefill_is_collected_before_drain() {
+        let mut s = Scheduler::new(SchedulerConfig {
+            max_running_requests: 4,
+            max_batch_tokens: 64,
+            chunked_prefill_size: 8,
+            batch_invariant: false,
+            zero_overhead_scheduling: true,
+        });
+        // max_tokens = 1: the prefill's own sampled token finishes it.
+        let id = s.add_request(Request::new(vec![9u32; 8], 1));
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        assert_eq!(prefill_reqs, &vec![(id, 0, 8)]);
+        for &(rid, cs, cl) in prefill_reqs {
+            s.commit_prefill(rid, cs, cl);
+        }
+        // The engine folds the final chunk's token: the request is
+        // finished (Length) and reported even though the chunk itself is
+        // still in flight.
+        s.report_tokens(&[(id, 4)], 0);
+        assert_eq!(s.finished(), &[(id, StopReason::Length)]);
+        assert!(s.is_done());
+        assert_eq!(s.num_active(), 0);
+        s.step_results_folded();
+        assert_eq!(s.inflight_tokens(id), Some((0, 0)));
+    }
+
+    /// A preempted (evicted) chunk recomputes: progress and in-flight
+    /// rows reset to zero and the request returns to `Waiting`
+    /// (upstream `test_preempted_last_prefill_does_not_advance_cache`).
+    /// The squeeze: the two speculative decodes bill `3 + 3` rows against
+    /// a 4-token budget, so the continuation budget saturates to zero and
+    /// `b`'s in-flight chunk is evicted.
+    #[test]
+    fn zos_preempted_chunk_resets_inflight() {
+        let mut s = Scheduler::new(SchedulerConfig {
+            max_running_requests: 4,
+            max_batch_tokens: 4,
+            chunked_prefill_size: 2,
+            batch_invariant: false,
+            zero_overhead_scheduling: true,
+        });
+        // Arrival order matters: b (a 5-token prompt) is the head, so its
+        // 2-token chunk is admitted alongside both 1-token prompts.
+        let b = s.add_request(Request::new(vec![2, 2, 2, 2, 2], 4));
+        let a = s.add_request(Request::new(vec![1], 4).with_spec_len(2));
+        let a2 = s.add_request(Request::new(vec![3], 4).with_spec_len(2));
+        // Step 1: budget 4 = b's 2-token chunk + a's and a2's prompts.
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        assert_eq!(prefill_reqs, &vec![(b, 0, 2), (a, 0, 1), (a2, 0, 1)]);
+        for &(rid, cs, cl) in prefill_reqs {
+            s.commit_prefill(rid, cs, cl);
+        }
+        assert!(matches!(s.phase(a), Some(Phase::Decoding { .. })));
+        assert!(matches!(s.phase(a2), Some(Phase::Decoding { .. })));
+        assert!(matches!(s.phase(b), Some(Phase::Prefilling { chunk: 2 })));
+        assert_eq!(s.inflight_tokens(b), Some((2, 2)));
+        // Step 2: the decodes bill 3 + 3 = 6 rows against the 4-token
+        // budget (saturating to zero); b's continuation no longer fits
+        // and is evicted back to Waiting with its in-flight rows reset
+        // (recompute).
+        let p = s.schedule();
+        let BatchPlan::Step {
+            decode_reqs,
+            prefill_reqs,
+        } = p
+        else {
+            panic!("expected a step");
+        };
+        assert_eq!(decode_reqs, vec![a, a2]);
+        assert!(prefill_reqs.is_empty(), "b must be evicted");
+        assert!(matches!(s.phase(b), Some(Phase::Waiting)));
+        assert_eq!(s.inflight_tokens(b), Some((0, 0)));
+        // Both decoders finish; the head guard then re-admits b from
+        // offset 0 — the evicted chunk is re-issued, not resumed at 2.
+        s.report_tokens(&[(a, 0), (a2, 0)], 0);
+        assert!(matches!(s.phase(a), Some(Phase::Finished { .. })));
+        assert!(matches!(s.phase(a2), Some(Phase::Finished { .. })));
+        let p = s.schedule();
+        let BatchPlan::Step { prefill_reqs, .. } = &p else {
+            panic!("expected a step");
+        };
+        assert_eq!(prefill_reqs, &vec![(b, 0, 2)]);
+    }
+
+    /// The KV block reservation mirrors upstream `get_num_blocks`
+    /// (hand-computed goldens).
+    #[test]
+    fn reserved_blocks_mirrors_upstream() {
+        // Prefill: the whole prompt plus draft slots.
+        assert_eq!(reserved_blocks(40, 0, 0, 0, 16), 3);
+        assert_eq!(reserved_blocks(16, 0, 0, 0, 16), 1);
+        assert_eq!(reserved_blocks(17, 0, 0, 0, 16), 2);
+        assert_eq!(reserved_blocks(40, 0, 0, 2, 16), 3);
+        assert_eq!(reserved_blocks(40, 0, 0, 0, 0), 40, "block 0 -> 1");
+        // Decode: cached + 1 golden + in-flight rows beats the prompt
+        // length here.
+        assert_eq!(reserved_blocks(40, 40, 3, 2, 16), 3);
+        assert_eq!(reserved_blocks(0, 10, 1, 0, 16), 1);
+        assert_eq!(reserved_blocks(0, 10, 20, 0, 16), 2);
+        // Saturated inputs stay panic-free (saturating arithmetic; the
+        // reservation floors at ceil(MAX / block)).
+        assert_eq!(reserved_blocks(usize::MAX, usize::MAX, 1, 1, 16), {
+            let _ = 1 + 1;
+            usize::MAX.div_ceil(16)
+        });
     }
 }

@@ -209,7 +209,13 @@ model loop per the original blueprint, plus the three tracked follow-ups:
    sparse-index page granularity) with per-sequence device page tables;
    sequences attach/prefill/decode/rollback/detach independently through
    `serve_attach` / `serve_prefill` / `serve_decode(batch)` /
-   `serve_rollback` / `serve_detach`, sharing one free list.
+   `serve_rollback` / `serve_detach`, sharing one free list. Since the
+   upstream `7008148` sync the free list is a pluggable allocation
+   policy (`DEEPINFER_KV_BLOCK_ALLOCATOR = freelist | buddy`): the
+   freelist is the behavior-identical default, while the buddy policy
+   keeps block tables physically contiguous (append allocations prefer
+   the physically-next page via `allocate_next`), mirroring upstream
+   `csrc/engine/block_allocator.cpp`.
 3. **Prefill** (multi-token, eager kernels): rmsnorm -> fused q_a|kv_a ->
    latent norm -> RoPE -> cache encode -> DSA (projections from the raw
    residual, per-head norm, lightning quant, thunder + conv + gating +

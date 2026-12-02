@@ -463,10 +463,7 @@ mod tests {
             ("DEEPINFER_MAX_BACKTRACKING_TOKENS", "soon"),
             ("DEEPINFER_MAX_TOP_LOGPROBS", "-8"),
         ]));
-        assert_eq!(
-            r.env.kv_block_allocator,
-            Env::default().kv_block_allocator
-        );
+        assert_eq!(r.env.kv_block_allocator, Env::default().kv_block_allocator);
         assert_eq!(
             r.env.mtp_dp_sync_algorithm,
             Env::default().mtp_dp_sync_algorithm

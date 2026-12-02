@@ -529,6 +529,7 @@ fn concurrent_requests_batch() {
             max_batch_tokens: 4096,
             chunked_prefill_size: 512,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         },
         ..c
     });

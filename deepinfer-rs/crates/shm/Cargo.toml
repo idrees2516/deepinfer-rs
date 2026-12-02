@@ -1,0 +1,30 @@
+[package]
+name = "deepinfer-shm"
+description = "POSIX shared-memory SPMC broadcast for DeepInfer-rs: single-writer/multi-reader lock-free byte-stream ring (Rust port of upstream csrc/shm_broadcast.cpp, commit 7008148) with 8-byte-length-prefixed message framing (upstream distributed/shm_broadcast.py) — the inter-process broadcast queue layer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["deepseek", "shm", "shared-memory", "broadcast", "spmc"]
+categories = ["science", "concurrency"]
+
+# Production code is std-only (zero external dependencies); tests borrow
+# deepinfer-core's deterministic Philox RNG and property harness.
+[dependencies]
+
+[dev-dependencies]
+deepinfer-core = { workspace = true }
+
+# NOTE: this crate deliberately does NOT inherit the workspace lints.
+# The workspace sets `unsafe_code = "forbid"`, which cannot be overridden
+# at module level. Following the one audited precedent (`deepinfer-gpu`,
+# see docs/GPU.md "Safety model"), this crate contains an audited unsafe
+# boundary — the POSIX shared-memory FFI core (`src/ffi.rs`) and the
+# cross-process atomic/memcpy call sites (`src/ring.rs`) — so we use
+# `deny` + per-module `#[allow(unsafe_code)]` with SAFETY proofs instead
+# (see `src/lib.rs` for the audit map). Every other crate keeps `forbid`.
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+missing_docs = "warn"

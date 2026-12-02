@@ -431,7 +431,7 @@ impl TokenEngine for GpuTokenEngine {
         if std::env::var("DEEPINFER_SERVE_GRAPH")
             .ok()
             .as_deref()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .and_then(deepinfer_core::env::parse_bool)
             .unwrap_or(false)
         {
             let _ = self.model.enable_serve_graph(true);
@@ -963,7 +963,7 @@ fn start_impl<E: TokenEngine + 'static>(
         || std::env::var("DEEPINFER_SERVER_SPEC_GREEDY")
             .ok()
             .as_deref()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .and_then(deepinfer_core::env::parse_bool)
             .unwrap_or(false);
     let mut engine = engine;
     engine.prepare(sched_cfg.max_running_requests)?;
@@ -4958,6 +4958,7 @@ mod tests {
             // before the prompt completes.
             chunked_prefill_size: 128,
             batch_invariant: false,
+            zero_overhead_scheduling: true,
         }
     }
 

@@ -20,6 +20,9 @@
 //!   short chain (mean confidence >= `conf_hi`).
 //! * [`verify_greedy`] / [`verify_stochastic`] / [`backtrack_steps`] —
 //!   prefix acceptance against the target model and rollback math.
+//! * [`VarlenPlanner`] — variable-length MTP verification widths and
+//!   DP draft-width synchronization (upstream `csrc/engine/mtp_varlen.hpp`,
+//!   commit `7008148`).
 //!
 //! Fidelity notes (CPU reference): the draft context is the single hidden
 //! vector of the last accepted position, so the shared block runs on a
@@ -33,11 +36,13 @@
 
 pub mod config;
 pub mod draft;
+pub mod varlen;
 pub mod verify;
 pub mod weights;
 
 pub use config::MtpConfig;
 pub use draft::{DraftModel, DraftToken, NextNetDraft};
+pub use varlen::{has_draft_info, DpComm, LocalDpComm, VarlenBucket, VarlenError, VarlenPlanner};
 pub use verify::{
     backtrack_steps, verify_greedy, verify_greedy_from_picks, verify_stochastic, Decision,
     DsparkScheduler, VerificationOutcome,

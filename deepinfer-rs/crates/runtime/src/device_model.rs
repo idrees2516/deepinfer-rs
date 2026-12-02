@@ -896,8 +896,16 @@ impl DeviceModel {
             graph: None,
             vocab_bytes: None,
             paged: crate::serve::PagedState::empty(),
+            // Upstream 5537415 strict booleans: DEEPINFER_TCGEN05=1/true
+            // keeps tcgen05 enabled, 0/false/empty disables it, and any
+            // other spelling is ignored (the existing default: enabled).
             tcgen05_off: std::sync::atomic::AtomicBool::new(
-                std::env::var("DEEPINFER_TCGEN05").ok().as_deref() == Some("0"),
+                std::env::var("DEEPINFER_TCGEN05")
+                    .ok()
+                    .as_deref()
+                    .and_then(deepinfer_core::env::parse_bool)
+                    .map(|enabled| !enabled)
+                    .unwrap_or(false),
             ),
         })
     }

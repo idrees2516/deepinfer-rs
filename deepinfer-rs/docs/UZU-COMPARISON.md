@@ -141,6 +141,17 @@ closed the gaps the uzu projects highlighted:
 
 ## Honest remaining gaps (tracked)
 
+* **Upstream `7008148` runtime sync.** Resolved (2026-12-02): the KV
+  block allocator policy (freelist/buddy, refcount-aware batch free,
+  contiguity-preferring appends), ZOS prefill in-flight accounting +
+  first-decode pad-draft handoff, the shm SPMC broadcast ring
+  (`deepinfer-shm`), the CPU topology discovery + core-partition policy,
+  strict boolean env parsing (`5537415`), the MTP varlen DP-sync
+  algorithms, and the SWA backtracking-reserve semantics all landed
+  under the house contract. The remaining upstream-scope remainder
+  (copy-stream second-stream wiring, predicted-accept-rate stats,
+  localized SO failures, the target-sampling graph runner) is tracked in
+  `docs/NEXT-UPGRADES.md` § "Upstream sync (2026-12-02)".
 * **GPU-engine prefix caching.** Resolved: the GPU paged-serve engine
   caches prefixes through a block-granular radix tree over the shared
   pools (copy-on-write rewind protection, a host-memory L2 spill tier,

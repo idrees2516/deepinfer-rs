@@ -681,3 +681,70 @@ the UT/ACT patent note if a learned halting head ever ships, and the
 knowledge-vs-reasoning tradeoff (recurrence helps reasoning beyond the
 training horizon but degrades knowledge — do not raise K naively on
 knowledge workloads).
+
+## Upstream sync (2026-12-02) — the `7008148` runtime update
+
+The upstream repository (deepseek-ai/DeepInfer) landed its runtime
+update between 2026-10-21 and 2026-12-02 (`9bd9cf2` DeepEP bump,
+`5537415` strict booleans, `a679bb8` Q&A docs, `7008148` the big
+runtime update — 259 files, +18610/−10441 — and `68f0edb` the NPU
+task-queue restore). The behaviorally load-bearing developments were
+ported item-by-item under the house contract (CPU goldens, auto-skipping
+device goldens, 0-warning clippy, docs sync):
+
+| # | Item | Status | Where |
+|---|---|---|---|
+| U1 | Strict boolean env parsing (`5537415`: exactly `0/false/""` vs `1/true`, case-insensitive; `yes/on/…` rejected) | IMPLEMENTED | `core/src/env.rs::parse_bool` + all ad-hoc bool sites unified (`server/config.rs`, `server/engine.rs` ×2, `runtime/device_model.rs`); panic-free divergence documented (warning + default instead of upstream's `ValueError`) |
+| U2 | KV block allocator policy (`csrc/engine/block_allocator.{cpp,hpp}`: freelist/buddy, block 0 reserved, contiguity-preferring `allocate_next`, reverse-order batch free, buddy merge; refcount-aware `free_refcounted`) | IMPLEMENTED | `runtime/src/block_alloc.rs` + `PagedState` wiring; `DEEPINFER_KV_BLOCK_ALLOCATOR=freelist\|buddy`; default behavior-identical (golden-pinned) |
+| U3 | ZOS prefill in-flight accounting (`csrc/engine/{scheduler,sequence}.hpp`: `total/last_inflight_tokens`, start/finish/reset, KV-reservation `get_num_blocks`, flush-before-abort TORCH_CHECK, pad-draft handoff, preempted-in-flight reset) | IMPLEMENTED | `scheduler/src/lib.rs` (`InflightState`, `step_results_folded`, `flush_inflight`, `abort_request_strict`, `first_decode_pad_drafts`, `reserved_blocks`; `AsyncEngine` folds in-flight rows per result batch); `DEEPINFER_ZERO_OVERHEAD_SCHEDULING`; `SchedulerConfig.zero_overhead_scheduling` |
+| U4 | Shm SPMC broadcast (`csrc/shm_broadcast.{cpp,hpp}` + `distributed/shm_broadcast.py`: cumulative-cursor ring, release/acquire edges, backpressure spin, chunked >ring publish, 8-byte LE framing, single-rank no-op) | IMPLEMENTED | new `crates/shm` (audited-unsafe exception beside `deepinfer-gpu`); multi-thread + 4-process re-exec goldens; pickle→raw-bytes framing divergence documented |
+| U5 | CPU topology + core partition policy (`deep_cluster/topology/cpu.py`, `hardware/cpu.py`: sysfs parsing, quota/remainder device splits, SMT {1,2}, NUMA-local assignment + companion spill) | IMPLEMENTED | `core/src/topology.rs` (pure policy + sysfs parsing + goldens); the libnuma/psutil **syscall binding layer is not ported** (single-process README contract) — sets exposed for future use; NVIDIA PCI NUMA path only (no NPU backend) |
+| U6 | SWA/YOCO backtracking reserve (`cache_engine.py`: `max(env, 3*nextn+1)` runtime reserve, ring `ratio + backtracking − 1`, SWA never dropped when truncation off) | IMPLEMENTED | `swa/src/planner.rs` (`runtime_backtracking_tokens`, `compress_ring_size`, `is_dropped_swa_layer`); `DEEPINFER_MAX_BACKTRACKING_TOKENS`; upstream layout test mirrored |
+| U7 | MTP varlen DP-sync (`csrc/engine/mtp_varlen.hpp`: perf-curve benefit/cost search with `local_max_q` cap + slope floor, disable/simple(median)/complex(max-reduce) sync, empty-curve verify-all, `has_draft` pad rule, `max(1, num_seqs)` placeholder) | IMPLEMENTED | `mtp/src/varlen.rs` (`VarlenPlanner`, `DpComm`/`LocalDpComm`, `has_draft_info`); `DEEPINFER_MTP_DP_SYNC_ALGORITHM`; Auto→Disable mapping preserved |
+| U9 | FLOPs estimator true-coefficient model (every MAC = 2 FLOPs, no per-precision weights; accounting after ZOS correction) | VERIFIED-AUDIT | our `runtime/roofline.rs` already counts `2·MAC` uniformly (`rows * 2.0 * weight` throughout; `WeightFormat` affects bytes/peaks only — correct); the CI trace lane hash is unchanged, confirming the ledger is untouched |
+| U12 | Static top-logprob capacity (`DEEPINFER_MAX_TOP_LOGPROBS`, default 1024 rounded up to 8, 0 disables) | KNOB-LANDED | parsed in `core/src/env.rs` (rounding + bounds golden-tested); **inert for us today** — our API caps `top_logprobs` at 20 (OpenAI contract) and sampling is host-side, so no static device buffer exists to size; becomes load-bearing only if/when a device-side top-logprobs buffer lands |
+
+Not ported (documented rationale, not oversights):
+
+* **U8 copy streams** (batched overlapping H2D, `csrc/copy_streams.cpp`)
+  — tracked below; our P0-5 overlap already stages event-guarded async
+  D2H on the compute stream, and the second-stream wiring deserves a
+  GPU-present validation loop, not a blind landing.
+* **U10 predicted-accept-rate stats** (`stats_logger.py` +
+  `TargetSamplingOutput.predicted_accept_rates`) — the metrics +
+  engine counters need a `spec_round` wiring pass; tracked below.
+* **U11 localized structured-output failures** (`mask.py` +
+  `prepare_so_rows`: an SO failure kills its request, never the batch)
+  — needs an engine grammar-error-path audit; tracked below.
+* **Target-sampling module + CUDA-graph runner** (`target_sampling.py`)
+  — our G5 slim device verification + the API-parity batch already
+  cover its observable contract; the dedicated graph runner and the
+  static-capacity plumbing only matter once device-side sampling
+  handles per-request top-logprob buffers (see U12).
+* **YOCO CP boundary broadcast** — context-parallel-only (we run
+  single-rank; no CP ladder exists to redistribute zigzag mirrors).
+* **Vision chunked-prefill metadata** (`ve/prepare_tensor_input_vl.py`)
+  — no vision path in this engine.
+* **Ascend-only work** (EPLB UDMA shuffle backends, `TASK_QUEUE_ENABLE`
+  restore, 2-MiB hugepage `SharedMemory` pool) — no NPU backend; the
+  NPU task-queue lesson (direct driver calls must not share a runtime's
+  deferred queue) is already embodied by our direct-dlopen `gpu` crate.
+* **Vendor submodule bumps** (DeepEP `f6aa38fe`, DeepGEMM, FlashMLA,
+  `requirements*.txt`, `setup.py` wiring) — we vendor nothing; our EP
+  kernels are the Rust ports and their semantics are golden-pinned.
+* **`stop_preempted_request` default flip** — upstream stopped
+  preempted requests because their multi-chunk KV watermark could not
+  resume them; our recompute-with-prefix-reuse preemption is
+  intentional and golden-pinned (documented divergence).
+
+House-contract state: 804 tests / 22 crates green, `clippy -D warnings`
+clean workspace-wide, `cargo fmt --check` clean, the deterministic
+modeled-trace lane hash-verified unchanged.
+
+### U-series remainder (tracked)
+
+| # | Item | Landing map | Effort |
+|---|---|---|---|
+| U8 | Copy-stream second stream + coalesced staging plan (≤64 KiB stable-partitioned, 256-B aligned, one pinned staging buffer, event → compute-stream wait) | `gpu/src/sync.rs` events + a second `Device::stream()` in `runtime/src/device_model.rs`; rework `serve.rs::serve_decode_sampled_stage/_finish` staging, `serve_chunk_rows_out`, L2 spill copies; `loader.rs` double-buffered upload (the P1-10 second-stream note) | M |
+| U10 | Predicted accept rates + per-position accepted tokens (`avg_accept_rate` rename, verification-token-weighted aggregation, `scheduled` counter) | `server/src/metrics.rs` (counters + Prometheus render) + `engine.rs::spec_round` aggregation | S-M |
+| U11 | Localized SO failures + request-order SO rows (`prepare_so_rows` semantics; `SoMaskBuffer` read-event gating only matters for graph-captured sampling) | grammar error path audit in `engine.rs::sample`/`generate_one` + a `so_rows` helper | S-M |

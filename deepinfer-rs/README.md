@@ -5,7 +5,7 @@
 This workspace ports the full DeepInfer release feature set to dependency-free, `unsafe`-free Rust, following the published DeepSeek ground truth (FlashMLA, DSA, DeepGEMM, DeepEP, EPLB repositories and the DeepInfer README) at algorithmic fidelity: every component implements the *exact* upstream math and protocol semantics on CPU, with deterministic numerics.
 
 ```
-cargo test --workspace     # 724 tests, all green
+cargo test --workspace     # 804 tests, all green
 cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 ```
 
@@ -23,9 +23,10 @@ cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 | DSpark (MTP + confidence-scheduled verification) | `deepinfer-mtp` | V3-paper MTP module (eh_proj → shared norm → block → depth norm → shared head), draft chains up to `DEEPINFER_USE_NEXTN_DECODE` (default 5), confidence-scheduled verification (early-stop below `conf_lo`, verify when confident/complete), greedy + stochastic (shared-RNG resample) verification, backtracking math |
 | Deterministic sampling | `deepinfer-sampler` | `SamplingParams` with `seq_seed` (the upstream API), pipeline mask → temperature → top-k → top-p → min-p → categorical, per-sequence Philox streams (batch-invariant by construction), greedy tie-break to lowest id |
 | Structured outputs | `deepinfer-grammar` | EBNF / JSON Schema / Regex → byte-level Thompson NFA → capped DFA → **XGrammar-style adaptive token masks** (liveness-pruned, per-state cached), strict UTF-8 + surrogate rules, `so_args = {"schema_type": ..., "schema": ...}` |
-| Asynchronous scheduling | `deepinfer-scheduler` | Continuous batching, chunked prefill, decode-priority budgets, preemption (recompute), two-thread zero-overlap engine (`EngineOps` boundary, std::mpsc lock-free fast paths, one-step overlap window), batch-invariant determinism |
+| Asynchronous scheduling | `deepinfer-scheduler` | Continuous batching, chunked prefill, decode-priority budgets, preemption (recompute), two-thread zero-overlap engine (`EngineOps` boundary, std::mpsc lock-free fast paths, one-step overlap window), ZOS in-flight row accounting + first-decode pad-draft handoff (`DEEPINFER_ZERO_OVERHEAD_SCHEDULING`, upstream `7008148`), batch-invariant determinism |
 | Model runtime | `deepinfer-runtime` | V4.1-Flash model (YOCO split: DSA+MLA self-decoder → cross-attn + SWA cross-decoder, MoE FFNs), HF-style `config.json`, safetensors checkpoint loading with full validation, BPE/byte tokenizers, MTP-integrated `generate()`, structured-output-constrained decoding, `examples/offline_inference.rs` (mirrors upstream `offline_inference.py`) |
 | P/D disaggregation | `deepinfer-pd` | Prefill/decode disaggregation (the NIXL/Mooncake layer): page-granular KV transfer protocol with geometry-checked handshake, session state machines, TCP/Unix/in-memory transports; decode-role parking with local-prefill fallback on every failure path; prefill-role KV export through the normal continuous-batching loop (`StopReason::Transferred`); CPU-snapshot and GPU-paged-block KV units; transferred anchors feed sampling and DSpark at the decode side (see `docs/PD.md`) |
+| Shm broadcast | `deepinfer-shm` | Single-writer/multi-reader lock-free byte-stream ring in POSIX shared memory (upstream `7008148` `csrc/shm_broadcast`): cumulative-cursor protocol with release/acquire edges, backpressure, chunked >ring messages, length-prefixed framing, multi-process re-exec goldens — the audited-unsafe exception beside `deepinfer-gpu` |
 | Tessera interop | `deepinfer-tessera` | The bridge to the multi-platform tessera engine (Metal/ROCm/CUDA/CPU): our model configs map onto the tessera MLA description with a per-feature coverage report + weights binding manifest (the standalone bridge traces them through the **real** tessera tracer and verifier — graph JSON for any-backend execution), hardware/spec routing (native CUDA vs tessera backends vs hybrid P/D), a managed `tessera-serve` sidecar proxied under our OpenAI API (any tessera recipe model), and a portable `TKV1` KV hand-off frame for heterogeneous prefill/decode (see `docs/TESSERA.md`) |
 
 ## Workspace layout
@@ -46,10 +47,12 @@ crates/
 ├── mtp        MTP draft + DSpark verification
 ├── sampler    deterministic batch-invariant sampling
 ├── grammar    EBNF/JSON-Schema/Regex → DFA → adaptive token masks
-├── scheduler  continuous batching + zero-overlap async engine
+├── scheduler  continuous batching + zero-overlap async engine + ZOS
+│              in-flight accounting (upstream 7008148)
 ├── prof       Chrome/Catapult trace emitter + roofline op ledger (the
 │              profiling lane — docs/PROFILING.md, Proofline-attributed)
 ├── pd         P/D disaggregation: KV-transfer protocol, sessions, transports
+├── shm        POSIX shared-memory SPMC broadcast ring (upstream 7008148)
 ├── tessera    the tessera bridge: config/weights mapping, hardware
 │              routing, the `tessera-serve` sidecar proxy, portable KV
 │              hand-off (any model / any hardware — docs/TESSERA.md)
@@ -238,7 +241,7 @@ rollbacks.
 
 ## Tests
 
-724 tests across 21 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
+804 tests across 22 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
 
 ## Scope notes
 

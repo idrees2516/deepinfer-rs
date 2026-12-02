@@ -58,6 +58,7 @@ pub mod safetensors;
 pub mod sync;
 pub mod tensor;
 pub mod tokenizer;
+pub mod topology;
 
 // Crate-root re-exports so `crate::Error` / `crate::ensure!` resolve
 // everywhere (including the `ensure!` macro body).

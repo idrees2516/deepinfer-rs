@@ -471,6 +471,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepinfer-shm"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+]
+
+[[package]]
 name = "deepinfer-swa"
 version = "0.1.0"
 dependencies = [
