@@ -53,6 +53,7 @@ pub const MAX_INIT_MATRIX_FLOATS: usize = 1 << 22;
 /// `intermediate` is the SwiGLU inner width; [`MtpWeights::from_config`]
 /// sets it to `hidden` (a reference choice — the production checkpoint
 /// uses the main model's FFN width).
+#[derive(Clone)]
 pub struct MtpBlockWeights {
     /// Pre-attention RMSNorm gain `[hidden]`.
     pub attn_norm: Vec<f32>,
@@ -185,6 +186,7 @@ impl MtpBlockWeights {
 /// x      = block(h')                        // one shared pre-norm block
 /// logits = head @ rmsnorm_depth(x)
 /// ```
+#[derive(Clone)]
 pub struct MtpWeights {
     /// Concatenation projection `[hidden, 2 * hidden]` acting on
     /// `[h ; emb(t_next)]` (hidden state first, embedding second).

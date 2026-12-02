@@ -738,7 +738,7 @@ Not ported (documented rationale, not oversights):
   resume them; our recompute-with-prefix-reuse preemption is
   intentional and golden-pinned (documented divergence).
 
-House-contract state: 857 tests / 22 crates green, `clippy -D warnings`
+House-contract state: 863 tests / 22 crates green, `clippy -D warnings`
 clean workspace-wide, `cargo fmt --check` clean, the deterministic
 modeled-trace lane hash-verified unchanged.
 
@@ -751,7 +751,8 @@ modeled-trace lane hash-verified unchanged.
 | D5 | Distribution guardrails (SOL double-sliced + representation-space MMD metrics in the golden suite) | `core/src/dists.rs` (std-only `prof` cannot carry the Philox/math dependency; hand-computed goldens inline, `core/examples/dists_bench.rs` profiling lane) | **done** (SOL estimator choices documented; linear-time MMD estimator is the follow-up for large pooled samples) |
 | E1 | Energy telemetry lane (`EnergyHead` trait + scalar ring + prof spans) | `core/src/energy.rs` (trait + NLL head + ring), `server/src/engine.rs` (per-pass recording on decode + spec rounds), `server/src/metrics.rs` (`deepinfer_energy_*` series) | **done** (CPU-golden host lane; the device-side epilogue + pinned readback ride the slim-readback lane when the sampler fuses it) |
 | E3 | EBM rerank on `n>1` completions (absorbs D4) | `engine.rs` (`ServingHandle::score` + `Command::Score` engine scoring pass), `api.rs` (`run_choices` rerank + `ebm_energy` in the response), `config` (`ebm_rerank` + `DEEPINFER_SERVER_EBM_RERANK`) | **done** (non-streaming n>1; streaming keeps arrival order — the rerank needs complete choices) |
-| L1-L3 | LoopSpec topology / per-pass KV planes / K-bucketed graphs | `runtime` config/weights/loader, `mla` caches, `device_model` | open |
+| L1 | LoopSpec topology (pre/core x K/post, shared weight views + input-injection flag, looped(K) == unrolled bit-identity goldens) | `runtime/src/config.rs` (`LoopSpec` + parse + validation), `model.rs` (virtual layer execution, per-virtual cache planes, injection), `weights.rs`/`loader.rs` (clone + loop checkpoint round-trip) | **done** (the GPU/device loop planes + elastic per-request K ride L2/L3) |
+| L2-L3 | Per-pass KV planes in the paged pools / K-bucketed graphs + elastic `loop_count` | `mla` caches, `device_model`, server surface | open (the CPU model already gives every (core layer, pass) slot its own cache plane — the virtual-slot mapping of L1) |
 | D2/D3 | Concept-level requests / remasking-safe cache policy | server engine, allocator policy | open (behind tessera / a dLM checkpoint) |
 
 ### U-series remainder (tracked)

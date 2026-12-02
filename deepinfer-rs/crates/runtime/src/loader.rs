@@ -964,6 +964,16 @@ mod tests {
                 Json::U64(cfg.n_cross_layers as u64),
             ),
             ("vocab_size".into(), Json::U64(cfg.vocab_size as u64)),
+            ("loop_pre".into(), Json::U64(cfg.loop_spec.loop_pre as u64)),
+            (
+                "loop_core".into(),
+                Json::U64(cfg.loop_spec.loop_core as u64),
+            ),
+            ("loop_k".into(), Json::U64(cfg.loop_spec.loop_k as u64)),
+            (
+                "loop_input_injection".into(),
+                Json::Bool(cfg.loop_spec.input_injection),
+            ),
         ]);
         fs::write(dir.join("config.json"), json.to_json_string()).unwrap();
     }
@@ -1129,6 +1139,39 @@ mod tests {
         let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 3).unwrap();
         assert!(!model.has_block_drafter());
         assert!(model.draft_block(0, &vec![0.0f32; 64], 4).is_err());
+    }
+
+    #[test]
+    fn load_checkpoint_looped_round_trip() {
+        // L1: a synthetic loop checkpoint (a config that loops the tiny
+        // stack) loads with its loop topology and forwards bit-identically
+        // to the source model.
+        let mut cfg = ModelConfig::v41_tiny();
+        cfg.loop_spec = crate::config::LoopSpec {
+            loop_pre: 1,
+            loop_core: 1,
+            loop_k: 2,
+            input_injection: false,
+        };
+        let mut model = DeepSeekModel::random_init(&cfg, 33).unwrap();
+        let dir = temp_dir("looped_rt");
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &checkpoint_tensors(&model, false),
+        )
+        .unwrap();
+        write_config_json(&dir, &cfg);
+        let mut loaded = DeepSeekModel::load_checkpoint(&dir, &cfg).unwrap();
+        let prompt: Vec<u32> = vec![1, 4, 2];
+        let a = model.prefill(0, &prompt).unwrap();
+        let b = loaded.prefill(0, &prompt).unwrap();
+        assert_eq!(a, b, "looped checkpoint round-trip must be identical");
+        for tok in [7u32, 3] {
+            let ra = model.decode_step(0, tok).unwrap();
+            let rb = loaded.decode_step(0, tok).unwrap();
+            assert_eq!(ra, rb);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

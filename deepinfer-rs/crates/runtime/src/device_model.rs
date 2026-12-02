@@ -3290,6 +3290,7 @@ mod tests {
             n_layers: 2,
             n_self_layers: 1,
             n_cross_layers: 1,
+            loop_spec: Default::default(),
             n_heads: 4,
             head_dim: 512,
             q_lora_rank: 128,
