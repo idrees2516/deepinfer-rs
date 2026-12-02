@@ -133,6 +133,15 @@ pub struct Metrics {
     /// Verified draft positions the predicted rates accumulate over
     /// (serve path; see [`Metrics::spec_predicted_rate_units`]).
     pub spec_predicted_steps: Counter,
+    /// E1: model passes whose energy was recorded (decode steps and
+    /// spec rounds; the per-pass energy lane).
+    pub energy_passes: Counter,
+    /// E1: emitted tokens the recorded energies cover.
+    pub energy_tokens: Counter,
+    /// E1: accumulated pass energies in micro-nats (energy x 1e6).
+    /// Divided by [`Metrics::energy_passes`] x 1e6 it is the mean
+    /// nats per pass.
+    pub energy_units: Counter,
     /// DFlash block-drafter rounds executed (serve path; counted next
     /// to the DSpark round counters above when
     /// `spec_drafter = block`).
@@ -217,6 +226,9 @@ impl Default for Metrics {
             spec_predicted_steps: Counter::default(),
             spec_block_rounds: Counter::default(),
             spec_block_accept_units: Counter::default(),
+            energy_passes: Counter::default(),
+            energy_tokens: Counter::default(),
+            energy_units: Counter::default(),
             prefix_cache_hits: Counter::default(),
             prefix_cache_reused_tokens: Counter::default(),
             prefix_cache_inserts: Counter::default(),
@@ -369,6 +381,21 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             &m.spec_rollback_tokens,
         ),
         (
+            "deepinfer_energy_passes_total",
+            "Model passes with recorded energy (the E1 lane).",
+            &m.energy_passes,
+        ),
+        (
+            "deepinfer_energy_tokens_total",
+            "Emitted tokens the recorded energies cover.",
+            &m.energy_tokens,
+        ),
+        (
+            "deepinfer_energy_units_total",
+            "Accumulated pass energies in micro-nats.",
+            &m.energy_units,
+        ),
+        (
             "deepinfer_spec_block_rounds_total",
             "DFlash block-drafter speculative rounds executed.",
             &m.spec_block_rounds,
@@ -498,6 +525,27 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
     out.push_str(&format!(
         "# HELP deepinfer_spec_block_mean_acceptance Mean acceptance length of DFlash block-drafter rounds (produced per round, bonus included).\n# TYPE deepinfer_spec_block_mean_acceptance gauge\ndeepinfer_spec_block_mean_acceptance {}\n",
         fmt_f64(block_mean)
+    ));
+
+    // E1: the energy lane gauges — mean nats per pass and passes per
+    // token (the loop governors of E2/L4 will read the same ring).
+    let energy_mean = if m.energy_passes.get() > 0 {
+        m.energy_units.get() as f64 / 1e6 / m.energy_passes.get() as f64
+    } else {
+        0.0
+    };
+    let passes_per_token = if m.energy_tokens.get() > 0 {
+        m.energy_passes.get() as f64 / m.energy_tokens.get() as f64
+    } else {
+        0.0
+    };
+    out.push_str(&format!(
+        "# HELP deepinfer_energy_mean_nats Mean pass energy in nats (NLL of emitted tokens per model pass).\n# TYPE deepinfer_energy_mean_nats gauge\ndeepinfer_energy_mean_nats {}\n",
+        fmt_f64(energy_mean)
+    ));
+    out.push_str(&format!(
+        "# HELP deepinfer_energy_passes_per_token Passes with recorded energy per emitted token (1.0 = one pass per token; below 1.0 = speculation covering multiple tokens per pass).\n# TYPE deepinfer_energy_passes_per_token gauge\ndeepinfer_energy_passes_per_token {}\n",
+        fmt_f64(passes_per_token)
     ));
 
     for (name, help, h) in [

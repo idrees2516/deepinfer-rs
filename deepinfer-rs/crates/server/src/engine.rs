@@ -38,6 +38,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use deepinfer_core::energy::{EnergyHead, NllEnergy, ScalarRing};
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_grammar::{Grammar, TokenMaskComputer};
 use deepinfer_mtp::{Decision, DraftToken, DsparkScheduler, VerificationOutcome};
@@ -1098,6 +1099,14 @@ fn engine_thread<E: TokenEngine>(
     index: Arc<Mutex<PrefixIndex>>,
     metrics: SharedMetrics,
 ) {
+    // E1: the energy-ring window (env `DEEPINFER_ENERGY_RING`, clamped
+    // to the ring's hard bounds).
+    let ring_cap = std::env::var("DEEPINFER_ENERGY_RING")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(1, deepinfer_core::energy::RING_MAX_CAPACITY);
+    let energy_ring = ScalarRing::new(ring_cap).expect("capacity is clamped");
     let mut state = EngineState {
         engine,
         ctxs: HashMap::new(),
@@ -1106,6 +1115,7 @@ fn engine_thread<E: TokenEngine>(
         spec_drafter,
         spec_greedy,
         vocab_cap,
+        energy_ring,
         index,
         metrics,
     };
@@ -1163,6 +1173,10 @@ struct EngineState<E: TokenEngine> {
     spec_drafter: SpecDrafter,
     /// Hard cap on sampled token ids (byte-mode serving); 0 = off.
     vocab_cap: usize,
+    /// E1: the per-pass energy ring (the host half of the readback
+    /// lane; window for the E2/L4 convergence policies, totals for the
+    /// telemetry means).
+    energy_ring: ScalarRing,
     /// The shared prefix index (insert/restore side).
     index: Arc<Mutex<PrefixIndex>>,
     metrics: SharedMetrics,
@@ -1250,6 +1264,9 @@ impl<E: TokenEngine> EngineState<E> {
         } else {
             Vec::new()
         };
+        // E1 keeps the raw (unpenalized) row: the energy is the model's
+        // own assignment, not the penalized serving distribution.
+        let raw_logits: &[f32] = logits;
         let logits: &[f32] = if work.is_empty() { logits } else { &work };
         let mask = if let (Some(g), Some(m)) = (&ctx.grammar, &mut ctx.masker) {
             let mut mk = m.compute_mask(g, ctx.gstate);
@@ -1298,6 +1315,26 @@ impl<E: TokenEngine> EngineState<E> {
         }
         // The token is committed: it enters the penalty history.
         ctx.tracker.observe(tok);
+
+        // E1: the pass energy — the NLL of the committed token under the
+        // RAW row (the model's own energy of this pass, two vocabulary
+        // passes; the whole lane cost). Energies feed only telemetry
+        // here, never token decisions.
+        if let Ok(e) = NllEnergy.energy(raw_logits, tok) {
+            self.energy_ring.record(e);
+            let m = &self.metrics;
+            m.energy_passes.add(1);
+            m.energy_tokens.add(1);
+            m.energy_units.add((e * 1e6).round() as u64);
+            if deepinfer_prof::enabled() {
+                deepinfer_prof::record_event(
+                    deepinfer_prof::Category::UserAnnotation,
+                    "energy",
+                    0.0,
+                    &[("nats", &format!("{e}")), ("pass", "decode")],
+                );
+            }
+        }
         TokOut::Tok(tok, info)
     }
 
@@ -2449,6 +2486,21 @@ impl<E: TokenEngine> EngineState<E> {
                     metrics.spec_block_rounds.add(1);
                     metrics.spec_block_accept_units.add(keep as u64 + 1);
                 }
+                // E1: the emitted prefix's energy (see the main path).
+                if !rows.is_empty() {
+                    let mut e = 0.0f64;
+                    for j in 0..keep {
+                        if let Ok(v) = NllEnergy.energy(&rows[j], drafts[j].token) {
+                            e += v;
+                        }
+                    }
+                    if e > 0.0 || keep > 0 {
+                        self.energy_ring.record(e);
+                        metrics.energy_passes.add(1);
+                        metrics.energy_tokens.add(keep as u64);
+                        metrics.energy_units.add((e * 1e6).round() as u64);
+                    }
+                }
                 if d_len > keep {
                     metrics.spec_rollbacks.add(1);
                     metrics.spec_rollback_tokens.add((d_len - keep) as u64);
@@ -2567,6 +2619,40 @@ impl<E: TokenEngine> EngineState<E> {
             // accepted + the bonus token, per block round.
             metrics.spec_block_rounds.add(1);
             metrics.spec_block_accept_units.add(keep as u64 + 1);
+        }
+
+        // E1: the round's pass energy — the NLL of every emitted token
+        // under its serving row (the same rows the acceptance rule and
+        // the logprob payloads used). The slim device path carries no
+        // host rows, so those rounds record no energy (same as the
+        // predicted rates).
+        if !rows.is_empty() {
+            let mut e = 0.0f64;
+            for j in 0..keep {
+                if let Ok(v) = NllEnergy.energy(&rows[j], drafts[j].token) {
+                    e += v;
+                }
+            }
+            if include_bonus {
+                if let Ok(v) = NllEnergy.energy(&rows[accepted], bonus) {
+                    e += v;
+                }
+            }
+            if e > 0.0 || keep > 0 {
+                self.energy_ring.record(e);
+                let emitted = keep + usize::from(include_bonus);
+                metrics.energy_passes.add(1);
+                metrics.energy_tokens.add(emitted as u64);
+                metrics.energy_units.add((e * 1e6).round() as u64);
+                if deepinfer_prof::enabled() {
+                    deepinfer_prof::record_event(
+                        deepinfer_prof::Category::UserAnnotation,
+                        "energy",
+                        0.0,
+                        &[("nats", &format!("{e}")), ("pass", "spec")],
+                    );
+                }
+            }
         }
         if include_bonus {
             metrics.spec_bonus_tokens.add(1);

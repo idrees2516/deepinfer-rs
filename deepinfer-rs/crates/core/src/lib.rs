@@ -45,6 +45,7 @@
 
 pub mod dists;
 pub mod dtype;
+pub mod energy;
 pub mod env;
 pub mod error;
 pub mod format;

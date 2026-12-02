@@ -343,6 +343,69 @@ fn chat_completion_matches_offline_generate() {
 }
 
 #[test]
+fn energy_telemetry_is_exposed_and_output_neutral() {
+    // E1: the per-pass energy lane is pure telemetry — the served
+    // output equals plain generation (the parity oracle the whole
+    // suite already pins), and the /metrics surface carries the
+    // energy series: passes/tokens == 1.0 on plain decoding, below
+    // 1.0 once speculation amortizes passes over tokens.
+    let mut ts = TestServer::start();
+    let body = r#"{
+        "messages": [{"role": "user", "content": "ab"}],
+        "temperature": 0.0,
+        "max_tokens": 5
+    }"#;
+    let (code, resp) = post_json(&ts, "/v1/chat/completions", body);
+    assert_eq!(code, 200, "{resp}");
+
+    let mut stream = ts.connect();
+    let raw = "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut text = String::new();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.read_to_string(&mut text);
+    assert!(text.contains("deepinfer_energy_passes_total"));
+    assert!(text.contains("deepinfer_energy_tokens_total"));
+    assert!(text.contains("deepinfer_energy_units_total"));
+    assert!(text.contains("deepinfer_energy_mean_nats"));
+    // Plain decoding: exactly one pass per emitted token.
+    assert!(text.contains("deepinfer_energy_passes_per_token 1"));
+    ts.stop();
+
+    // With speculation every round records one energy pass over its
+    // emitted tokens (accepted + bonus), so the ratio never exceeds 1
+    // and drops below it as acceptance grows (the random test model
+    // accepts near zero, pinning the boundary case of the bound).
+    let mut ts = TestServer::start_with(|cfg| ServerConfig {
+        spec_draft_len: 4,
+        ..cfg
+    });
+    let (code, resp) = post_json(&ts, "/v1/chat/completions", body);
+    assert_eq!(code, 200, "{resp}");
+    let mut stream = ts.connect();
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut text = String::new();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.read_to_string(&mut text);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("deepinfer_energy_passes_per_token "))
+        .expect("gauge line");
+    let v: f64 = line
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("gauge value");
+    assert!(v <= 1.0, "a pass never covers more than it emits (got {v})");
+    ts.stop();
+}
+
+#[test]
 fn chat_completion_with_block_drafter_matches_offline_generate() {
     // D1 (DFlash): the parallel block drafter through the same HTTP
     // stack — `spec_drafter = block` on a model that carries the
