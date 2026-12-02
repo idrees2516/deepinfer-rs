@@ -628,3 +628,56 @@ submissions — correct, mildly over-scheduled), tools-as-grammar (the
 
 N3 (GPUDirect-class P/D carrier), N4 (multi-LoRA), N6 (DSA conv mma
 dots), N7 (tessera weights-prep + parity golden) are unchanged.
+
+---
+
+## 9. Loops & energies: the research tier (Dec 2, 2026)
+
+`docs/RESEARCH-LOOPED-EBM.md` is the full web-sourced report (42
+citations). Two findings drive the next tier:
+
+1. **Looped transformers went to production** — GLM-5.4 is Z.ai's first
+   Loop Transformer (78 weight layers, 106 layer applications: a 28-layer
+   core runs twice), Inkling 2 Mini loops its middle 12 layers three
+   times (a looped MoE, 3.4B→5.4B active per token, NVFP4/MXFP8
+   checkpoint), and vLLM ships day-0 looped support with **per-pass KV
+   caches**. We have zero loop support — a parity gap. Fixed-K loops are
+   mechanical (unrolled layer list over shared weight views; FLOPs,
+   weight traffic and KV planes all multiply by the loop shape);
+   adaptive/elastic-K (UT/ACT lineage, Ouro exit gates, elastic
+   recurrence, MoR token routing, TAPS convergence halting) makes the
+   pass count a runtime variable — scheduler + graphs + QoS surface.
+   Both production models admit "marathon thinking" loop failure modes,
+   so pass caps are a serving responsibility.
+2. **Energy-based modeling enters the serving stack on three lanes** —
+   (a) convergence telemetry: attention is one step of modern-Hopfield
+   energy descent, so a looped model's pass carries a descent scalar you
+   can expose and halt on (TAPS: training-free convergence halting,
+   up to 1.56× wall-clock at matched accuracy); (b) verifier/BoN energy
+   composition (our `n>1` completions are one energy head away from EBM
+   reranking); (c) sequence-level residual EBM heads (Deng 2020 → EDLM
+   ICLR 2025). No engine ships energy telemetry — a first-mover lane.
+
+The L-series (ordered by unlock value; full edit surfaces in the
+research doc §7):
+
+| # | Item | Effort |
+|---|---|---|
+| L1 | LoopSpec topology (pre/core×K/post, shared weight views, synthetic checkpoints + looped-vs-unrolled goldens) | S-M |
+| L2 | Per-pass KV planes + FP4 loop planes + KV-sharing knobs (`perpass\|shared`, final-pass decode reuse) | M |
+| L3 | K-bucketed graphs + masked elastic tails + `loop_count` serving knob | M |
+| L4 | Energy telemetry lane + `HaltingPolicy::Convergence` (TAPS metrics) | M |
+| L5 | Loop-aware server surface (effort tiers → K map, loop caps, n>1 energy rerank) | S |
+| L6 | P/D loop economics (per-pass planes in the shipper, unrolled-layer-seconds load metric) | S |
+| L7 | Pass-affine megakernel (core weight tiles resident across passes; (K−1)/K weight-traffic cut at small batch) | L |
+
+Order: L1 → L2 → L3 (the CPU-golden-testable foundation trio), then
+L4 + L5 together (the energy lane is what makes adaptive depth safe),
+L6 alongside, L7 as the research stretch. Watch-list additions: the
+tessera `Repeat`/cycle description primitive (blocks Leg-A looped
+graphs, same category as the YOCO gap), MoR token-routed depth (needs a
+checkpoint trained for it), EDLM diffusion+EBM serving behind tessera,
+the UT/ACT patent note if a learned halting head ever ships, and the
+knowledge-vs-reasoning tradeoff (recurrence helps reasoning beyond the
+training horizon but degrades knowledge — do not raise K naively on
+knowledge workloads).
