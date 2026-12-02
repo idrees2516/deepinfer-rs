@@ -31,6 +31,7 @@ use crate::config::ModelConfig;
 pub const MAX_RANDOM_INIT_FLOATS: u64 = 1 << 26;
 
 /// Weights of one self-decoder layer (MLA + DSA indexer + MoE).
+#[derive(Clone)]
 pub(crate) struct SelfLayerWeights {
     /// MLA attention weights (includes the layer's rope and latent norm).
     pub(crate) mla: MlaWeights,
@@ -47,6 +48,7 @@ pub(crate) struct SelfLayerWeights {
 /// Weights of one cross-decoder layer (cross-attn q/o + MoE). The
 /// cross-attention keys/values come from the self-decoder's KV cache
 /// (YOCO "cache once"), so no KV projections exist here.
+#[derive(Clone)]
 pub(crate) struct CrossLayerWeights {
     /// Cross-attention query projection `[n_heads * head_dim, hidden]`.
     pub(crate) q_proj: Vec<f32>,

@@ -105,8 +105,11 @@ impl SeqState {
     fn new(cfg: &ModelConfig) -> SeqState {
         SeqState {
             len: 0,
-            kv_shadow: vec![Vec::new(); cfg.n_self_layers],
-            indexer_k: vec![Vec::new(); cfg.n_self_layers],
+            // L1: the per-slot arrays follow the VIRTUAL self stack
+            // (pre + K*core + post): each (core layer, pass) pair gets
+            // its own KV plane — exactly the unrolled reference's state.
+            kv_shadow: vec![Vec::new(); cfg.loop_spec.n_virtual(cfg.n_self_layers)],
+            indexer_k: vec![Vec::new(); cfg.loop_spec.n_virtual(cfg.n_self_layers)],
             rings: (0..cfg.n_cross_layers)
                 .map(|_| SwaRingCache::new(cfg.swa_window, cfg.hidden_size))
                 .collect(),
@@ -190,7 +193,7 @@ impl DeepSeekModel {
     }
 
     fn from_parts(config: ModelConfig, weights: ModelWeights) -> Result<Self> {
-        let self_caches = (0..config.n_self_layers)
+        let self_caches = (0..config.loop_spec.n_virtual(config.n_self_layers))
             .map(|_| MlaPagedCache::new(config.cache, PAGE_SIZE, config.max_pages()))
             .collect();
         Ok(DeepSeekModel {
@@ -516,19 +519,40 @@ impl DeepSeekModel {
                 .seqs
                 .get_mut(&seq)
                 .ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
-            for l in 0..cfg.n_self_layers {
+            // L1: the looped stack executes the virtual sequence
+            // pre + K x core + post over shared weight views; each
+            // virtual slot keeps its own cache plane (the unrolled
+            // reference's state). Input injection re-adds the core's
+            // entry input at every pass boundary.
+            let ls = cfg.loop_spec;
+            let n_virtual = ls.n_virtual(cfg.n_self_layers);
+            let loop_input: Option<Vec<f32>> =
+                if ls.input_injection && ls.loop_core > 0 && ls.loop_k > 1 {
+                    Some(h.clone())
+                } else {
+                    None
+                };
+            for l in 0..n_virtual {
                 let _prof =
                     deepinfer_prof::span(deepinfer_prof::Category::CpuOp, format!("self_layer{l}"));
-                let w = &self.weights.self_layers[l];
+                let w = &self.weights.self_layers[ls.stored_layer(l)];
                 let cache = &mut self.self_caches[l];
                 let k_rows = &mut st.indexer_k[l];
                 let kv_shadow = &mut st.kv_shadow[l];
                 h = self_layer_forward(cfg, w, cache, k_rows, kv_shadow, seq, &h, s, pos0)?;
+                if ls.injection_boundary(l) {
+                    let li = loop_input.as_deref().expect("loop input at a boundary");
+                    for (hv, lv) in h.iter_mut().zip(li.iter()) {
+                        *hv += *lv;
+                    }
+                }
             }
         }
         // Cross-decoder layers (attending to the LAST self layer's cache).
         if cfg.n_cross_layers > 0 {
-            let last = cfg.n_self_layers - 1;
+            // L1: the cross stack attends to the last VIRTUAL self
+            // layer's cache plane (the final pass's).
+            let last = cfg.loop_spec.n_virtual(cfg.n_self_layers) - 1;
             let st = self
                 .seqs
                 .get_mut(&seq)
@@ -614,7 +638,7 @@ impl DeepSeekModel {
             st.len
         );
         st.len -= n;
-        for l in 0..cfg.n_self_layers {
+        for l in 0..cfg.loop_spec.n_virtual(cfg.n_self_layers) {
             st.kv_shadow[l].truncate(st.len * hd);
             st.indexer_k[l].truncate(st.len * hidden);
         }
@@ -706,8 +730,8 @@ impl DeepSeekModel {
             "restore_prefix needs an empty sequence (seq {seq} holds tokens)"
         );
         ensure!(
-            snap.kv_shadow.len() == cfg.n_self_layers
-                && snap.indexer_k.len() == cfg.n_self_layers
+            snap.kv_shadow.len() == cfg.loop_spec.n_virtual(cfg.n_self_layers)
+                && snap.indexer_k.len() == cfg.loop_spec.n_virtual(cfg.n_self_layers)
                 && snap.rings.len() == cfg.n_cross_layers,
             InvalidArgument,
             "prefix snapshot geometry disagrees with the model config"
@@ -715,7 +739,7 @@ impl DeepSeekModel {
         let hd = cfg.head_dim;
         let hidden = cfg.hidden_size;
         let mut st = SeqState::new(cfg);
-        for l in 0..cfg.n_self_layers {
+        for l in 0..cfg.loop_spec.n_virtual(cfg.n_self_layers) {
             ensure!(
                 snap.kv_shadow[l].len() == n * hd && snap.indexer_k[l].len() == n * hidden,
                 InvalidArgument,
@@ -1237,6 +1261,155 @@ mod tests {
         let d = m.decode_out(2, 77).unwrap();
         assert_eq!(d.logits, plain.decode_step(2, 77).unwrap());
         assert_eq!(d.hidden.len(), m.config.hidden_size);
+    }
+
+    /// L1 mapping goldens: pre = 1, core = 2, K = 2 over 4 stored
+    /// self layers executes the virtual sequence
+    /// [0 | 1 2 | 1 2 | 3] — the shared weight views and the one
+    /// injection boundary (after pass 0, not after the last pass).
+    #[test]
+    fn loopspec_mapping_goldens() {
+        use crate::config::LoopSpec;
+        let ls = LoopSpec {
+            loop_pre: 1,
+            loop_core: 2,
+            loop_k: 2,
+            input_injection: true,
+        };
+        assert_eq!(ls.n_virtual(4), 6);
+        let stored: Vec<usize> = (0..ls.n_virtual(4)).map(|v| ls.stored_layer(v)).collect();
+        assert_eq!(stored, vec![0, 1, 2, 1, 2, 3]);
+        let boundaries: Vec<bool> = (0..ls.n_virtual(4))
+            .map(|v| ls.injection_boundary(v))
+            .collect();
+        assert_eq!(
+            boundaries,
+            vec![false, false, true, false, false, false],
+            "one injection boundary after pass 0 only"
+        );
+        // Without injection (or K < 2), no boundaries anywhere.
+        let ls_noinj = LoopSpec {
+            input_injection: false,
+            ..ls
+        };
+        assert!((0..ls.n_virtual(4)).all(|v| !ls_noinj.injection_boundary(v)));
+        // K = 1 is the identity mapping whatever pre/core say.
+        let ls_k1 = LoopSpec { loop_k: 1, ..ls };
+        assert_eq!(ls_k1.n_virtual(4), 4);
+        let k1_stored: Vec<usize> = (0..4).map(|v| ls_k1.stored_layer(v)).collect();
+        assert_eq!(k1_stored, vec![0, 1, 2, 3]);
+    }
+
+    /// L1: a K = 1 loop spec over any pre/core partition executes the
+    /// plain stack — bit-identical forwards to a loopless model of the
+    /// same seed.
+    #[test]
+    fn loop_k1_is_bit_identical_to_plain() {
+        let mut plain_cfg = ModelConfig::v41_tiny();
+        plain_cfg.loop_spec = crate::config::LoopSpec::default();
+        let mut looped_cfg = ModelConfig::v41_tiny();
+        looped_cfg.loop_spec = crate::config::LoopSpec {
+            loop_pre: 1,
+            loop_core: 1,
+            loop_k: 1,
+            input_injection: true,
+        };
+        let mut a = DeepSeekModel::random_init(&plain_cfg, 77).unwrap();
+        let mut b = DeepSeekModel::random_init(&looped_cfg, 77).unwrap();
+        let prompt = vec![1u32, 2, 3];
+        let la = a.prefill(0, &prompt).unwrap();
+        let lb = b.prefill(0, &prompt).unwrap();
+        assert_eq!(la, lb);
+        for tok in [4u32, 5, 6] {
+            let ra = a.decode_step(0, tok).unwrap();
+            let rb = b.decode_step(0, tok).unwrap();
+            assert_eq!(ra, rb);
+        }
+    }
+
+    /// THE L1 golden: a looped model (pre 1, core 1, K 2 — 3 virtual
+    /// self layers over the tiny config's 2 stored) is bit-identical to
+    /// the UNROLLED reference: a plain 3-self-layer model whose stored
+    /// layers are the looped model's weights with the core duplicated,
+    /// every step of a prefill + decode chain.
+    #[test]
+    fn looped_k2_matches_the_unrolled_reference() {
+        use crate::config::LoopSpec;
+        let looped_cfg = ModelConfig {
+            loop_spec: LoopSpec {
+                loop_pre: 1,
+                loop_core: 1,
+                loop_k: 2,
+                input_injection: false,
+            },
+            ..ModelConfig::v41_tiny()
+        };
+        let unrolled_cfg = ModelConfig {
+            n_self_layers: 3,
+            n_layers: 3 + ModelConfig::v41_tiny().n_cross_layers,
+            loop_spec: LoopSpec::default(),
+            ..ModelConfig::v41_tiny()
+        };
+
+        let looped = DeepSeekModel::random_init(&looped_cfg, 101).unwrap();
+        let mut unrolled = DeepSeekModel::random_init(&unrolled_cfg, 101).unwrap();
+        // Unroll the weights: [l0 | l1 | l1'] — the core duplicated as
+        // a shared weight view materialized once.
+        let stored = &looped.weights.self_layers;
+        unrolled.weights.self_layers =
+            vec![stored[0].clone(), stored[1].clone(), stored[1].clone()];
+        // Everything else identical.
+        unrolled.weights.embed = looped.weights.embed.clone();
+        unrolled.weights.final_norm = looped.weights.final_norm.clone();
+        unrolled.weights.lm_head = looped.weights.lm_head.clone();
+        unrolled.weights.cross_layers = looped.weights.cross_layers.clone();
+        unrolled.weights.mtp = looped.weights.mtp.clone();
+        unrolled.weights.block_drafter = looped.weights.block_drafter.clone();
+
+        let mut a = looped;
+        let prompt = vec![2u32, 5, 9, 1];
+        let la = a.prefill(0, &prompt).unwrap();
+        let lb = unrolled.prefill(0, &prompt).unwrap();
+        assert_eq!(la, lb, "looped prefill must equal the unrolled reference");
+        for tok in [3u32, 7, 8, 4] {
+            let ra = a.decode_step(0, tok).unwrap();
+            let rb = unrolled.decode_step(0, tok).unwrap();
+            assert_eq!(ra, rb, "looped decode must match after {tok}");
+        }
+        // The looped model ran 3 virtual cache planes, exactly like the
+        // unrolled reference's 3 stored layers.
+        assert_eq!(a.self_caches.len(), 3);
+        assert_eq!(a.self_caches.len(), unrolled.self_caches.len());
+    }
+
+    /// Input injection (the fidelity flag) changes the pass-2 forward
+    /// and stays deterministic.
+    #[test]
+    fn input_injection_changes_the_forward_deterministically() {
+        use crate::config::LoopSpec;
+        let mk = |inj: bool| {
+            let cfg = ModelConfig {
+                loop_spec: LoopSpec {
+                    loop_pre: 1,
+                    loop_core: 1,
+                    loop_k: 2,
+                    input_injection: inj,
+                },
+                ..ModelConfig::v41_tiny()
+            };
+            let mut m = DeepSeekModel::random_init(&cfg, 55).unwrap();
+            let l = m.prefill(0, &[1, 2, 3]).unwrap();
+            let r = m.decode_step(0, 4).unwrap();
+            (l, r)
+        };
+        let (l0, r0) = mk(false);
+        let (l1, r1) = mk(true);
+        assert_ne!(l0, l1, "injection runs on every forward (prefill included)");
+        assert_ne!(r0, r1, "injection must change the decode forward");
+        // Determinism: the same flag twice is bit-identical.
+        let (la, ra) = mk(true);
+        let (lb, rb) = mk(true);
+        assert_eq!((la, ra), (lb, rb));
     }
 
     #[test]

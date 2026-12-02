@@ -47,6 +47,86 @@ pub const MAX_POSITIONS: usize = 1 << 20;
 /// Upper bound on any attention window field.
 pub const MAX_WINDOW: usize = 1 << 16;
 
+/// Loop topology of the self-decoder stack (L1, the looped-transformer
+/// family: GLM-5.4, Inkling 2 Mini, SenseNova Loop-9B — a fixed pre
+/// stack, a core block re-executed `loop_k` times on shared weight
+/// views, a fixed post stack; vLLM shipped day-0 support for exactly
+/// this shape).
+///
+/// The stored weights stay `n_self_layers` deep: the *virtual* layer
+/// sequence the model executes is
+/// `[0, loop_pre) + loop_k x [loop_pre, loop_pre + loop_core) +
+/// [loop_pre + loop_core, n_self_layers)`, and every **virtual layer
+/// slot carries its own KV plane** (a distinct cache — the plane
+/// mapping of L2), so pass `p` of the core block sees exactly the cache
+/// state a distinct stored duplicate would: looped(K) is bit-identical
+/// to the unrolled reference (the golden of this lane).
+///
+/// `input_injection` is the fidelity flag: re-add the core block's
+/// entry input to each pass's output (`h <- h + h_loop_in`, the
+/// looped-transformer recurrence trick) instead of pure recurrence.
+/// Default: the plain un-looped stack (identity mapping, K = 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopSpec {
+    /// Fixed self layers before the looped core block.
+    pub loop_pre: usize,
+    /// Self layers in the looped core block (executed `loop_k` times).
+    pub loop_core: usize,
+    /// Core re-execution count K (`1` = the plain stack).
+    pub loop_k: usize,
+    /// Re-inject the core entry input at every pass boundary.
+    pub input_injection: bool,
+}
+
+impl Default for LoopSpec {
+    fn default() -> Self {
+        LoopSpec {
+            loop_pre: 0,
+            loop_core: 0,
+            loop_k: 1,
+            input_injection: false,
+        }
+    }
+}
+
+/// Hard bound on the loop re-execution count (DoS guard; the production
+/// dials observed so far are 1-4).
+pub const MAX_LOOP_K: usize = 8;
+
+impl LoopSpec {
+    /// The number of virtual self layers the model executes:
+    /// `loop_pre + loop_k * loop_core + post`.
+    pub fn n_virtual(&self, n_self_layers: usize) -> usize {
+        let post = n_self_layers - self.loop_pre - self.loop_core;
+        self.loop_pre + self.loop_k * self.loop_core + post
+    }
+
+    /// The stored (weight) layer a virtual slot executes — the shared
+    /// weight view.
+    pub fn stored_layer(&self, v: usize) -> usize {
+        if v < self.loop_pre {
+            v
+        } else if v < self.loop_pre + self.loop_k * self.loop_core {
+            self.loop_pre + (v - self.loop_pre) % self.loop_core.max(1)
+        } else {
+            v - (self.loop_k - 1) * self.loop_core
+        }
+    }
+
+    /// Whether an input-injection boundary sits between virtual layers
+    /// `v` and `v + 1` (the end of a core pass that is not the last).
+    pub fn injection_boundary(&self, v: usize) -> bool {
+        if !self.input_injection || self.loop_core == 0 || self.loop_k < 2 {
+            return false;
+        }
+        let core_end = self.loop_pre + self.loop_k * self.loop_core;
+        if v < self.loop_pre || v + 1 >= core_end {
+            return false;
+        }
+        (v + 1 - self.loop_pre) % self.loop_core == 0
+    }
+}
+
 /// Full configuration of the DeepSeek-V4.1-Flash runtime model: the YOCO
 /// layer split, MLA geometry, DSA indexer, MoE and MTP sub-configurations.
 ///
@@ -65,6 +145,9 @@ pub struct ModelConfig {
     pub n_self_layers: usize,
     /// Cross-decoder layers (cross-attn + SWA + MoE).
     pub n_cross_layers: usize,
+    /// Loop topology of the self stack (L1; default = the plain
+    /// un-looped stack).
+    pub loop_spec: LoopSpec,
     /// Attention heads per layer.
     pub n_heads: usize,
     /// Absorbed per-head attention width (latent + rope; V4.1: 512).
@@ -135,6 +218,7 @@ impl ModelConfig {
             n_layers: 4,
             n_self_layers: 2,
             n_cross_layers: 2,
+            loop_spec: LoopSpec::default(),
             n_heads: 2,
             head_dim: 512,
             q_lora_rank: 32,
@@ -513,6 +597,7 @@ impl ModelConfig {
             }
         };
 
+        let loop_spec = Self::parse_loop(json, n_self_layers)?;
         let dsa = Self::parse_dsa(json, hidden_size)?;
         let moe = Self::parse_moe(json, hidden_size)?;
 
@@ -534,6 +619,7 @@ impl ModelConfig {
             swa_window,
             cross_attn_window,
             tie_word_embeddings,
+            loop_spec,
             cache,
             dsa,
             moe,
@@ -545,6 +631,43 @@ impl ModelConfig {
                 draft_len: 5,
             },
         })
+    }
+
+    /// Loop-topology section (L1): flat `loop_pre`/`loop_core`/`loop_k`/
+    /// `loop_input_injection` keys (defaults = the plain un-looped
+    /// stack); validated against the self-layer count.
+    fn parse_loop(json: &Json, n_self_layers: usize) -> Result<LoopSpec> {
+        let mut ls = LoopSpec::default();
+        if let Some(v) = json.u64_field("loop_pre") {
+            ls.loop_pre = usize::try_from(v)
+                .map_err(|_| Error::Checkpoint("loop_pre overflows usize".into()))?;
+        }
+        if let Some(v) = json.u64_field("loop_core") {
+            ls.loop_core = usize::try_from(v)
+                .map_err(|_| Error::Checkpoint("loop_core overflows usize".into()))?;
+        }
+        if let Some(v) = json.u64_field("loop_k") {
+            ls.loop_k = usize::try_from(v)
+                .map_err(|_| Error::Checkpoint("loop_k overflows usize".into()))?;
+        }
+        if let Some(raw) = json.get("loop_input_injection").and_then(|v| v.as_bool()) {
+            ls.input_injection = raw;
+        }
+        ensure!(
+            ls.loop_pre + ls.loop_core <= n_self_layers,
+            InvalidArgument,
+            "loop topology (pre {} + core {}) exceeds the self stack ({})",
+            ls.loop_pre,
+            ls.loop_core,
+            n_self_layers
+        );
+        ensure!(
+            (1..=MAX_LOOP_K).contains(&ls.loop_k),
+            OutOfRange,
+            "loop_k must be in [1, {MAX_LOOP_K}] (got {})",
+            ls.loop_k
+        );
+        Ok(ls)
     }
 
     /// DSA lightning-indexer section: nested `dsa`/`indexer` object with
@@ -874,5 +997,44 @@ mod tests {
         cfg.n_self_layers = 2;
         cfg.n_cross_layers = 0;
         cfg.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+
+    #[test]
+    fn parse_loop_defaults_and_rejections() {
+        // Defaults: the plain un-looped stack.
+        let json = Json::parse("{}").unwrap();
+        assert_eq!(
+            ModelConfig::parse_loop(&json, 4).unwrap(),
+            LoopSpec::default()
+        );
+        // The loop fields parse.
+        let json = Json::parse(
+            r#"{"loop_pre": 1, "loop_core": 2, "loop_k": 3, "loop_input_injection": true}"#,
+        )
+        .unwrap();
+        let ls = ModelConfig::parse_loop(&json, 4).unwrap();
+        assert_eq!(
+            ls,
+            LoopSpec {
+                loop_pre: 1,
+                loop_core: 2,
+                loop_k: 3,
+                input_injection: true,
+            }
+        );
+        assert_eq!(ls.n_virtual(4), 1 + 3 * 2 + 1);
+        // pre + core beyond the self stack: rejected.
+        let json = Json::parse(r#"{"loop_pre": 2, "loop_core": 3}"#).unwrap();
+        assert!(ModelConfig::parse_loop(&json, 4).is_err());
+        // K bounds.
+        let json = Json::parse(r#"{"loop_k": 0}"#).unwrap();
+        assert!(ModelConfig::parse_loop(&json, 4).is_err());
+        let json = Json::parse(&format!(r#"{{"loop_k": {}}}"#, MAX_LOOP_K + 1)).unwrap();
+        assert!(ModelConfig::parse_loop(&json, 4).is_err());
     }
 }
