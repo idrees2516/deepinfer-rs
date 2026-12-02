@@ -43,6 +43,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod dists;
 pub mod dtype;
 pub mod env;
 pub mod error;
