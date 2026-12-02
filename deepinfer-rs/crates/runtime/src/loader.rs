@@ -412,8 +412,77 @@ pub(crate) fn load_weights(cp: &CheckpointDir, cfg: &ModelConfig) -> Result<Mode
         None
     };
 
+    // ---- DFlash block drafter (optional module: probed via fc) ----
+    let bd_prefixes: Vec<String> = mtp_prefixes
+        .iter()
+        .map(|p| format!("{p}block_drafter."))
+        .collect();
+    let bd_probe: Vec<String> = bd_prefixes
+        .iter()
+        .map(|p| format!("{p}fc.weight"))
+        .collect();
+    let block_plan = if r.opt(&bd_probe).is_some() {
+        let mut names = Vec::new();
+        for suffix in ["fc.weight", "hidden_norm.weight", "norm.weight"] {
+            let cands: Vec<String> = bd_prefixes.iter().map(|p| format!("{p}{suffix}")).collect();
+            let n = r.pick(&cands, &format!("DFlash drafter {suffix}"));
+            names.push(n);
+        }
+        let mut layers: Vec<Vec<Option<String>>> = Vec::new();
+        for j in 0..deepinfer_mtp::MAX_DRAFT_LAYERS {
+            let probe: Vec<String> = bd_prefixes
+                .iter()
+                .map(|p| format!("{p}layers.{j}.attn_norm.weight"))
+                .collect();
+            if r.opt(&probe).is_none() {
+                break;
+            }
+            let mut ln = Vec::new();
+            for suffix in [
+                "attn_norm.weight",
+                "q_norm.weight",
+                "k_norm.weight",
+                "wq.weight",
+                "wk.weight",
+                "wv.weight",
+                "wo.weight",
+                "mlp_norm.weight",
+                "w_gate_up.weight",
+                "w_down.weight",
+            ] {
+                let cands: Vec<String> = bd_prefixes
+                    .iter()
+                    .map(|p| format!("{p}layers.{j}.{suffix}"))
+                    .collect();
+                let n = r.pick(&cands, &format!("DFlash drafter layer {j} {suffix}"));
+                ln.push(n);
+            }
+            layers.push(ln);
+        }
+        // The head is optional: absent means tied to the target head
+        // (the reference always uses `_output_head(target)`).
+        let head_cands: Vec<String> = bd_prefixes
+            .iter()
+            .map(|p| format!("{p}head.weight"))
+            .collect();
+        let head = r.opt(&head_cands);
+        Some((names, layers, head))
+    } else {
+        None
+    };
+
     // ---- fail fast on missing required tensors ----
     r.finish()?;
+    let block_plan = block_plan
+        .map(|(names, layers, head)| {
+            if layers.is_empty() {
+                return Err(Error::Checkpoint(
+                    "DFlash drafter carries fc but no layers.{j} tensors".to_string(),
+                ));
+            }
+            Ok((names, layers, head))
+        })
+        .transpose()?;
 
     // ---- materialize ----
     let embed = tensor_f32(cp, &embed_name, cfg.vocab_size * h, "embedding")?;
@@ -615,6 +684,74 @@ pub(crate) fn load_weights(cp: &CheckpointDir, cfg: &ModelConfig) -> Result<Mode
         None => None,
     };
 
+    // DFlash block drafter: the `fc` input width must be exactly one
+    // hidden width — the serve path conditions on the single-layer
+    // anchor feature (multi-layer context features are the offline
+    // path; see `deepinfer_mtp::block`).
+    let block_drafter = match &block_plan {
+        Some((names, layer_names, head)) => {
+            let h = cfg.hidden_size;
+            let gi = h; // block intermediate == hidden (reference layout)
+            let layers = layer_names
+                .iter()
+                .map(|ln| {
+                    Ok(deepinfer_mtp::BlockLayerWeights {
+                        attn_norm: tensor_f32(
+                            cp,
+                            ln[0].as_ref().unwrap(),
+                            h,
+                            "DFlash layer attn_norm",
+                        )?,
+                        q_norm: tensor_f32(cp, ln[1].as_ref().unwrap(), h, "DFlash layer q_norm")?,
+                        k_norm: tensor_f32(cp, ln[2].as_ref().unwrap(), h, "DFlash layer k_norm")?,
+                        wq: tensor_f32(cp, ln[3].as_ref().unwrap(), h * h, "DFlash layer wq")?,
+                        wk: tensor_f32(cp, ln[4].as_ref().unwrap(), h * h, "DFlash layer wk")?,
+                        wv: tensor_f32(cp, ln[5].as_ref().unwrap(), h * h, "DFlash layer wv")?,
+                        wo: tensor_f32(cp, ln[6].as_ref().unwrap(), h * h, "DFlash layer wo")?,
+                        mlp_norm: tensor_f32(
+                            cp,
+                            ln[7].as_ref().unwrap(),
+                            h,
+                            "DFlash layer mlp_norm",
+                        )?,
+                        w_gate_up: tensor_f32(
+                            cp,
+                            ln[8].as_ref().unwrap(),
+                            2 * gi * h,
+                            "DFlash layer w_gate_up",
+                        )?,
+                        w_down: tensor_f32(
+                            cp,
+                            ln[9].as_ref().unwrap(),
+                            h * gi,
+                            "DFlash layer w_down",
+                        )?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let head = match head {
+                Some(n) => tensor_f32(cp, n, cfg.vocab_size * h, "DFlash head")?,
+                // Tied to the target head (the reference's
+                // `_output_head(target)`).
+                None => lm_head.clone(),
+            };
+            let weights = deepinfer_mtp::BlockDrafterWeights {
+                fc: tensor_f32(cp, names[0].as_ref().unwrap(), h * h, "DFlash fc")?,
+                hidden_norm: tensor_f32(cp, names[1].as_ref().unwrap(), h, "DFlash hidden_norm")?,
+                layers,
+                norm: tensor_f32(cp, names[2].as_ref().unwrap(), h, "DFlash norm")?,
+                head,
+            };
+            Some(deepinfer_mtp::BlockDrafter::from_weights(
+                weights,
+                deepinfer_mtp::BlockKnobs::default(),
+                cfg.hidden_size,
+                cfg.vocab_size,
+            )?)
+        }
+        None => None,
+    };
+
     Ok(ModelWeights {
         embed,
         final_norm,
@@ -622,6 +759,7 @@ pub(crate) fn load_weights(cp: &CheckpointDir, cfg: &ModelConfig) -> Result<Mode
         self_layers,
         cross_layers,
         mtp,
+        block_drafter,
         rope,
     })
 }
@@ -790,6 +928,29 @@ mod tests {
             ));
             t.push((format!("{p}block.w_down.weight"), mtp.block.w_down.clone()));
         }
+        if let Some(bd) = &m.weights.block_drafter {
+            let p = "mtp.block_drafter.";
+            t.push((format!("{p}fc.weight"), bd.weights.fc.clone()));
+            t.push((
+                format!("{p}hidden_norm.weight"),
+                bd.weights.hidden_norm.clone(),
+            ));
+            for (j, l) in bd.weights.layers.iter().enumerate() {
+                let lp = format!("{p}layers.{j}.");
+                t.push((format!("{lp}attn_norm.weight"), l.attn_norm.clone()));
+                t.push((format!("{lp}q_norm.weight"), l.q_norm.clone()));
+                t.push((format!("{lp}k_norm.weight"), l.k_norm.clone()));
+                t.push((format!("{lp}wq.weight"), l.wq.clone()));
+                t.push((format!("{lp}wk.weight"), l.wk.clone()));
+                t.push((format!("{lp}wv.weight"), l.wv.clone()));
+                t.push((format!("{lp}wo.weight"), l.wo.clone()));
+                t.push((format!("{lp}mlp_norm.weight"), l.mlp_norm.clone()));
+                t.push((format!("{lp}w_gate_up.weight"), l.w_gate_up.clone()));
+                t.push((format!("{lp}w_down.weight"), l.w_down.clone()));
+            }
+            t.push((format!("{p}norm.weight"), bd.weights.norm.clone()));
+            t.push((format!("{p}head.weight"), bd.weights.head.clone()));
+        }
         t
     }
 
@@ -872,6 +1033,102 @@ mod tests {
         let b = loaded.prefill(1, &[1, 2, 3]).unwrap();
         assert_eq!(a, b);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Random DFlash drafter for the tiny config (hidden 64, vocab 256 —
+    /// even hidden, so rope spans the single-head width).
+    fn tiny_block_drafter() -> deepinfer_mtp::BlockDrafter {
+        let cfg = deepinfer_mtp::BlockDrafterConfig {
+            hidden: 64,
+            vocab: 256,
+            draft_layers: 2,
+            context_layers: 1,
+        };
+        let mut rng = deepinfer_core::rng::Philox::new(0xDF1A5, 1);
+        deepinfer_mtp::BlockDrafter::from_config(
+            &cfg,
+            deepinfer_mtp::BlockKnobs::default(),
+            &mut rng,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn load_checkpoint_block_drafter_round_trip() {
+        let cfg = ModelConfig::v41_tiny();
+        let mut model = DeepSeekModel::random_init(&cfg, 1234).unwrap();
+        model.set_block_drafter(tiny_block_drafter());
+        let dir = temp_dir("block_rt");
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &checkpoint_tensors(&model, false),
+        )
+        .unwrap();
+        write_config_json(&dir, &cfg);
+        let mut loaded = DeepSeekModel::load_checkpoint(&dir, &cfg).unwrap();
+        assert!(loaded.has_block_drafter());
+
+        // Same weights + same anchor hidden state -> bit-identical blocks.
+        let hidden: Vec<f32> = (0..cfg.hidden_size)
+            .map(|i| (i as f32) * 0.03 - 0.5)
+            .collect();
+        let a = model.draft_block(3, &hidden, 6).unwrap();
+        let b = loaded.draft_block(3, &hidden, 6).unwrap();
+        assert_eq!(a.len(), 6);
+        assert_eq!(b.len(), 6);
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.token, y.token);
+            assert_eq!(x.confidence, y.confidence);
+            assert_eq!(x.logits, y.logits);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_checkpoint_block_drafter_head_tied_to_lm_head() {
+        let cfg = ModelConfig::v41_tiny();
+        let mut model = DeepSeekModel::random_init(&cfg, 7).unwrap();
+        model.set_block_drafter(tiny_block_drafter());
+        let dir = temp_dir("block_tied");
+        // Strip the drafter head: the loader must tie it to the target's
+        // lm_head (the reference's `_output_head(target)`).
+        let tensors: Vec<(String, Vec<f32>)> = checkpoint_tensors(&model, false)
+            .into_iter()
+            .filter(|(n, _)| n != "mtp.block_drafter.head.weight")
+            .collect();
+        write_safetensors(&dir.join("model.safetensors"), &tensors).unwrap();
+        write_config_json(&dir, &cfg);
+        let mut loaded = DeepSeekModel::load_checkpoint(&dir, &cfg).unwrap();
+        assert!(loaded.has_block_drafter());
+        let d = loaded
+            .draft_block(1, &vec![0.1f32; cfg.hidden_size], 2)
+            .unwrap();
+        assert_eq!(d.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_checkpoint_without_block_drafter_keeps_chain_only() {
+        let cfg = ModelConfig::v41_tiny();
+        let mut model = DeepSeekModel::random_init(&cfg, 5).unwrap();
+        model.set_block_drafter(tiny_block_drafter());
+        let dir = temp_dir("no_block");
+        let tensors: Vec<(String, Vec<f32>)> = checkpoint_tensors(&model, false)
+            .into_iter()
+            .filter(|(n, _)| !n.starts_with("mtp.block_drafter."))
+            .collect();
+        write_safetensors(&dir.join("model.safetensors"), &tensors).unwrap();
+        let loaded = DeepSeekModel::load_checkpoint(&dir, &cfg).unwrap();
+        assert!(!loaded.has_block_drafter());
+        assert!(loaded.has_mtp());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_block_without_drafter_errors() {
+        let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 3).unwrap();
+        assert!(!model.has_block_drafter());
+        assert!(model.draft_block(0, &vec![0.0f32; 64], 4).is_err());
     }
 
     #[test]

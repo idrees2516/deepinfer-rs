@@ -24,8 +24,33 @@ impl TestServer {
         Self::start_with(|cfg| cfg)
     }
 
-    fn start_with(mutate: impl FnOnce(ServerConfig) -> ServerConfig) -> TestServer {
-        let model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
+    /// [`TestServer::start_with`] with a DFlash block drafter attached
+    /// to the tiny model (D1: `spec_drafter = block` exercises the
+    /// parallel drafting path).
+    fn start_block(mutate: impl FnOnce(ServerConfig) -> ServerConfig) -> TestServer {
+        let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
+        let drafter_cfg = deepinfer_mtp::BlockDrafterConfig {
+            hidden: 64,
+            vocab: 256,
+            draft_layers: 2,
+            context_layers: 1,
+        };
+        let mut rng = deepinfer_core::rng::Philox::new(0xDF1A5, 1);
+        model.set_block_drafter(
+            deepinfer_mtp::BlockDrafter::from_config(
+                &drafter_cfg,
+                deepinfer_mtp::BlockKnobs::default(),
+                &mut rng,
+            )
+            .unwrap(),
+        );
+        Self::start_with_model(model, mutate)
+    }
+
+    fn start_with_model(
+        model: DeepSeekModel,
+        mutate: impl FnOnce(ServerConfig) -> ServerConfig,
+    ) -> TestServer {
         let tok: Box<dyn Tokenizer> = Box::new(ByteTokenizer::new(0).unwrap());
         let eos = 0u32;
         let vocab_bytes = DeepSeekModel::vocab_bytes_from_tokenizer(tok.as_ref(), eos).unwrap();
@@ -55,6 +80,11 @@ impl TestServer {
             server: Some(server),
             port,
         }
+    }
+
+    fn start_with(mutate: impl FnOnce(ServerConfig) -> ServerConfig) -> TestServer {
+        let model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
+        Self::start_with_model(model, mutate)
     }
 
     fn connect(&self) -> TcpStream {
@@ -309,6 +339,103 @@ fn chat_completion_matches_offline_generate() {
     let expected_bytes: Vec<u8> = out[0].tokens.iter().map(|&t| t as u8).collect();
     let expected = String::from_utf8_lossy(&expected_bytes).into_owned();
     assert_eq!(content, expected, "server output must equal generate()");
+    ts.stop();
+}
+
+#[test]
+fn chat_completion_with_block_drafter_matches_offline_generate() {
+    // D1 (DFlash): the parallel block drafter through the same HTTP
+    // stack — `spec_drafter = block` on a model that carries the
+    // drafter. The greedy parity oracle: streamed content must equal
+    // the offline plain `generate` (the verification path is shared
+    // with the chain drafter, so block drafting cannot change the
+    // output, only the round shape).
+    let mut ts = TestServer::start_block(|cfg| ServerConfig {
+        spec_draft_len: 4,
+        spec_drafter: deepinfer_server::config::SpecDrafterChoice::Block,
+        ..cfg
+    });
+    let body = r#"{
+        "messages": [{"role": "user", "content": "xy"}],
+        "temperature": 0.0,
+        "max_tokens": 10
+    }"#;
+    let (code, resp) = post_json(&ts, "/v1/chat/completions", body);
+    assert_eq!(code, 200, "{resp}");
+    let json = deepinfer_core::json::Json::parse(&resp).unwrap();
+    let spec_content = json
+        .get("choices")
+        .and_then(|c| c.as_arr())
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .expect("content")
+        .to_string();
+
+    // Offline: same model + same prompt through the template.
+    let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
+    let drafter_cfg = deepinfer_mtp::BlockDrafterConfig {
+        hidden: 64,
+        vocab: 256,
+        draft_layers: 2,
+        context_layers: 1,
+    };
+    let mut rng = deepinfer_core::rng::Philox::new(0xDF1A5, 1);
+    model.set_block_drafter(
+        deepinfer_mtp::BlockDrafter::from_config(
+            &drafter_cfg,
+            deepinfer_mtp::BlockKnobs::default(),
+            &mut rng,
+        )
+        .unwrap(),
+    );
+    let messages = vec![deepinfer_server::chat::ChatMessage {
+        role: "user".to_string(),
+        content: "xy".to_string(),
+    }];
+    let prompt_text = deepinfer_server::chat::render_chat_template(&messages, true);
+    let tok = ByteTokenizer::new(0).unwrap();
+    let prompt = tok.encode(&prompt_text).unwrap();
+    let env = deepinfer_core::env::Env::default();
+    let out = deepinfer_runtime::generate(
+        &mut model,
+        vec![deepinfer_runtime::GenerateRequest {
+            prompt,
+            params: deepinfer_sampler::SamplingParams {
+                temperature: 0.0,
+                max_tokens: 10,
+                ..Default::default()
+            },
+        }],
+        0,
+        &env,
+    )
+    .unwrap();
+    let expected_bytes: Vec<u8> = out[0].tokens.iter().map(|&t| t as u8).collect();
+    let expected = String::from_utf8_lossy(&expected_bytes).into_owned();
+    assert_eq!(
+        spec_content, expected,
+        "block-drafter serving output must equal generate()"
+    );
+
+    // The block telemetry is exposed on /metrics next to the MTP stats.
+    let mut stream = ts.connect();
+    let raw = "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut text = String::new();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.read_to_string(&mut text);
+    assert!(
+        text.contains("deepinfer_spec_block_rounds_total"),
+        "block round series present"
+    );
+    assert!(
+        text.contains("deepinfer_spec_block_mean_acceptance"),
+        "block acceptance-length gauge present"
+    );
     ts.stop();
 }
 

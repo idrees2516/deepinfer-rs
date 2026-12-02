@@ -297,7 +297,7 @@ pub(crate) fn clamped_dims(cfg: &MtpConfig) -> (usize, usize) {
 
 /// Row-major matrix–vector product: `out[r] = Σ_j w[r * cols + j] · x[j]`
 /// with sequential `f32` accumulation (fixed order ⇒ deterministic).
-fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
+pub(crate) fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
     ensure!(
         (w.len() as u64) == rows as u64 * cols as u64,
         DimensionMismatch,

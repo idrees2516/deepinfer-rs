@@ -42,6 +42,7 @@
 use deepinfer_core::mask::TokenMask;
 use deepinfer_core::math::softmax_inplace;
 use deepinfer_grammar::{Grammar, TokenMaskComputer};
+use deepinfer_mtp::DraftToken;
 
 /// The speculative anchor of one request: the last committed token with
 /// the target's next-token logits and residual hidden state at that
@@ -56,6 +57,67 @@ pub(crate) struct SpecAnchor {
     pub logits: Vec<f32>,
     /// Residual hidden state at `tok` — the MTP draft input.
     pub hidden: Vec<f32>,
+}
+
+/// Admits one raw draft `d` into the chain under the active grammar /
+/// vocabulary cap — the shared pick walk of the DSpark chain and DFlash
+/// block drafters: grammar-masked argmax with DFA state advance (the
+/// re-picked token is what the next chain draft conditions on), the
+/// cap-masked argmax under byte-mode capping, or the raw pick. Returns
+/// `None` when drafting must stop: dead-end grammar state, empty mask,
+/// or a DFA that cannot advance (that draft stays in the chain so masked
+/// verification rejects it).
+pub(crate) fn admit_draft(
+    d: DraftToken,
+    grammar: Option<(&Grammar, &mut TokenMaskComputer)>,
+    states: &mut Vec<u32>,
+    cap: Option<&TokenMask>,
+    eos: u32,
+    drafts: &mut Vec<DraftToken>,
+) -> Option<u32> {
+    if let Some((g, m)) = grammar {
+        let mk = state_mask(m, g, *states.last().expect("non-empty"), eos);
+        if !mk.any() {
+            // Dead-end state: stop drafting; if everything so far is
+            // accepted, the round finishes Dead below.
+            return None;
+        }
+        let (tok, conf) = masked_pick(&d.logits, &mk)?;
+        match m.advance_token(g, *states.last().expect("non-empty"), tok) {
+            Some(s) => states.push(s),
+            None => {
+                // Defensive: the mask allowed the token but the DFA
+                // cannot advance — leave the draft in the chain; masked
+                // verification rejects it.
+                drafts.push(DraftToken {
+                    token: tok,
+                    confidence: conf,
+                    logits: d.logits,
+                });
+                return None;
+            }
+        }
+        drafts.push(DraftToken {
+            token: tok,
+            confidence: conf,
+            logits: d.logits,
+        });
+        Some(tok)
+    } else if let Some(cm) = cap {
+        // No grammar, but byte-mode capping: the draft pick must stay
+        // inside the tokenizer's vocabulary.
+        let (tok, conf) = masked_pick(&d.logits, cm)?;
+        drafts.push(DraftToken {
+            token: tok,
+            confidence: conf,
+            logits: d.logits,
+        });
+        Some(tok)
+    } else {
+        let tok = d.token;
+        drafts.push(d);
+        Some(tok)
+    }
 }
 
 /// Grammar mask at `state`, with the EOS-clearing rule the plain sampler

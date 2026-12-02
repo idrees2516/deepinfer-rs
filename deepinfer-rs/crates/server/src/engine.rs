@@ -175,6 +175,21 @@ pub trait TokenEngine: Send {
     fn draft_step_fused(&mut self, last_token: u32, hidden: &[f32]) -> Result<DraftToken> {
         self.draft_step(last_token, hidden)
     }
+    /// Whether the engine carries a DFlash block-diffusion drafter (the
+    /// parallel drafting head of `spec_drafter = block`; see
+    /// [`ServeTuning::spec_drafter`]).
+    fn supports_block_draft(&self) -> bool {
+        false
+    }
+    /// DFlash parallel draft block: proposes `k` tokens after
+    /// `(anchor, hidden)` in one forward pass. Only called when
+    /// [`TokenEngine::supports_block_draft`] is `true`; the returned
+    /// [`DraftToken`]s verify through the same path as the chain.
+    fn draft_block(&mut self, _anchor: u32, _hidden: &[f32], _k: usize) -> Result<Vec<DraftToken>> {
+        Err(Error::invalid(
+            "this engine cannot draft blocks (no DFlash drafter)",
+        ))
+    }
     /// Speculative verification: runs the whole draft chain through the
     /// target, returning one logit row per position — row `j` is the
     /// distribution over the token after `tokens[j]`.
@@ -338,6 +353,12 @@ impl TokenEngine for CpuTokenEngine {
     }
     fn draft_step(&mut self, last_token: u32, hidden: &[f32]) -> Result<DraftToken> {
         self.model.draft_step(last_token, hidden)
+    }
+    fn supports_block_draft(&self) -> bool {
+        self.model.has_block_drafter()
+    }
+    fn draft_block(&mut self, anchor: u32, hidden: &[f32], k: usize) -> Result<Vec<DraftToken>> {
+        self.model.draft_block(anchor, hidden, k)
     }
     fn verify(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         self.model.verify_tokens(seq, tokens)
@@ -814,6 +835,32 @@ impl ServingHandle {
     }
 }
 
+/// The speculative-decoding drafter (see [`ServeTuning::spec_drafter`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpecDrafter {
+    /// The DSpark sequential MTP (NEXTN) chain drafter (the default;
+    /// the only drafter of every checkpoint before DFlash).
+    #[default]
+    Chain,
+    /// The DFlash block-diffusion drafter: the whole draft block in
+    /// one parallel forward, verified through the same acceptance
+    /// path (identical greedy parity; the block head must be present —
+    /// engines without it keep the chain drafter).
+    Block,
+}
+
+impl SpecDrafter {
+    /// Parses the `DEEPINFER_SERVER_SPEC_DRAFTER` value
+    /// (`"chain"`/`"block"`, case-insensitive).
+    pub fn parse(raw: &str) -> Option<SpecDrafter> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chain" => Some(SpecDrafter::Chain),
+            "block" => Some(SpecDrafter::Block),
+            _ => None,
+        }
+    }
+}
+
 /// Engine-level serving tunables (see [`start`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServeTuning {
@@ -832,6 +879,10 @@ pub struct ServeTuning {
     /// it is smaller than the model's (byte-mode serving on a full
     /// checkpoint); 0 = uncapped.
     pub sample_vocab_cap: usize,
+    /// The speculative drafter: `chain` (DSpark MTP) or `block`
+    /// (DFlash parallel drafting; falls back to the chain when the
+    /// engine carries no block drafter).
+    pub spec_drafter: SpecDrafter,
     /// DSpark greedy-draft mode (SGLang's `SGLANG_DSPARK_USE_GREEDY`):
     /// verification always applies the argmax one-hot rule — even for
     /// stochastic requests — so the draft chain's argmax proposals are
@@ -847,6 +898,7 @@ impl ServeTuning {
         spec_adaptive: false,
         prefix_cache_tokens: 0,
         sample_vocab_cap: 0,
+        spec_drafter: SpecDrafter::Chain,
         spec_greedy: false,
     };
 
@@ -858,6 +910,7 @@ impl ServeTuning {
             spec_adaptive: depth > 0,
             prefix_cache_tokens: 0,
             sample_vocab_cap: 0,
+            spec_drafter: SpecDrafter::Chain,
             spec_greedy: false,
         }
     }
@@ -965,6 +1018,12 @@ fn start_impl<E: TokenEngine + 'static>(
             .as_deref()
             .and_then(deepinfer_core::env::parse_bool)
             .unwrap_or(false);
+    // D1 (DFlash): the block drafter selection is env-overridable on
+    // top of the tuning knob, like the greedy-draft mode above.
+    let spec_drafter = match std::env::var("DEEPINFER_SERVER_SPEC_DRAFTER") {
+        Ok(raw) => SpecDrafter::parse(&raw).unwrap_or(tuning.spec_drafter),
+        Err(_) => tuning.spec_drafter,
+    };
     let mut engine = engine;
     engine.prepare(sched_cfg.max_running_requests)?;
     let (cmd_tx, cmd_rx) = channel::<Command>();
@@ -990,6 +1049,7 @@ fn start_impl<E: TokenEngine + 'static>(
                 eos_id,
                 spec_len,
                 spec_adaptive,
+                spec_drafter,
                 spec_greedy,
                 vocab_cap,
                 engine_index,
@@ -1032,6 +1092,7 @@ fn engine_thread<E: TokenEngine>(
     eos_id: u32,
     spec_len: usize,
     spec_adaptive: bool,
+    spec_drafter: SpecDrafter,
     spec_greedy: bool,
     vocab_cap: usize,
     index: Arc<Mutex<PrefixIndex>>,
@@ -1042,6 +1103,7 @@ fn engine_thread<E: TokenEngine>(
         ctxs: HashMap::new(),
         spec_len,
         spec_adaptive,
+        spec_drafter,
         spec_greedy,
         vocab_cap,
         index,
@@ -1097,6 +1159,8 @@ struct EngineState<E: TokenEngine> {
     spec_adaptive: bool,
     /// DSpark greedy-draft mode (see [`ServeTuning::spec_greedy`]).
     spec_greedy: bool,
+    /// The speculative drafter selection (see [`ServeTuning::spec_drafter`]).
+    spec_drafter: SpecDrafter,
     /// Hard cap on sampled token ids (byte-mode serving); 0 = off.
     vocab_cap: usize,
     /// The shared prefix index (insert/restore side).
@@ -2068,70 +2132,68 @@ impl<E: TokenEngine> EngineState<E> {
             }
         }
 
-        // 2. Draft chain (grammar-masked argmax when a grammar is set).
-        //    The fused device path (P0-3) skips the [vocab] draft logits
-        //    whenever no mask needs them.
+        // 2. Draft the round's tokens: the DFlash parallel block (one
+        //    forward for every position; D1) or the DSpark sequential
+        //    chain (confidence-scheduled), then the shared grammar/cap
+        //    pick walk (`admit_draft`). The fused device path (P0-3)
+        //    skips the [vocab] draft logits whenever no mask needs
+        //    them.
         let use_fused = ctx.grammar.is_none() && cap_mask.is_none();
+        let block_mode = self.spec_drafter == SpecDrafter::Block && engine.supports_block_draft();
         let mut drafts: Vec<DraftToken> = Vec::new();
         let mut states: Vec<u32> = vec![ctx.gstate];
         let mut last = anchor.tok;
-        while drafts.len() < k && dspark.should_verify(&drafts) == Decision::ContinueDraft {
-            let d = match if use_fused {
-                engine.draft_step_fused(last, &anchor.hidden)
-            } else {
-                engine.draft_step(last, &anchor.hidden)
-            } {
-                Ok(d) => d,
+        if block_mode {
+            // DFlash drafts the full block every round (no confidence
+            // scheduling — that is the parallel-drafting contract); the
+            // block is `k` tokens after the anchor.
+            let raw = match engine.draft_block(anchor.tok, &anchor.hidden, k) {
+                Ok(raw) => raw,
                 Err(e) => {
                     out.push((id, TokOut::Err(format!("draft failed: {e}"))));
                     return Ok(());
                 }
             };
-            if let (Some(g), Some(m)) = (&ctx.grammar, &mut ctx.masker) {
-                let mk = crate::spec::state_mask(m, g, *states.last().expect("non-empty"), eos);
-                if !mk.any() {
-                    // Dead-end state: stop drafting; if everything so far
-                    // is accepted, the round finishes Dead below.
+            for d in raw {
+                let grammar = ctx.grammar.as_ref().zip(ctx.masker.as_mut());
+                if crate::spec::admit_draft(
+                    d,
+                    grammar,
+                    &mut states,
+                    cap_mask.as_ref(),
+                    eos,
+                    &mut drafts,
+                )
+                .is_none()
+                {
                     break;
                 }
-                let Some((tok, conf)) = crate::spec::masked_pick(&d.logits, &mk) else {
-                    break;
-                };
-                match m.advance_token(g, *states.last().expect("non-empty"), tok) {
-                    Some(s) => states.push(s),
-                    None => {
-                        // Defensive: the mask allowed the token but the
-                        // DFA cannot advance — leave the draft in the
-                        // chain; masked verification rejects it.
-                        drafts.push(DraftToken {
-                            token: tok,
-                            confidence: conf,
-                            logits: d.logits,
-                        });
-                        break;
+            }
+        } else {
+            while drafts.len() < k && dspark.should_verify(&drafts) == Decision::ContinueDraft {
+                let d = match if use_fused {
+                    engine.draft_step_fused(last, &anchor.hidden)
+                } else {
+                    engine.draft_step(last, &anchor.hidden)
+                } {
+                    Ok(d) => d,
+                    Err(e) => {
+                        out.push((id, TokOut::Err(format!("draft failed: {e}"))));
+                        return Ok(());
                     }
-                }
-                last = tok;
-                drafts.push(DraftToken {
-                    token: tok,
-                    confidence: conf,
-                    logits: d.logits,
-                });
-            } else if let Some(cm) = &cap_mask {
-                // No grammar, but byte-mode capping: the draft pick must
-                // stay inside the tokenizer's vocabulary.
-                let Some((tok, conf)) = crate::spec::masked_pick(&d.logits, cm) else {
-                    break;
                 };
-                last = tok;
-                drafts.push(DraftToken {
-                    token: tok,
-                    confidence: conf,
-                    logits: d.logits,
-                });
-            } else {
-                last = d.token;
-                drafts.push(d);
+                let grammar = ctx.grammar.as_ref().zip(ctx.masker.as_mut());
+                match crate::spec::admit_draft(
+                    d,
+                    grammar,
+                    &mut states,
+                    cap_mask.as_ref(),
+                    eos,
+                    &mut drafts,
+                ) {
+                    Some(tok) => last = tok,
+                    None => break,
+                }
             }
         }
         if drafts.is_empty() {
@@ -2383,6 +2445,10 @@ impl<E: TokenEngine> EngineState<E> {
                 metrics.spec_accepted_tokens.add(keep as u64);
                 metrics.spec_predicted_rate_units.add(predicted_units);
                 metrics.spec_predicted_steps.add(predicted_steps);
+                if block_mode {
+                    metrics.spec_block_rounds.add(1);
+                    metrics.spec_block_accept_units.add(keep as u64 + 1);
+                }
                 if d_len > keep {
                     metrics.spec_rollbacks.add(1);
                     metrics.spec_rollback_tokens.add((d_len - keep) as u64);
@@ -2496,6 +2562,12 @@ impl<E: TokenEngine> EngineState<E> {
         metrics.spec_accepted_tokens.add(keep as u64);
         metrics.spec_predicted_rate_units.add(predicted_units);
         metrics.spec_predicted_steps.add(predicted_steps);
+        if block_mode {
+            // The reference's `acceptance_lengths` list: `produced` =
+            // accepted + the bonus token, per block round.
+            metrics.spec_block_rounds.add(1);
+            metrics.spec_block_accept_units.add(keep as u64 + 1);
+        }
         if include_bonus {
             metrics.spec_bonus_tokens.add(1);
         }
@@ -3854,6 +3926,7 @@ mod tests {
                 spec_adaptive: true,
                 prefix_cache_tokens: 0,
                 sample_vocab_cap: 0,
+                spec_drafter: SpecDrafter::Chain,
                 spec_greedy: true,
             },
         )
@@ -4542,6 +4615,7 @@ mod tests {
                 spec_draft_len: 4,
                 spec_adaptive: true,
                 sample_vocab_cap: 200,
+                spec_drafter: SpecDrafter::Chain,
                 ..ServeTuning::PLAIN
             },
         )
@@ -4617,6 +4691,7 @@ mod tests {
             spec_adaptive: false,
             prefix_cache_tokens: 1 << 14,
             sample_vocab_cap: 0,
+            spec_drafter: SpecDrafter::Chain,
             spec_greedy: false,
         };
         let pp = start_pd(
@@ -4763,6 +4838,7 @@ mod tests {
             spec_adaptive: false,
             prefix_cache_tokens: 1 << 14,
             sample_vocab_cap: 0,
+            spec_drafter: SpecDrafter::Chain,
             spec_greedy: false,
         };
         let pp = start_pd(
@@ -5021,6 +5097,7 @@ mod tests {
             spec_adaptive: false,
             prefix_cache_tokens: 1 << 14,
             sample_vocab_cap: 0,
+            spec_drafter: SpecDrafter::Chain,
             spec_greedy: false,
         }
     }
@@ -5230,6 +5307,7 @@ mod tests {
             spec_adaptive: false,
             prefix_cache_tokens: 1 << 14,
             sample_vocab_cap: 0,
+            spec_drafter: SpecDrafter::Chain,
             spec_greedy: false,
         };
         // One prefill role drains both links, gated so a prefill can

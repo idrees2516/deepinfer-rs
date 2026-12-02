@@ -226,6 +226,19 @@ impl DeepSeekModel {
         self.weights.mtp.is_some()
     }
 
+    /// Whether the model carries the DFlash block-diffusion drafter
+    /// (loaded checkpoints only — see [`DeepSeekModel::set_block_drafter`]).
+    pub fn has_block_drafter(&self) -> bool {
+        self.weights.block_drafter.is_some()
+    }
+
+    /// Attaches or replaces the DFlash block-diffusion drafter. Loaded
+    /// checkpoints get theirs from [`crate::load_checkpoint`]; this is
+    /// the test/example attach path.
+    pub fn set_block_drafter(&mut self, drafter: deepinfer_mtp::BlockDrafter) {
+        self.weights.block_drafter = Some(drafter);
+    }
+
     /// Attaches a vocabulary byte table (`token id -> bytes`) used for
     /// structured-output masking. The EOS token should have empty bytes
     /// (see [`DeepSeekModel::vocab_bytes_from_tokenizer`], which arranges
@@ -407,6 +420,32 @@ impl DeepSeekModel {
             last_token,
             hidden,
         )
+    }
+
+    /// DFlash parallel draft block: proposes `k` tokens after
+    /// `(last_token, hidden)` in **one forward pass** of the
+    /// block-diffusion drafter (the noise input is the anchor embedding
+    /// followed by `k` mask embeddings, conditioned on the anchor's
+    /// target hidden state — see `deepinfer_mtp::block`). The returned
+    /// [`deepinfer_mtp::DraftToken`]s verify through exactly the same
+    /// path as the MTP chain.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the model has no drafter;
+    /// parameter/shape violations from the drafter forward.
+    pub fn draft_block(
+        &mut self,
+        anchor: u32,
+        hidden: &[f32],
+        k: usize,
+    ) -> Result<Vec<deepinfer_mtp::DraftToken>> {
+        let drafter = self
+            .weights
+            .block_drafter
+            .as_ref()
+            .ok_or_else(|| Error::invalid("draft_block: the model has no DFlash drafter"))?;
+        let ctx = [hidden];
+        drafter.draft_block(&self.weights.embed, anchor, &ctx, k)
     }
 
     /// Shared forward path: embeds `tokens`, runs the layer stack and the

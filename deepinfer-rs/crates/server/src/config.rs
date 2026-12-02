@@ -84,6 +84,37 @@ impl TesseraConfig {
     }
 }
 
+/// JSON-facing drafter choice (`"chain"`/`"block"`), mirroring
+/// [`crate::engine::SpecDrafter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpecDrafterChoice {
+    /// The DSpark chain drafter.
+    #[default]
+    Chain,
+    /// The DFlash block-diffusion drafter.
+    Block,
+}
+
+impl SpecDrafterChoice {
+    /// Parses a config value (case-insensitive).
+    pub fn parse(raw: &str) -> Option<SpecDrafterChoice> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chain" => Some(SpecDrafterChoice::Chain),
+            "block" => Some(SpecDrafterChoice::Block),
+            _ => None,
+        }
+    }
+}
+
+impl From<SpecDrafterChoice> for crate::engine::SpecDrafter {
+    fn from(c: SpecDrafterChoice) -> crate::engine::SpecDrafter {
+        match c {
+            SpecDrafterChoice::Chain => crate::engine::SpecDrafter::Chain,
+            SpecDrafterChoice::Block => crate::engine::SpecDrafter::Block,
+        }
+    }
+}
+
 /// Server-side limits and addresses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
@@ -121,6 +152,11 @@ pub struct ServerConfig {
     /// rate (the vLLM dynamic-speculative-decoding controller; see
     /// [`crate::engine::ServeTuning::spec_adaptive`]).
     pub spec_adaptive: bool,
+    /// The speculative drafter: `"chain"` (DSpark MTP, default) or
+    /// `"block"` (DFlash parallel drafting; engines without a block
+    /// drafter keep the chain — see
+    /// [`crate::engine::ServeTuning::spec_drafter`]).
+    pub spec_drafter: SpecDrafterChoice,
     /// Prefix-cache token budget (SGLang-RadixAttention-style prompt
     /// prefix reuse): the maximum number of prompt tokens covered by
     /// live snapshots; 0 disables the feature.
@@ -186,6 +222,7 @@ impl Default for ServerConfig {
             },
             spec_draft_len: 5,
             spec_adaptive: true,
+            spec_drafter: SpecDrafterChoice::default(),
             prefix_cache_tokens: 4096,
             max_prompt_tokens: 32768,
             pd_role: "monolithic".to_string(),
@@ -243,6 +280,12 @@ impl ServerConfig {
                         usize::try_from(u64_val(val, "spec_draft_len")?).map_err(bad)?
                 }
                 "spec_adaptive" => cfg.spec_adaptive = bool_val(val, "spec_adaptive")?,
+                "spec_drafter" => {
+                    let raw = str_val(val, "spec_drafter")?;
+                    cfg.spec_drafter = SpecDrafterChoice::parse(raw).ok_or_else(|| {
+                        Error::invalid("spec_drafter must be \"chain\" or \"block\"")
+                    })?
+                }
                 "prefix_cache_tokens" => {
                     cfg.prefix_cache_tokens =
                         usize::try_from(u64_val(val, "prefix_cache_tokens")?).map_err(bad)?
@@ -390,6 +433,11 @@ impl ServerConfig {
         if let Some(v) = get("DEEPINFER_SERVER_SPEC_ADAPTIVE") {
             if let Some(b) = deepinfer_core::env::parse_bool(&v) {
                 self.spec_adaptive = b;
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_SPEC_DRAFTER") {
+            if let Some(d) = SpecDrafterChoice::parse(&v) {
+                self.spec_drafter = d;
             }
         }
         if let Some(v) = get("DEEPINFER_SERVER_PREFIX_CACHE_TOKENS") {

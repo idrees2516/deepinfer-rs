@@ -20,6 +20,8 @@ use deepinfer_dsa::LightningIndexerWeights;
 use deepinfer_mla::MlaWeights;
 use deepinfer_moe::{ExpertWeights, MoeWeights};
 use deepinfer_mtp::{MtpBlockWeights, MtpWeights};
+// [`BlockDrafter`] lives in the model, not the weight set: it carries
+// its knob/rpane state beside the weights (see `model.rs`).
 
 use crate::config::ModelConfig;
 
@@ -73,6 +75,10 @@ pub(crate) struct ModelWeights {
     /// MTP (NEXTN) draft-module weights; `None` when the checkpoint has
     /// no MTP head (speculative decoding is then disabled).
     pub(crate) mtp: Option<MtpWeights>,
+    /// DFlash block-diffusion drafter (loaded checkpoints only — random
+    /// init does not synthesize one; attached by [`crate::loader`] or
+    /// [`crate::DeepSeekModel::set_block_drafter`]).
+    pub(crate) block_drafter: Option<deepinfer_mtp::BlockDrafter>,
     /// Shared RoPE table (built once from the config; cloned into each
     /// layer's `MlaWeights`).
     pub(crate) rope: Rope,
@@ -326,6 +332,7 @@ pub(crate) fn random_init(cfg: &ModelConfig, seed: u64) -> Result<ModelWeights> 
         self_layers,
         cross_layers,
         mtp: Some(mtp),
+        block_drafter: None,
         rope,
     })
 }

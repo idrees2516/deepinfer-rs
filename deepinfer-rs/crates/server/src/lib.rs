@@ -99,6 +99,7 @@ impl Server {
         let sched_cfg = cfg.scheduler;
         let spec_draft_len = cfg.spec_draft_len;
         let spec_adaptive = cfg.spec_adaptive;
+        let spec_drafter = cfg.spec_drafter.into();
         let prefix_cache_tokens = cfg.prefix_cache_tokens;
         // Byte-mode serving: when the tokenizer's vocabulary is smaller
         // than the model's, sampling is capped to it (the ids above it
@@ -120,6 +121,7 @@ impl Server {
                 engine::ServeTuning {
                     spec_draft_len,
                     spec_adaptive,
+                    spec_drafter,
                     prefix_cache_tokens,
                     sample_vocab_cap,
                     spec_greedy: false,
@@ -134,6 +136,7 @@ impl Server {
                 engine::ServeTuning {
                     spec_draft_len,
                     spec_adaptive,
+                    spec_drafter,
                     prefix_cache_tokens,
                     sample_vocab_cap,
                     spec_greedy: false,

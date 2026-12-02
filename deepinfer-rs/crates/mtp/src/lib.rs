@@ -34,12 +34,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod block;
 pub mod config;
 pub mod draft;
 pub mod varlen;
 pub mod verify;
 pub mod weights;
 
+pub use block::{
+    build_target_layer_ids, BlockDrafter, BlockDrafterConfig, BlockDrafterWeights, BlockKnobs,
+    BlockLayerWeights, MAX_BLOCK_LEN, MAX_DRAFT_LAYERS,
+};
 pub use config::MtpConfig;
 pub use draft::{DraftModel, DraftToken, NextNetDraft};
 pub use varlen::{has_draft_info, DpComm, LocalDpComm, VarlenBucket, VarlenError, VarlenPlanner};

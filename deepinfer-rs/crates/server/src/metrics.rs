@@ -133,6 +133,15 @@ pub struct Metrics {
     /// Verified draft positions the predicted rates accumulate over
     /// (serve path; see [`Metrics::spec_predicted_rate_units`]).
     pub spec_predicted_steps: Counter,
+    /// DFlash block-drafter rounds executed (serve path; counted next
+    /// to the DSpark round counters above when
+    /// `spec_drafter = block`).
+    pub spec_block_rounds: Counter,
+    /// DFlash acceptance-length accumulation: `produced` per block
+    /// round (accepted drafts + the bonus token — the reference's
+    /// `acceptance_lengths` list). Divided by
+    /// [`Metrics::spec_block_rounds`] it is the mean acceptance length.
+    pub spec_block_accept_units: Counter,
     /// Prefix-cache admissions that reused cached state.
     pub prefix_cache_hits: Counter,
     /// Prompt tokens served from cached prefix state instead of a
@@ -206,6 +215,8 @@ impl Default for Metrics {
             spec_rollback_tokens: Counter::default(),
             spec_predicted_rate_units: Counter::default(),
             spec_predicted_steps: Counter::default(),
+            spec_block_rounds: Counter::default(),
+            spec_block_accept_units: Counter::default(),
             prefix_cache_hits: Counter::default(),
             prefix_cache_reused_tokens: Counter::default(),
             prefix_cache_inserts: Counter::default(),
@@ -358,6 +369,16 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             &m.spec_rollback_tokens,
         ),
         (
+            "deepinfer_spec_block_rounds_total",
+            "DFlash block-drafter speculative rounds executed.",
+            &m.spec_block_rounds,
+        ),
+        (
+            "deepinfer_spec_block_accept_length_units_total",
+            "DFlash acceptance-length accumulation (produced per round).",
+            &m.spec_block_accept_units,
+        ),
+        (
             "deepinfer_prefix_cache_hits_total",
             "Prefix-cache admissions that reused cached state.",
             &m.prefix_cache_hits,
@@ -464,6 +485,19 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
     out.push_str(&format!(
         "# HELP deepinfer_spec_predicted_accept_rate Predicted acceptance of speculative drafts (confidence prefix products, mean over verified positions).\n# TYPE deepinfer_spec_predicted_accept_rate gauge\ndeepinfer_spec_predicted_accept_rate {}\n",
         fmt_f64(predicted)
+    ));
+
+    // D1 (DFlash): the mean acceptance length per block round — the
+    // reference `dflash_generate`'s `acceptance_lengths` mean, next to
+    // the MTP stats.
+    let block_mean = if m.spec_block_rounds.get() > 0 {
+        m.spec_block_accept_units.get() as f64 / m.spec_block_rounds.get() as f64
+    } else {
+        0.0
+    };
+    out.push_str(&format!(
+        "# HELP deepinfer_spec_block_mean_acceptance Mean acceptance length of DFlash block-drafter rounds (produced per round, bonus included).\n# TYPE deepinfer_spec_block_mean_acceptance gauge\ndeepinfer_spec_block_mean_acceptance {}\n",
+        fmt_f64(block_mean)
     ));
 
     for (name, help, h) in [
