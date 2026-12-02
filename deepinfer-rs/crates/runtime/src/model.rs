@@ -461,9 +461,13 @@ impl DeepSeekModel {
             .checked_mul(hidden)
             .ok_or_else(|| Error::CapacityExceeded("s*hidden overflows".into()))?;
         let mut h = zeros(h_len)?;
-        for (i, &t) in tokens.iter().enumerate() {
-            let src = t as usize * hidden;
-            h[i * hidden..(i + 1) * hidden].copy_from_slice(&self.weights.embed[src..src + hidden]);
+        {
+            let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "embedding");
+            for (i, &t) in tokens.iter().enumerate() {
+                let src = t as usize * hidden;
+                h[i * hidden..(i + 1) * hidden]
+                    .copy_from_slice(&self.weights.embed[src..src + hidden]);
+            }
         }
 
         // Self-decoder layers (weights / caches / sequence state are
@@ -474,6 +478,8 @@ impl DeepSeekModel {
                 .get_mut(&seq)
                 .ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
             for l in 0..cfg.n_self_layers {
+                let _prof =
+                    deepinfer_prof::span(deepinfer_prof::Category::CpuOp, format!("self_layer{l}"));
                 let w = &self.weights.self_layers[l];
                 let cache = &mut self.self_caches[l];
                 let k_rows = &mut st.indexer_k[l];
@@ -489,6 +495,10 @@ impl DeepSeekModel {
                 .get_mut(&seq)
                 .ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
             for l in 0..cfg.n_cross_layers {
+                let _prof = deepinfer_prof::span(
+                    deepinfer_prof::Category::CpuOp,
+                    format!("cross_layer{l}"),
+                );
                 let w = &self.weights.cross_layers[l];
                 let rope = &self.weights.rope;
                 let ring = &mut st.rings[l];
@@ -507,11 +517,15 @@ impl DeepSeekModel {
         }
 
         // Final norm + LM head over the last position.
-        let mut normed = h[(s - 1) * hidden..s * hidden].to_vec();
-        rmsnorm(&mut normed, &self.weights.final_norm, cfg.rms_eps);
-        let logits = matvec(&self.weights.lm_head, &normed, cfg.vocab_size, hidden)?;
-        // The residual (pre-norm) hidden state feeds the MTP module.
-        let residual = h[(s - 1) * hidden..s * hidden].to_vec();
+        let (logits, residual) = {
+            let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "final_norm_lm_head");
+            let mut normed = h[(s - 1) * hidden..s * hidden].to_vec();
+            rmsnorm(&mut normed, &self.weights.final_norm, cfg.rms_eps);
+            let logits = matvec(&self.weights.lm_head, &normed, cfg.vocab_size, hidden)?;
+            // The residual (pre-norm) hidden state feeds the MTP module.
+            let residual = h[(s - 1) * hidden..s * hidden].to_vec();
+            (logits, residual)
+        };
         self.seqs
             .get_mut(&seq)
             .ok_or_else(|| Error::internal("sequence state missing after forward"))?

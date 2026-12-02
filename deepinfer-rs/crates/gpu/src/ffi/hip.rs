@@ -79,6 +79,7 @@ pub(crate) type FnEventCreate = unsafe extern "C" fn(*mut Handle) -> HipResult;
 pub(crate) type FnEventRecord = unsafe extern "C" fn(Handle, Handle) -> HipResult;
 pub(crate) type FnEventSynchronize = unsafe extern "C" fn(Handle) -> HipResult;
 pub(crate) type FnEventDestroy = unsafe extern "C" fn(Handle) -> HipResult;
+pub(crate) type FnEventElapsedTime = unsafe extern "C" fn(*mut f32, Handle, Handle) -> HipResult;
 pub(crate) type FnStreamWaitEvent = unsafe extern "C" fn(Handle, Handle, u32) -> HipResult;
 
 // ---- Async device-to-device copy -------------------------------------------
@@ -135,6 +136,7 @@ pub struct Hip {
     pub(crate) event_record: Option<FnEventRecord>,
     pub(crate) event_synchronize: Option<FnEventSynchronize>,
     pub(crate) event_destroy: Option<FnEventDestroy>,
+    pub(crate) event_elapsed_time: Option<FnEventElapsedTime>,
     pub(crate) stream_wait_event: Option<FnStreamWaitEvent>,
     pub(crate) memcpy_dtod_async: Option<FnMemcpyDtoDAsync>,
     pub(crate) graph_destroy: Option<FnGraphDestroy>,
@@ -180,6 +182,7 @@ impl Hip {
                 event_record: lib.sym_opt("hipEventRecord")?,
                 event_synchronize: lib.sym_opt("hipEventSynchronize")?,
                 event_destroy: lib.sym_opt("hipEventDestroy")?,
+                event_elapsed_time: lib.sym_opt("hipEventElapsedTime")?,
                 stream_wait_event: lib.sym_opt("hipStreamWaitEvent")?,
                 memcpy_dtod_async: lib.sym_opt("hipMemcpyDtoDAsync")?,
                 graph_destroy: lib.sym_opt("hipGraphDestroy")?,

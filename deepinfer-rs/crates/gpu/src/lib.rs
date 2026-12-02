@@ -47,6 +47,8 @@ pub mod hash;
 #[allow(unsafe_code)]
 pub mod jit;
 #[allow(unsafe_code)]
+pub mod nvtx;
+#[allow(unsafe_code)]
 pub mod sync;
 
 pub use device::{

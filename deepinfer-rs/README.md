@@ -5,7 +5,7 @@
 This workspace ports the full DeepInfer release feature set to dependency-free, `unsafe`-free Rust, following the published DeepSeek ground truth (FlashMLA, DSA, DeepGEMM, DeepEP, EPLB repositories and the DeepInfer README) at algorithmic fidelity: every component implements the *exact* upstream math and protocol semantics on CPU, with deterministic numerics.
 
 ```
-cargo test --workspace     # 707 tests, all green
+cargo test --workspace     # 724 tests, all green
 cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 ```
 
@@ -47,6 +47,8 @@ crates/
 ├── sampler    deterministic batch-invariant sampling
 ├── grammar    EBNF/JSON-Schema/Regex → DFA → adaptive token masks
 ├── scheduler  continuous batching + zero-overlap async engine
+├── prof       Chrome/Catapult trace emitter + roofline op ledger (the
+│              profiling lane — docs/PROFILING.md, Proofline-attributed)
 ├── pd         P/D disaggregation: KV-transfer protocol, sessions, transports
 ├── tessera    the tessera bridge: config/weights mapping, hardware
 │              routing, the `tessera-serve` sidecar proxy, portable KV
@@ -236,14 +238,14 @@ rollbacks.
 
 ## Tests
 
-707 tests across 20 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
+724 tests across 21 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
 
 ## Scope notes
 
 * CPU reference implementation: performance is deliberately secondary to exact semantics; the kernel *structure* (tile scaling, chunked split-K merges, paged layouts, masked grouped GEMMs) mirrors upstream so a GPU backend can slot in behind the same APIs.
 * Cross-decoder attention is capped to a 512-token recent window of the self-decoder KV (documented CPU-tractability cap).
 * Expert parallelism runs single-process (in-process mailbox transport); the protocol semantics (ordering, alignment, capacities, hooks) match DeepEP.
-* Serving-layer KV reuse is the radix prefix cache plus a host-memory L2 tier (see `docs/GPU.md`); prefill/decode disaggregation and cross-replica load balancing are in (`docs/PD.md` — TCP/Unix carriers today, a GPUDirect-class carrier is the tracked follow-up). Not included (same as the upstream release): multi-LoRA adapters, TLS/HTTP-2/gRPC fronting (front the server with a proxy), and tensor-parallel serving across GPUs (the symmetric-EP primitives are library-tested; the serving-plane wiring is the tracked next step — see `docs/NEXT-UPGRADES.md`).
+* Profiling is a first-class lane: a zero-dependency Chrome/Catapult trace emitter with CUDA/HIP-event kernel timings and dlopen'd NVTX ranges (`crates/prof`, `docs/PROFILING.md`), attributed offline by Proofline into host-bubble / unfused-spill / kernel-inefficiency / canonical-floor buckets (`docs/PROFILING-TRACE.md`); serving-layer KV reuse is the radix prefix cache plus a host-memory L2 tier (see `docs/GPU.md`), and prefill/decode disaggregation with cross-replica load balancing is in (`docs/PD.md` — TCP/Unix carriers today, a GPUDirect-class carrier is the tracked follow-up). Not included (same as the upstream release): multi-LoRA adapters, TLS/HTTP-2/gRPC fronting (front the server with a proxy), and tensor-parallel serving across GPUs (the symmetric-EP primitives are library-tested; the serving-plane wiring is the tracked next step — see `docs/NEXT-UPGRADES.md`).
 
 ## License
 

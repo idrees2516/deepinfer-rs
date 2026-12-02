@@ -1,0 +1,12 @@
+[package]
+name = "deepinfer-prof"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "deepinfer-prof — whole-system profiling: Chrome/Catapult trace emitter, GPU-event timing spans, roofline op ledger (the Proofline-compatible measurement lane)"
+
+[lints]
+workspace = true
+
+[dependencies]

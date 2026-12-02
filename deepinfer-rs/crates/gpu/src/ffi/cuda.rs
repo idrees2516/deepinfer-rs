@@ -77,6 +77,7 @@ pub(crate) type FnCuEventCreate = unsafe extern "C" fn(*mut Handle, u32) -> CuRe
 pub(crate) type FnCuEventRecord = unsafe extern "C" fn(Handle, Handle) -> CuResult;
 pub(crate) type FnCuEventSynchronize = unsafe extern "C" fn(Handle) -> CuResult;
 pub(crate) type FnCuEventDestroy = unsafe extern "C" fn(Handle) -> CuResult;
+pub(crate) type FnCuEventElapsedTime = unsafe extern "C" fn(*mut f32, Handle, Handle) -> CuResult;
 pub(crate) type FnCuStreamWaitEvent = unsafe extern "C" fn(Handle, Handle, u32) -> CuResult;
 
 // ---- Async device-to-device copy -------------------------------------------
@@ -194,6 +195,7 @@ pub struct Cuda {
     pub(crate) event_record: Option<FnCuEventRecord>,
     pub(crate) event_synchronize: Option<FnCuEventSynchronize>,
     pub(crate) event_destroy: Option<FnCuEventDestroy>,
+    pub(crate) event_elapsed_time: Option<FnCuEventElapsedTime>,
     pub(crate) stream_wait_event: Option<FnCuStreamWaitEvent>,
     pub(crate) memcpy_dtod_async: Option<FnCuMemcpyDtoDAsync>,
     pub(crate) graph_destroy: Option<FnCuGraphDestroy>,
@@ -249,6 +251,7 @@ impl Cuda {
                 event_record: lib.sym_opt("cuEventRecord")?,
                 event_synchronize: lib.sym_opt("cuEventSynchronize")?,
                 event_destroy: lib.sym_opt("cuEventDestroy")?,
+                event_elapsed_time: lib.sym_opt("cuEventElapsedTime")?,
                 stream_wait_event: lib.sym_opt("cuStreamWaitEvent")?,
                 memcpy_dtod_async: lib.sym_opt("cuMemcpyDtoDAsync_v2")?,
                 graph_destroy: lib.sym_opt("cuGraphDestroy")?,

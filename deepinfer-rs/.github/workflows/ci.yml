@@ -42,6 +42,13 @@ jobs:
       # The full suite: the CPU-golden tests; device goldens auto-skip
       # (the same contract as a GPU-less host).
       - run: cargo test --workspace
+      # The modeled trace lane is deterministic: regenerate it and
+      # hash-verify against the checked-in artifact (docs/PROFILING-TRACE.md).
+      - name: The deterministic modeled trace lane
+        run: |
+          cargo run --release -p deepinfer-runtime --example trace_profile -- \
+            --mode modeled --preset b200 --fmt bf16
+          echo "a5f770fdf423ee1d3825b6936cc3eb295ad704be53e039db6ff4cd6f4b4d2972  trace-deepinfer-modeled-b200-bf16.json" | sha256sum -c -
 
   cuda-gate:
     name: offline kernel compile gate
@@ -76,5 +83,22 @@ jobs:
           python3 scripts/proofline/deepinfer_profile.py --out /tmp/PROOFLINE.md
           diff docs/PROOFLINE.md /tmp/PROOFLINE.md || {
             echo "::error::docs/PROOFLINE.md is stale — regenerate with scripts/proofline/deepinfer_profile.py"
+            exit 1
+          }
+      - name: Regenerate the trace attribution and diff against the checked-in copy
+        run: |
+          cargo run --release -p deepinfer-runtime --example trace_profile -- \
+            --mode modeled --preset b200 --fmt bf16 \
+            --out /tmp/trace-deepinfer-modeled-b200-bf16.json \
+            --sidecar /tmp/trace-deepinfer-modeled-b200-bf16-sidecar.json
+          python3 scripts/proofline/deepinfer_trace_attribution.py \
+            --trace /tmp/trace-deepinfer-modeled-b200-bf16.json \
+            --sidecar /tmp/trace-deepinfer-modeled-b200-bf16-sidecar.json \
+            --out /tmp/PROFILING-TRACE.md
+          # The checked-in copy carries the 11-line deterministic
+          # provenance header (comment block + blank) above the same
+          # generated body.
+          tail -n +12 docs/PROFILING-TRACE.md | diff - /tmp/PROFILING-TRACE.md || {
+            echo "::error::docs/PROFILING-TRACE.md is stale — regenerate with trace_profile + deepinfer_trace_attribution.py"
             exit 1
           }

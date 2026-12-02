@@ -334,6 +334,20 @@ steps, an exact rollback, and a detach/re-attach cycle;
 `serve_spec_decode_surface` exercises the spec path (draft → chunked
 verify vs sequential decodes → rollback exactness).
 
+## Kernel-event profiling lane (implemented — the P/prof batch, Dec 2026)
+
+`Event::elapsed_us_since` (cuEvent/hipEvent pairs) times the engine's
+device phases without CUPTI: `DeviceModel`'s `prefill` / `decode_step`
+and the serve engine's `serve_prefill` / `serve_decode_out` brackets
+emit real GPU kernel events into the Chrome-trace profiler when it is
+live (one atomic load when off). `crates/gpu/src/nvtx.rs` adds the
+vendor-tool lane: dlopen'd NVTX ranges (`nvtxRangePushA/Pop`) so the
+same phases render in `nsys`/`Nsight` captures — a no-op without
+`libnvtx`, the same graceful degradation as the driver itself. The
+trace harness and the Proofline attribution pipeline are
+`docs/PROFILING.md` (the modeled lane is CI-hash-verified;
+`docs/PROFILING-TRACE.md`).
+
 ## On-hardware golden runs (the acceptance battery)
 
 `crates/runtime/examples/golden_run.rs` is the machine-facing acceptance

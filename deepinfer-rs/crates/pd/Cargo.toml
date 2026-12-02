@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 deepinfer-core = { workspace = true }
+deepinfer-prof = { workspace = true }

@@ -585,6 +585,7 @@ impl<E: EngineOps + 'static> AsyncEngine<E> {
                 if matches!(plan, BatchPlan::Idle) {
                     continue;
                 }
+                let _prof_step = deepinfer_prof::step_span();
                 let out = engine.execute_step(&plan, eos_id);
                 if res_tx.send(out).is_err() {
                     break;

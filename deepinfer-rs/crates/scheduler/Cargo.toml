@@ -10,4 +10,5 @@ description = "Continuous-batching scheduler and two-thread zero-overhead asynch
 workspace = true
 
 [dependencies]
+deepinfer-prof = { workspace = true }
 deepinfer-core = { workspace = true }

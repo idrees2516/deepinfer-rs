@@ -412,7 +412,12 @@ name = "deepinfer-pd"
 version = "0.1.0"
 dependencies = [
  "deepinfer-core",
+ "deepinfer-prof",
 ]
+
+[[package]]
+name = "deepinfer-prof"
+version = "0.1.0"
 
 [[package]]
 name = "deepinfer-runtime"
@@ -429,6 +434,7 @@ dependencies = [
  "deepinfer-mla",
  "deepinfer-moe",
  "deepinfer-mtp",
+ "deepinfer-prof",
  "deepinfer-sampler",
  "deepinfer-swa",
 ]
@@ -445,6 +451,7 @@ name = "deepinfer-scheduler"
 version = "0.1.0"
 dependencies = [
  "deepinfer-core",
+ "deepinfer-prof",
 ]
 
 [[package]]
@@ -456,6 +463,7 @@ dependencies = [
  "deepinfer-kernels",
  "deepinfer-mtp",
  "deepinfer-pd",
+ "deepinfer-prof",
  "deepinfer-runtime",
  "deepinfer-sampler",
  "deepinfer-scheduler",

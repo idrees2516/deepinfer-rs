@@ -149,6 +149,55 @@ impl Event {
         }
         Ok(())
     }
+
+    /// The elapsed GPU time from `start` (recorded earlier on a stream)
+    /// to `self` (recorded later), in microseconds — the kernel-timing
+    /// primitive of the profiling lane: record two events around
+    /// launches on a stream, synchronize, then read the elapsed time.
+    ///
+    /// Both events must be complete (recorded and the stream progressed
+    /// past them); the driver returns an error otherwise.
+    ///
+    /// # Errors
+    /// [`Error::Internal`] on a driver rejection (incomplete events,
+    /// mismatched contexts, or a stack without the entry point).
+    pub fn elapsed_us_since(&self, start: &Event) -> Result<f64> {
+        self.dev.make_current()?;
+        match (self.dev.gpu().cuda(), self.dev.gpu().hip()) {
+            (Some(c), _) => {
+                let f = c
+                    .event_elapsed_time
+                    .ok_or_else(crate::device::no_events_error)?;
+                let mut ms: f32 = 0.0;
+                // SAFETY: both event handles valid in the current
+                // context; out-pointer valid.
+                let r = unsafe { (f)(&mut ms, start.handle, self.handle) };
+                ensure!(
+                    r == 0,
+                    Internal,
+                    "cuEventElapsedTime: {}",
+                    c.error_string(r)
+                );
+                Ok(f64::from(ms) * 1000.0)
+            }
+            (_, Some(h)) => {
+                let f = h
+                    .event_elapsed_time
+                    .ok_or_else(crate::device::no_events_error)?;
+                let mut ms: f32 = 0.0;
+                // SAFETY: see above.
+                let r = unsafe { (f)(&mut ms, start.handle, self.handle) };
+                ensure!(
+                    r == 0,
+                    Internal,
+                    "hipEventElapsedTime: {}",
+                    h.error_string(r)
+                );
+                Ok(f64::from(ms) * 1000.0)
+            }
+            _ => unreachable!("one backend is always loaded"),
+        }
+    }
 }
 
 impl Drop for Event {

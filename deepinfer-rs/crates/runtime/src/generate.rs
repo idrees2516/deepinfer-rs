@@ -142,7 +142,11 @@ fn generate_one(
 ) -> Result<GenerateOutput> {
     let GenerateRequest { prompt, params } = req;
     let max_tokens = params.max_tokens;
-    let (mut logits, mut hidden) = model.forward_tokens(seq, &prompt)?;
+    let (mut logits, mut hidden) = {
+        let _prof_prefill =
+            deepinfer_prof::span(deepinfer_prof::Category::UserAnnotation, "prefill");
+        model.forward_tokens(seq, &prompt)?
+    };
     let sampler = Sampler::new(params.clone());
     let mut rng = Sampler::seq_rng(params.seq_seed, seq as u64);
     let greedy = params.temperature <= 0.0 || params.temperature.abs() < GREEDY_TEMPERATURE_EPS;
@@ -184,6 +188,7 @@ fn generate_one(
     let mut finish = String::from("length");
 
     loop {
+        let _prof_step = deepinfer_prof::step_span();
         let remaining = max_tokens - tokens.len();
         if remaining == 0 {
             break;
@@ -235,7 +240,10 @@ fn generate_one(
         } else {
             None
         };
-        let tok = sampler.sample(&logits, mask.as_ref(), &mut rng)?;
+        let tok = {
+            let _prof_sample = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "sample");
+            sampler.sample(&logits, mask.as_ref(), &mut rng)?
+        };
         if let (Some(g), Some(m)) = (&grammar, &masker) {
             match m.advance_token(g, gstate, tok) {
                 Some(next) => gstate = next,
@@ -258,7 +266,10 @@ fn generate_one(
         if tokens.len() >= max_tokens {
             break;
         }
-        let (l, h) = model.forward_tokens(seq, &[tok])?;
+        let (l, h) = {
+            let _prof_fwd = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "forward");
+            model.forward_tokens(seq, &[tok])?
+        };
         logits = l;
         hidden = h;
     }

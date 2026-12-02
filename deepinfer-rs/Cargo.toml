@@ -36,6 +36,7 @@ deepinfer-grammar = { path = "crates/grammar" }
 deepinfer-scheduler = { path = "crates/scheduler" }
 deepinfer-eplb = { path = "crates/eplb" }
 deepinfer-pd = { path = "crates/pd" }
+deepinfer-prof = { path = "crates/prof" }
 
 [profile.dev]
 opt-level = 1

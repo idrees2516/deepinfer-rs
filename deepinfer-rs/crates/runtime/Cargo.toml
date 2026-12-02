@@ -22,6 +22,7 @@ deepinfer-sampler = { workspace = true }
 deepinfer-gpu = { path = "../gpu" }
 deepinfer-kernels = { path = "../kernels" }
 deepinfer-grammar = { workspace = true }
+deepinfer-prof = { workspace = true }
 
 [dev-dependencies]
 deepinfer-eplb = { workspace = true }

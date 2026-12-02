@@ -1754,6 +1754,8 @@ impl DeviceModel {
                 "token {t} outside the vocabulary"
             );
         }
+        let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "serve_prefill")?;
+        prof.arg("tokens", tokens.len().to_string());
         let mut logits = Vec::new();
         // Fresh sequence: adopt any cached prefix (page sharing) before
         // the first chunk; the suffix prefill starts at `skip`.
@@ -1773,6 +1775,7 @@ impl DeviceModel {
             }
             done += take;
         }
+        prof.close(&self.dev, &self.stream)?;
         Ok(logits)
     }
 
@@ -2097,6 +2100,9 @@ impl DeviceModel {
                 },
             ));
         }
+        let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "serve_decode_step")?;
+        prof.arg("batch", b.to_string());
+        prof.arg("width", b_eff.to_string());
         self.serve_begin_step(&padded)?;
         let mut tokens: Vec<u32> = slots
             .iter()
@@ -2107,6 +2113,7 @@ impl DeviceModel {
         self.serve_forward_step(1, b_eff)?;
         // Read per-sequence logits and the anchor hidden rows.
         self.stream.synchronize()?;
+        prof.close(&self.dev, &self.stream)?;
         let ws = self.paged.ws.as_ref().expect("configured");
         let mut out = Vec::with_capacity(b);
         for i in 0..b {

@@ -22,10 +22,12 @@
 pub mod config;
 pub mod device_model;
 pub mod generate;
+pub mod gpu_span;
 pub mod loader;
 pub mod model;
 pub mod pd_wire;
 pub mod prefix_cache;
+pub mod roofline;
 pub mod serve;
 pub mod weights;
 

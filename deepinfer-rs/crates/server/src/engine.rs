@@ -1062,7 +1062,12 @@ fn engine_thread<E: TokenEngine>(
                 if matches!(plan, BatchPlan::Idle) {
                     continue;
                 }
-                let out = state.execute(&plan);
+                let _prof_step = deepinfer_prof::step_span();
+                let out = {
+                    let _prof_exec =
+                        deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "engine_execute");
+                    state.execute(&plan)
+                };
                 match out {
                     Ok(toks) => {
                         if res_tx.send(Ok(toks)).is_err() {

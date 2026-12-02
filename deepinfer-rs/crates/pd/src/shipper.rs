@@ -150,6 +150,7 @@ fn drain(handle: PdConnHandle, rx: Receiver<ShipItem>) {
         };
         match item {
             ShipItem::Unit { req, index, unit } => {
+                let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "pd_ship_unit");
                 if handle.send_unit(req, index, unit).is_err() {
                     // Dead link: keep draining (discard) so producers
                     // never wedge; the decode side already fell back.
@@ -160,6 +161,7 @@ fn drain(handle: PdConnHandle, rx: Receiver<ShipItem>) {
                 anchor,
                 n_tokens,
             } => {
+                let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "pd_ship_seal");
                 if handle.send_anchor(req, anchor).is_ok() {
                     handle.send_commit(req, n_tokens);
                 }

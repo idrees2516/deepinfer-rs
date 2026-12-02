@@ -3070,7 +3070,11 @@ impl DeviceModel {
             InvalidArgument,
             "prefill requires at least one prompt token"
         );
-        let (logits, _) = self.prefill_forward(seq, tokens)?;
+        let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "gpu_prefill")?;
+        prof.arg("tokens", tokens.len().to_string());
+        let out = self.prefill_forward(seq, tokens);
+        prof.close(&self.dev, &self.stream)?;
+        let (logits, _) = out?;
         Ok(logits)
     }
 
@@ -3114,10 +3118,13 @@ impl DeviceModel {
             (st.len, st.start)
         };
         self.upload_decode_inputs(token, pos, start)?;
+        let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "gpu_decode_step")?;
+        prof.arg("seq", seq.to_string());
         if self.graph_enabled {
             if let Some(g) = &self.graph {
                 if g.seq == seq {
                     g.exec.launch(&self.stream)?;
+                    prof.close(&self.dev, &self.stream)?;
                     return self.finish_decode(seq).map(|(l, _)| l);
                 }
             }
@@ -3130,6 +3137,7 @@ impl DeviceModel {
         } else {
             self.decode_step_kernels(seq)?;
         }
+        prof.close(&self.dev, &self.stream)?;
         self.finish_decode(seq).map(|(l, _)| l)
     }
 
