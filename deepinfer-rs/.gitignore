@@ -4,3 +4,4 @@ Cargo.lock.orig
 *.swp
 .idea/
 .vscode/
+scripts/tessera-bridge/target/

@@ -1,1 +1,0 @@
-{"vocab":129280,"hidden":4096,"layers":24,"heads":64,"head_dim":448,"ffn":1024,"max_seqs":64,"max_context":32768,"dense_layers":0,"nope":448,"rope":64,"rope_theta":10000,"q_latent":1536,"latent":448,"dense_ffn":1024,"experts":256,"top_k":8,"route_scale":1,"eps":0.00009999999747378752,"multimodal":false,"index":{"heads":64,"dim":112,"keep":2048,"every":1,"rope_interleave":true}}
