@@ -760,6 +760,7 @@ pub(crate) fn load_weights(cp: &CheckpointDir, cfg: &ModelConfig) -> Result<Mode
         cross_layers,
         mtp,
         block_drafter,
+        parallel_drafter: None,
         rope,
     })
 }

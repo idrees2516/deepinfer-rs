@@ -784,6 +784,11 @@ struct ReqCtx {
     /// DSpark acceptance EMA (tokens emitted per token billed),
     /// `None` until the first round completes.
     spec_ema: Option<f32>,
+    /// A5 (v2): the previous round's per-position predicted-acceptance
+    /// curve (from `deepinfer_mtp::predicted_accept_rates`), driving the
+    /// prefix-threshold depth cap; `None` until the first completed
+    /// round with predictions.
+    spec_curve: Option<Vec<f64>>,
     /// The request's current effective draft depth (adaptive
     /// speculation; starts at the configured depth).
     spec_k: usize,
@@ -872,6 +877,12 @@ impl ServingHandle {
         let _ = self.tx.send(Command::Shutdown);
     }
 }
+
+/// A5 (v2): per-position predicted-acceptance threshold for the adaptive
+/// depth controller — a prefix of the previous round's curve below this
+/// rate says "the draft will be rejected here anyway", capping the next
+/// round's depth at that prefix length.
+const SPEC_CURVE_TAU: f64 = 0.5;
 
 /// The speculative-decoding drafter (see [`ServeTuning::spec_drafter`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1274,6 +1285,7 @@ impl<E: TokenEngine> EngineState<E> {
                 cache_resolved: false,
                 remote,
                 spec_ema: None,
+                spec_curve: None,
                 spec_k: self.spec_len,
                 tracker,
             },
@@ -2519,9 +2531,26 @@ impl<E: TokenEngine> EngineState<E> {
             let r = (accepted + 1) as f32 / (d_len as f32 + 1.0);
             let ema = ctx.spec_ema.map_or(r, |e| 0.7 * e + 0.3 * r);
             ctx.spec_ema = Some(ema);
-            ctx.spec_k = ((ema * (spec_len as f32 + 1.0)).round() as usize)
+            // A5 (v2): per-position acceptance modeling — the previous
+            // round's predicted curve caps the depth where the draft is
+            // predicted to be rejected anyway (the longest prefix with
+            // rate >= SPEC_CURVE_TAU, via `predicted_accept_rates`; no
+            // extra forwards — the curve is already computed above).
+            // The EMA rule stays the fallback while no curve exists
+            // (first round); billing stays the configured depth+1 rows
+            // (the conservative contract is unchanged).
+            let ema_k = ((ema * (spec_len as f32 + 1.0)).round() as usize)
                 .saturating_sub(1)
                 .clamp(1, spec_len);
+            let curve_cap = ctx
+                .spec_curve
+                .as_ref()
+                .map(|c| deepinfer_mtp::curve_depth(c, SPEC_CURVE_TAU, spec_len).max(1));
+            ctx.spec_k = match curve_cap {
+                Some(cap) => ema_k.min(cap),
+                None => ema_k,
+            };
+            ctx.spec_curve = predicted.clone();
         }
 
         // 6. Grammar state at the accepted position: advance by the

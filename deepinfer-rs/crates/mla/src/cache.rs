@@ -16,6 +16,14 @@ use std::collections::BTreeMap;
 /// sizes).
 const MAX_PAGE_BYTES: usize = 1 << 28;
 
+/// A2 LSA proactive-fetch seam hook: on `(seq, first_missing_pos,
+/// wanted_pos)` return the rows to append for positions
+/// `first_missing_pos..=wanted_pos` (fetching ahead — returning more —
+/// is the proactive pattern). [`MlaPagedCache::row_f32_fetch`] appends
+/// them through the ordinary path and re-reads. See
+/// [`MlaPagedCache::set_fetch_hook`].
+pub type FetchHook = Box<dyn FnMut(u32, usize, usize) -> Result<Vec<Vec<f32>>> + Send>;
+
 /// Per-sequence cache state.
 struct SeqEntry {
     /// Page ids in logical order (the block table).
@@ -36,6 +44,10 @@ pub struct MlaPagedCache {
     page_size: usize,
     max_pages: usize,
     pages: Vec<Vec<u8>>,
+    /// A2 LSA proactive-fetch seam hook (no caller in-tree yet; landing
+    /// gated on FlashMLA LSA kernels — see `deepinfer-dsa`'s `lsa`
+    /// module). See [`MlaPagedCache::row_f32_fetch`].
+    fetch_hook: Option<FetchHook>,
     /// Tokens written into each page (rows are appended sequentially, so
     /// a page's valid rows are the prefix `[0, page_fill)`).
     page_fill: Vec<u32>,
@@ -55,6 +67,7 @@ impl MlaPagedCache {
             format,
             page_size: page_size.max(1),
             max_pages,
+            fetch_hook: None,
             pages: Vec::new(),
             page_fill: Vec::new(),
             free: Vec::new(),
@@ -239,6 +252,51 @@ impl MlaPagedCache {
         let v = pid as u64 * self.page_size as u64 + off as u64;
         i32::try_from(v)
             .map_err(|_| Error::OutOfRange(format!("physical index {v} exceeds i32 range")))
+    }
+
+    /// A2 LSA proactive-fetch seam: sets the fetch hook. The hook returns
+    /// the rows covering a missing position (see [`FetchHook`]);
+    /// [`MlaPagedCache::row_f32_fetch`] appends them via the ordinary
+    /// [`MlaPagedCache::append`] path — quantization and page allocation
+    /// included — then re-reads through the ordinary physical-index path.
+    /// Today pages are only ever written, never fetched: this is the
+    /// extension point the Lookahead Sparse Attention pattern
+    /// (FlashMemory-DeepSeek-V4, arXiv:2606.09079) needs — KV positions
+    /// produced on demand, *before* they are paged in by the reader.
+    /// No caller in-tree yet (landing gated on FlashMLA LSA kernels; see
+    /// `deepinfer-dsa`'s `lsa` module).
+    pub fn set_fetch_hook(&mut self, hook: FetchHook) {
+        self.fetch_hook = Some(hook);
+    }
+
+    /// Removes and returns the fetch hook (the detach path for pooling
+    /// or snapshotting a cache without the callback).
+    pub fn take_fetch_hook(&mut self) -> Option<FetchHook> {
+        self.fetch_hook.take()
+    }
+
+    /// Row read with the A2 fetch seam: when `pos` is not yet stored the
+    /// fetch hook (if any) is invoked to produce the rows covering `pos`
+    /// on demand, and the read is retried once through the ordinary
+    /// path. Without a hook — or when the hook leaves `pos` still out of
+    /// range — this is exactly `physical_index` + `row_f32` (the
+    /// out-of-range error included).
+    ///
+    /// # Errors
+    /// [`Error::OutOfRange`] when `pos` remains out of range; the hook's
+    /// own errors bubble.
+    pub fn row_f32_fetch(&mut self, seq: u32, pos: usize) -> Result<Vec<f32>> {
+        let stored = self.seqs.get(&seq).map(|e| e.tokens).unwrap_or(0);
+        if pos >= stored {
+            if let Some(hook) = self.fetch_hook.as_mut() {
+                let rows = hook(seq, stored, pos)?;
+                for row in rows {
+                    self.append(seq, &row)?;
+                }
+            }
+        }
+        let phys = self.physical_index(seq, pos)?;
+        self.row_f32(phys)
     }
 
     /// Dequantizes one stored token row by physical index.
@@ -634,5 +692,44 @@ mod tests {
             let expect: Vec<f32> = data[pos].iter().map(|&v| q(v)).collect();
             assert_eq!(a, expect);
         }
+    }
+
+    #[test]
+    fn fetch_hook_produces_rows_on_demand() {
+        use super::CacheFormat;
+        let mk = |rows: usize| -> super::MlaPagedCache {
+            let mut c = super::MlaPagedCache::new(CacheFormat::Bf16, 4, 16);
+            for p in 0..rows {
+                c.append(1, &vec![p as f32 + 1.0; 8]).unwrap();
+            }
+            c
+        };
+        // Without a hook the missing position errors (pages are only
+        // ever written, never fetched — the historical behavior).
+        assert!(mk(2).row_f32_fetch(1, 2).is_err());
+        // With a producing hook, the rows covering `pos` are appended on
+        // demand and the read retries through the ordinary path.
+        let mut c = mk(2);
+        c.set_fetch_hook(Box::new(|_seq, from, to| {
+            Ok((from..=to).map(|p| vec![p as f32 + 1.0; 8]).collect())
+        }));
+        assert_eq!(c.row_f32_fetch(1, 4).unwrap(), vec![5.0f32; 8]);
+        // Fetch-ahead: the hook may return rows beyond the wanted
+        // position (the proactive LSA pattern); they stay readable.
+        let mut ahead = mk(2);
+        ahead.set_fetch_hook(Box::new(|_seq, from, _to| {
+            Ok((from..from + 4).map(|p| vec![p as f32 + 1.0; 8]).collect())
+        }));
+        assert_eq!(ahead.row_f32_fetch(1, 2).unwrap(), vec![3.0f32; 8]);
+        assert_eq!(ahead.row_f32_fetch(1, 5).unwrap(), vec![6.0f32; 8]);
+        // An under-producing hook leaves the position missing: the
+        // retry errors through the ordinary path.
+        let mut short = mk(2);
+        short.set_fetch_hook(Box::new(|_seq, _from, _to| Ok(Vec::new())));
+        assert!(short.row_f32_fetch(1, 5).is_err());
+        // take_fetch_hook detaches (the pooling/snapshot path).
+        assert!(short.take_fetch_hook().is_some());
+        assert!(short.take_fetch_hook().is_none());
+        assert!(short.row_f32_fetch(1, 1).is_ok()); // stored rows read fine
     }
 }

@@ -224,6 +224,53 @@ impl MtpWeights {
         }
     }
 
+    /// The shared trunk forward — everything before the depth norm and
+    /// head: `x = block(rmsnorm_shared(eh_proj @ [h ; emb(t_next)]))`.
+    /// This is the P-EAGLE-class shared hidden state the parallel draft
+    /// head's per-position token heads read (see
+    /// [`crate::ParallelDraftHead`]); splitting it out of
+    /// [`MtpWeights::forward_logits`] changes no arithmetic (the split
+    /// is bit-identical by construction).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] / [`Error::DimensionMismatch`] on
+    /// shape disagreements.
+    pub fn forward_shared(&self, hidden_state: &[f32], token_emb: &[f32]) -> Result<Vec<f32>> {
+        let h = hidden_state.len();
+        ensure!(
+            h >= 1,
+            InvalidArgument,
+            "forward_shared: hidden_state must be non-empty"
+        );
+        ensure!(
+            token_emb.len() == h,
+            DimensionMismatch,
+            "forward_shared: token embedding length {} does not match hidden length {h}",
+            token_emb.len()
+        );
+        let eh_len = 2u64 * h as u64 * h as u64;
+        ensure!(
+            self.eh_proj.len() as u64 == eh_len,
+            DimensionMismatch,
+            "forward_shared: eh_proj has {} floats, expected [hidden, 2*{h}] = {eh_len}",
+            self.eh_proj.len()
+        );
+        ensure!(
+            self.shared_norm.len() == h,
+            DimensionMismatch,
+            "forward_shared: shared_norm length {} != hidden {h}",
+            self.shared_norm.len()
+        );
+
+        // [h ; emb]
+        let mut concat = Vec::with_capacity(2 * h);
+        concat.extend_from_slice(hidden_state);
+        concat.extend_from_slice(token_emb);
+        let mut hprime = matvec(&self.eh_proj, &concat, h, 2 * h)?;
+        rmsnorm(&mut hprime, &self.shared_norm, MTP_RMS_EPS);
+        self.block.forward(&hprime)
+    }
+
     /// Runs the MTP module. `hidden_state` is the main model's hidden
     /// vector for the last accepted position; `token_emb` is the embedding
     /// of the next (draft) token. Returns the `[vocab]` logits for the
@@ -233,30 +280,6 @@ impl MtpWeights {
     /// defines the hidden width the weights are interpreted with.
     pub fn forward_logits(&self, hidden_state: &[f32], token_emb: &[f32]) -> Result<Vec<f32>> {
         let h = hidden_state.len();
-        ensure!(
-            h >= 1,
-            InvalidArgument,
-            "forward_logits: hidden_state must be non-empty"
-        );
-        ensure!(
-            token_emb.len() == h,
-            DimensionMismatch,
-            "forward_logits: token embedding length {} does not match hidden length {h}",
-            token_emb.len()
-        );
-        let eh_len = 2u64 * h as u64 * h as u64;
-        ensure!(
-            self.eh_proj.len() as u64 == eh_len,
-            DimensionMismatch,
-            "forward_logits: eh_proj has {} floats, expected [hidden, 2*{h}] = {eh_len}",
-            self.eh_proj.len()
-        );
-        ensure!(
-            self.shared_norm.len() == h,
-            DimensionMismatch,
-            "forward_logits: shared_norm length {} != hidden {h}",
-            self.shared_norm.len()
-        );
         ensure!(
             self.depth_norm.len() == h,
             DimensionMismatch,
@@ -276,19 +299,12 @@ impl MtpWeights {
             "forward_logits: vocabulary {vocab} exceeds the u32 token-id space"
         );
 
-        // [h ; emb]
-        let mut concat = Vec::with_capacity(2 * h);
-        concat.extend_from_slice(hidden_state);
-        concat.extend_from_slice(token_emb);
-        let mut hprime = matvec(&self.eh_proj, &concat, h, 2 * h)?;
-        rmsnorm(&mut hprime, &self.shared_norm, MTP_RMS_EPS);
-        let x = self.block.forward(&hprime)?;
+        let x = self.forward_shared(hidden_state, token_emb)?;
         let mut hdepth = x;
         rmsnorm(&mut hdepth, &self.depth_norm, MTP_RMS_EPS);
         matvec(&self.head, &hdepth, vocab, h)
     }
 }
-
 /// Dimensions used by the random initializer after clamping (DoS guard).
 pub(crate) fn clamped_dims(cfg: &MtpConfig) -> (usize, usize) {
     let hidden = cfg.hidden.clamp(1, MAX_INIT_HIDDEN);

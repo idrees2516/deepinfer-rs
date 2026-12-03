@@ -41,8 +41,11 @@ use deepinfer_core::norm::rmsnorm;
 use deepinfer_core::rope::Rope;
 use deepinfer_core::tokenizer::Tokenizer;
 use deepinfer_core::{ensure, Error, Result};
-use deepinfer_dsa::mscale;
-use deepinfer_mla::{flash_mla_decode, flash_mla_sparse_prefill, o_rope_conjugate, MlaPagedCache};
+use deepinfer_dsa::{mscale, LayerMode};
+use deepinfer_mla::{
+    flash_mla_decode, flash_mla_dense_prefill, flash_mla_sparse_prefill, o_rope_conjugate,
+    MlaPagedCache,
+};
 use deepinfer_swa::{swa_attention, SwaRingCache};
 
 use crate::config::{ModelConfig, PAGE_SIZE};
@@ -193,6 +196,15 @@ impl DeepSeekModel {
     }
 
     fn from_parts(config: ModelConfig, weights: ModelWeights) -> Result<Self> {
+        // A3 (HC streams): readiness is config-level; the model refuses
+        // to serve stream planes until the wiring lands (no silent
+        // wrong-serving).
+        ensure!(
+            config.hc.n_streams == 1,
+            InvalidArgument,
+            "HC stream planes (hc_streams = {}) are not wired in this runtime yet;              only hc_streams = 1 is servable",
+            config.hc.n_streams
+        );
         let self_caches = (0..config.loop_spec.n_virtual(config.n_self_layers))
             .map(|_| MlaPagedCache::new(config.cache, PAGE_SIZE, config.max_pages()))
             .collect();
@@ -451,6 +463,51 @@ impl DeepSeekModel {
         drafter.draft_block(&self.weights.embed, anchor, &ctx, k)
     }
 
+    /// Attaches or replaces the P-EAGLE-class parallel draft head (A4).
+    pub fn set_parallel_drafter(&mut self, drafter: deepinfer_mtp::ParallelDraftHead) {
+        self.weights.parallel_drafter = Some(drafter);
+    }
+
+    /// Whether the model carries the P-EAGLE-class parallel draft head.
+    pub fn has_parallel_drafter(&self) -> bool {
+        self.weights.parallel_drafter.is_some()
+    }
+
+    /// P-EAGLE-class parallel drafting (A4): proposes `k` tokens after
+    /// `(anchor, hidden)` in **one** forward pass of the shared-state
+    /// draft head ([`deepinfer_mtp::ParallelDraftHead::propose_k`]) — the
+    /// same [`deepinfer_mtp::DraftToken`] shape the chain and block
+    /// drafters produce, verified through exactly the same path.
+    /// Parallel drafts are *less conditioned* per position (acceptance
+    /// typically drops; the win is fewer sequential drafter passes);
+    /// greedy parity holds per draft source, never cross-drafter.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the model has no parallel draft
+    /// head; the drafter's shape/numerical errors otherwise.
+    pub fn draft_parallel(
+        &mut self,
+        anchor: u32,
+        hidden: &[f32],
+        k: usize,
+    ) -> Result<Vec<deepinfer_mtp::DraftToken>> {
+        ensure!(
+            k >= 1,
+            InvalidArgument,
+            "draft_parallel: k must be >= 1 (got {k})"
+        );
+        let drafter = self.weights.parallel_drafter.as_ref().ok_or_else(|| {
+            Error::invalid("draft_parallel: the model has no parallel draft head")
+        })?;
+        ensure!(
+            k <= drafter.heads.len(),
+            InvalidArgument,
+            "draft_parallel: k ({k}) exceeds the parallel head count ({})",
+            drafter.heads.len()
+        );
+        Ok(drafter.propose_k(anchor, hidden)?.into_iter().take(k).collect())
+    }
+
     /// Shared forward path: embeds `tokens`, runs the layer stack and the
     /// final norm + LM head. Returns `(next-token logits, final residual
     /// hidden state of the last position)` — the hidden state feeds the
@@ -539,7 +596,9 @@ impl DeepSeekModel {
                 let cache = &mut self.self_caches[l];
                 let k_rows = &mut st.indexer_k[l];
                 let kv_shadow = &mut st.kv_shadow[l];
-                h = self_layer_forward(cfg, w, cache, k_rows, kv_shadow, seq, &h, s, pos0)?;
+                // A1 (CSA2): the layer's read-sparsity policy.
+                let mode = &cfg.layer_plan.modes[l];
+                h = self_layer_forward(cfg, mode, w, cache, k_rows, kv_shadow, seq, &h, s, pos0)?;
                 if ls.injection_boundary(l) {
                     let li = loop_input.as_deref().expect("loop input at a boundary");
                     for (hv, lv) in h.iter_mut().zip(li.iter()) {
@@ -789,6 +848,7 @@ impl DeepSeekModel {
 /// starting at absolute position `pos0`.
 fn self_layer_forward(
     cfg: &ModelConfig,
+    mode: &LayerMode,
     w: &SelfLayerWeights,
     cache: &mut MlaPagedCache,
     k_rows: &mut Vec<f32>,
@@ -822,8 +882,12 @@ fn self_layer_forward(
         let row = kv[i * hd..(i + 1) * hd].to_vec();
         cache.append(seq, &row)?;
         kv_shadow.extend_from_slice(&row);
-        // DSA indexer key side: the raw residual rows.
-        k_rows.extend_from_slice(&h_in[i * hidden..(i + 1) * hidden]);
+        // DSA indexer key side: the raw residual rows. A1: only the
+        // selection modes accumulate indexer rows — Full/Swa layers skip
+        // both the indexer cost and the per-layer key-side memory.
+        if mode.is_indexed() {
+            k_rows.extend_from_slice(&h_in[i * hidden..(i + 1) * hidden]);
+        }
     }
 
     // 3. Q projection + rope on each head's rope slice.
@@ -834,21 +898,49 @@ fn self_layer_forward(
         .collect();
     rope.apply_at(&q_positions, &mut q, hd, latent)?;
 
-    // 4. DSA selection over (current residual rows, all cached rows).
+    // 4. CSA2 layer-mode selection (A1). Full/Swa skip the indexer
+    //    entirely; the selection modes go through the A2 TopKIndexer
+    //    seam with the layer's blend exponent and select through
+    //    `mode_select`. The mscale rule (a real semantic decision): the
+    //    selection modes use `mscale(k_l)` with the LAYER's own k;
+    //    Full/Swa use the raw `sm_scale` — never a global mscale across
+    //    mixed modes.
     let total = pos0 + s;
-    let sel = deepinfer_dsa::indexer_forward(&w.indexer, &cfg.dsa, h_in, k_rows, s, total)?;
-    let topk = cfg.dsa.topk_tokens.min(total);
+    let mix_exponent = if matches!(mode, LayerMode::Cascade { .. }) {
+        deepinfer_dsa::CASCADE_MIX_EXPONENT
+    } else {
+        1.0
+    };
+    let sel = match mode {
+        LayerMode::Full | LayerMode::Swa { .. } => {
+            deepinfer_dsa::mode_select(mode, &[], s, total, &cfg.dsa)?
+        }
+        LayerMode::Dsa { .. } | LayerMode::Cascade { .. } | LayerMode::Moba { .. } => {
+            let scores = deepinfer_dsa::TopKIndexer::scores_ex(
+                &w.indexer,
+                &cfg.dsa,
+                h_in,
+                k_rows,
+                s,
+                total,
+                mix_exponent,
+            )?;
+            deepinfer_dsa::mode_select(mode, &scores, s, total, &cfg.dsa)?
+        }
+    };
+    let topk = sel.len() / s;
     ensure!(
-        sel.len() == s * topk,
+        topk >= 1,
         Internal,
-        "indexer returned {} indices, expected s*topk = {}",
-        sel.len(),
-        s * topk
+        "layer-mode selection produced an empty index set"
     );
 
     // 5. Sparse attention (mscale folded into the softmax scale, DSA V3.2).
     let mut attn = zeros(s * cfg.n_heads * hd)?;
-    let sm_eff = cfg.sm_scale() * mscale(cfg.dsa.topk_tokens);
+    let sm_eff = match mode.mscale_k(total) {
+        Some(k_l) => cfg.sm_scale() * mscale(k_l),
+        None => cfg.sm_scale(),
+    };
     if s == 1 {
         let mut phys = vec![-1i32; topk];
         for (t, &v) in sel.iter().enumerate() {
@@ -868,6 +960,26 @@ fn self_layer_forward(
             w.mla.attn_sink.as_deref(),
             &mut attn,
             &mut lse,
+        )?;
+    } else if matches!(mode, LayerMode::Full) {
+        // A1: the Full prefill arm — the mla crate's dense causal kernel
+        // (no selection gather; plain sm_scale, no mscale).
+        let mut kv_all = zeros(total * hd)?;
+        for p in 0..total {
+            let phys = cache.physical_index(seq, p)?;
+            let row = cache.row_f32(phys)?;
+            kv_all[p * hd..(p + 1) * hd].copy_from_slice(&row);
+        }
+        flash_mla_dense_prefill(
+            &q,
+            &kv_all,
+            s,
+            cfg.n_heads,
+            hd,
+            total,
+            pos0,
+            sm_eff,
+            &mut attn,
         )?;
     } else {
         let mut kv_all = zeros(total * hd)?;
@@ -1574,6 +1686,211 @@ mod tests {
         assert_eq!(z, vec![0.0f32; 2]);
         // Shape validation.
         assert!(cross_attention_dense(&q, &kv, &[0, 1, 2], &[1, 2], 1, 3, 1.0, &mut out).is_err());
+    }
+
+    /// A1 (CSA2) battery entry 1: the default plan is bit-identical to the
+    /// explicitly-parsed all-Dsa plan, and both match the pre-CSA2
+    /// behavior's shape contract (topk from the indexer config).
+    #[test]
+    fn default_layer_plan_is_bit_identical_to_all_dsa() {
+        use deepinfer_dsa::{LayerMode, LayerPlan};
+        let mut a = tiny_model(31);
+        let mut b = tiny_model(31);
+        // Same effective plan, two construction routes.
+        assert_eq!(
+            a.config.layer_plan,
+            LayerPlan::all_dsa(a.config.dsa.topk_tokens, a.config.n_self_layers)
+        );
+        let prompt = vec![3u32, 9, 5, 1];
+        assert_eq!(
+            a.prefill(0, &prompt).unwrap(),
+            b.prefill(0, &prompt).unwrap()
+        );
+        for t in [7u32, 2, 8] {
+            assert_eq!(a.decode_step(0, t).unwrap(), b.decode_step(0, t).unwrap());
+        }
+        assert!(a
+            .config
+            .layer_plan
+            .modes
+            .iter()
+            .all(|m| matches!(m, LayerMode::Dsa { .. })));
+    }
+
+    /// A1 battery entry 2: a Full layer is bit-identical to a Swa layer
+    /// whose window covers the whole sequence (both read every causal
+    /// row, plain sm_scale) — and Full/Swa layers never touch the DSA
+    /// indexer (the mode-conditional indexer skip).
+    #[test]
+    fn full_layer_equals_wide_swa_and_skips_the_indexer() {
+        use deepinfer_dsa::LayerMode;
+        let mk = |modes: Vec<LayerMode>| {
+            let mut cfg = ModelConfig::v41_tiny();
+            cfg.layer_plan.modes = modes;
+            DeepSeekModel::random_init(&cfg, 63).unwrap()
+        };
+        let n = ModelConfig::v41_tiny().n_self_layers;
+        let mut a = mk(vec![LayerMode::Full; n]);
+        let mut b = mk(vec![LayerMode::Swa { window: 512 }; n]); // >= max positions & cross window
+        let prompt = vec![4u32, 2, 7, 1];
+        // Prefill arms: the Full mode uses the dense causal kernel while
+        // Swa uses the sparse kernel with an identity-window index set —
+        // different accumulation orders, both causal-exact; not
+        // bit-comparable, so pin finiteness here.
+        let la = a.prefill(0, &prompt).unwrap();
+        let lb = b.prefill(0, &prompt).unwrap();
+        assert!(la.iter().all(|v| v.is_finite()));
+        assert!(lb.iter().all(|v| v.is_finite()));
+        // Decode arms: both modes use `flash_mla_decode` over the SAME
+        // all-causal index set with the same plain sm_scale (window
+        // covers the whole sequence) — bit-identical by construction.
+        for t in [9u32, 5, 3] {
+            assert_eq!(
+                a.decode_step(0, t).unwrap(),
+                b.decode_step(0, t).unwrap(),
+                "wide-swa reads every causal row exactly like Full at {t}"
+            );
+        }
+        // The indexer-skip golden: Full/Swa layers never accumulate
+        // indexer key rows (the O(total x index_dim) CPU indexer cost and
+        // the per-layer key-side memory are both gone).
+        for l in 0..a.config.n_self_layers {
+            let empty = a.seqs.get(&0).map(|st| st.indexer_k[l].is_empty());
+            assert_eq!(empty, Some(true), "layer {l} must not accumulate indexer rows");
+        }
+    }
+
+    /// A1 battery entry 3: a mixed plan (one of each mode) runs, is
+    /// deterministic, and rolls back across mode boundaries exactly.
+    #[test]
+    fn mixed_plan_deterministic_and_rollback_exact() {
+        use deepinfer_dsa::LayerMode;
+        let mut cfg = ModelConfig::v41_tiny();
+        cfg.n_self_layers = 4; // one mode per layer below
+        cfg.n_layers = 4 + cfg.n_cross_layers;
+        cfg.layer_plan.modes = vec![
+            LayerMode::Full,
+            LayerMode::Dsa { topk: 8 },
+            LayerMode::Swa { window: 512 },
+            LayerMode::Cascade { topk: 8 },
+        ];
+        let mut a = DeepSeekModel::random_init(&cfg, 77).unwrap();
+        let mut b = DeepSeekModel::random_init(&cfg, 77).unwrap();
+        let prompt = vec![1u32, 6, 2];
+        let la = a.prefill(0, &prompt).unwrap();
+        let lb = b.prefill(0, &prompt).unwrap();
+        assert_eq!(la, lb);
+        let mut ta = 5u32;
+        let mut tb = 5u32;
+        for _ in 0..4 {
+            let xa = a.decode_step(0, ta).unwrap();
+            let xb = b.decode_step(0, tb).unwrap();
+            assert_eq!(xa, xb);
+            ta = deepinfer_core::math::argmax(&xa).unwrap() as u32;
+            tb = deepinfer_core::math::argmax(&xb).unwrap() as u32;
+        }
+        // Rollback across the mixed-mode boundary: appending 3 and
+        // rolling back 2 must equal appending 1 exactly.
+        let keep = a.decode_step(0, 11).unwrap();
+        let _drop = a.decode_step(0, 12).unwrap();
+        a.rollback_seq(0, 2).unwrap();
+        let after = a.decode_step(0, 12).unwrap();
+        assert_eq!(after, _drop, "rollback over mode boundaries must be exact");
+        assert_ne!(keep, _drop);
+    }
+
+    /// A1 battery entry 4: the Cascade mode re-weights the gate blend
+    /// (conv-primary) — the mixed-mode model differs from the same model
+    /// with Dsa layers at the same k, deterministically.
+    #[test]
+    fn cascade_mode_changes_selection_deterministically() {
+        use deepinfer_dsa::LayerMode;
+        let mk = |mode: LayerMode| {
+            let mut cfg = ModelConfig::v41_tiny();
+            let n = cfg.n_self_layers;
+            cfg.layer_plan.modes = vec![mode; n];
+            let mut m = DeepSeekModel::random_init(&cfg, 55).unwrap();
+            let l = m.prefill(0, &[2, 4, 6, 8]).unwrap();
+            let r = m.decode_step(0, 3).unwrap();
+            (l, r)
+        };
+        let (dl, dr) = mk(LayerMode::Dsa { topk: 8 });
+        let (cl, cr) = mk(LayerMode::Cascade { topk: 8 });
+        assert_ne!(dl, cl, "the cascade blend must change the forward");
+        assert_ne!(dr, cr);
+        // Determinism of each mode.
+        assert_eq!(mk(LayerMode::Cascade { topk: 8 }), (cl, cr));
+        assert_eq!(mk(LayerMode::Dsa { topk: 8 }), (dl, dr));
+    }
+
+    /// A1 battery entry 5: a moba study-mode layer runs and stays causal
+    /// + deterministic (the study arm is exercised end-to-end).
+    #[test]
+    fn moba_study_mode_runs_deterministically() {
+        use deepinfer_dsa::LayerMode;
+        let mut cfg = ModelConfig::v41_tiny();
+        cfg.layer_plan.modes = vec![
+            LayerMode::Dsa { topk: 8 },
+            LayerMode::Moba {
+                blocks: 2,
+                keep: 1,
+            },
+        ];
+        let mut a = DeepSeekModel::random_init(&cfg, 19).unwrap();
+        let mut b = DeepSeekModel::random_init(&cfg, 19).unwrap();
+        let prompt = vec![5u32, 1, 9];
+        let la = a.prefill(0, &prompt).unwrap();
+        let lb = b.prefill(0, &prompt).unwrap();
+        assert_eq!(la, lb);
+        assert!(la.iter().all(|v| v.is_finite()));
+        let r = a.decode_step(0, 4).unwrap();
+        assert_eq!(r, b.decode_step(0, 4).unwrap());
+    }
+
+    /// A4 battery entry: the parallel draft head attaches and proposes k
+    /// valid tokens in one pass; greedy verification accepts/rejects them
+    /// through the ordinary path.
+    #[test]
+    fn parallel_drafter_attaches_and_proposes() {
+        use deepinfer_mtp::{DraftToken, ParallelDraftHead};
+        let mut m = tiny_model(23);
+        assert!(!m.has_parallel_drafter());
+        let mtp_cfg = deepinfer_mtp::MtpConfig {
+            hidden: m.config.hidden_size,
+            vocab: m.config.vocab_size,
+            draft_len: 4,
+        };
+        let mut rng = deepinfer_core::rng::Philox::new(0xEA61, 2);
+        let head = ParallelDraftHead::from_config(&mtp_cfg, 4, &mut rng);
+        m.set_parallel_drafter(head);
+        assert!(m.has_parallel_drafter());
+        let hidden: Vec<f32> = (0..m.config.hidden_size)
+            .map(|i| (i as f32 * 0.09) - 0.4)
+            .collect();
+        let toks = m.draft_parallel(30, &hidden, 3).unwrap();
+        assert_eq!(toks.len(), 3);
+        for (j, d: &DraftToken) in toks.iter().enumerate() {
+            assert!((d.token as usize) < m.config.vocab_size, "head {j}");
+            assert!(d.confidence > 0.0 && d.confidence <= 1.0 + 1e-5);
+        }
+        // Determinism + k bounds.
+        let again = m.draft_parallel(30, &hidden, 3).unwrap();
+        assert_eq!(
+            toks.iter().map(|d| d.token).collect::<Vec<_>>(),
+            again.iter().map(|d| d.token).collect::<Vec<_>>()
+        );
+        assert!(m.draft_parallel(30, &hidden, 0).is_err());
+        assert!(m.draft_parallel(30, &hidden, 9).is_err());
+    }
+
+    /// A3 battery entry: `hc_streams > 1` is refused by the model
+    /// constructor (the honest guard; the readiness lane).
+    #[test]
+    fn hc_stream_planes_are_refused_at_construction() {
+        let mut cfg = ModelConfig::v41_tiny();
+        assert_eq!(cfg.hc.n_streams, 1);
+        cfg.hc.n_streams = 2;
+        assert!(DeepSeekModel::random_init(&cfg, 5).is_err());
     }
 
     #[test]

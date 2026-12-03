@@ -33,6 +33,50 @@ pub trait DraftModel {
     /// One draft step: propose the token following `(last_token, hidden)`,
     /// where `hidden` is the main model's hidden state at `last_token`.
     fn draft_step(&mut self, last_token: u32, hidden: &[f32]) -> Result<DraftToken>;
+
+    /// Parallel multi-token drafting (A4, P-EAGLE-class,
+    /// arXiv:2602.01469): propose `k` tokens after
+    /// `(anchor_token, anchor_hidden)` — the drafter-side bottleneck the
+    /// sequential chain hits when k drafter passes per round dominate.
+    ///
+    /// The **default implementation preserves the sequential chain
+    /// semantics exactly**: `k` chained [`DraftModel::draft_step`] calls
+    /// from the anchor (each conditioning on the anchor hidden state and
+    /// the previous proposal — the offline DSpark drafting contract), so
+    /// every existing drafter and trait-object consumer stays
+    /// bit-compatible. Parallel heads ([`crate::ParallelDraftHead`])
+    /// override it with a one-pass shared-state proposal.
+    ///
+    /// The honest invariant: a parallel proposal is *less conditioned*
+    /// per position, so per-token acceptance typically drops; the win is
+    /// fewer sequential drafter passes. Greedy parity holds **per draft
+    /// source** — spec(ON) == spec(OFF) for the same drafter — and is
+    /// never compared cross-drafter.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when `k < 1`; the implementation's
+    /// draft-step errors otherwise.
+    fn draft_parallel(
+        &mut self,
+        anchor_token: u32,
+        anchor_hidden: &[f32],
+        k: usize,
+    ) -> Result<Vec<DraftToken>> {
+        ensure!(
+            k >= 1,
+            InvalidArgument,
+            "draft_parallel: k must be >= 1 (got {k})"
+        );
+        let mut out = Vec::with_capacity(k);
+        let mut last = anchor_token;
+        for _ in 0..k {
+            let d = self.draft_step(last, anchor_hidden)?;
+            last = d.token;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
     /// The draft module's configuration.
     fn config(&self) -> &MtpConfig;
 }
@@ -188,6 +232,31 @@ mod tests {
         assert_eq!(d.embedding.len(), 5);
         let tok = d.draft_step(2, &[0.5]).unwrap();
         assert!((tok.token as usize) < 5);
+    }
+
+    #[test]
+    fn draft_parallel_default_is_the_chained_draft_step() {
+        // The A4 compatibility golden: the trait's default
+        // `draft_parallel` is exactly k chained draft_step calls from the
+        // anchor (chain semantics preserved for every existing drafter).
+        let mut rng = Philox::new(0xD2A9, 9);
+        let mut draft = NextNetDraft::from_config(&tiny_cfg(), &mut rng);
+        let h: Vec<f32> = (0..8).map(|i| (i as f32) * 0.25 - 0.9).collect();
+        let got = draft.draft_parallel(4, &h, 3).unwrap();
+        let mut want = Vec::new();
+        let mut last = 4u32;
+        for _ in 0..3 {
+            let d = draft.draft_step(last, &h).unwrap();
+            last = d.token;
+            want.push(d);
+        }
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g.token, w.token);
+            assert_eq!(g.confidence, w.confidence);
+            assert_eq!(g.logits, w.logits);
+        }
+        assert!(draft.draft_parallel(4, &h, 0).is_err());
     }
 
     #[test]

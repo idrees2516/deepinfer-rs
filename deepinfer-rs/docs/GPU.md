@@ -851,3 +851,29 @@ freeze is the deliberate decision (not bit-rot): the crate stays
 compiled (goldens green), documented here, and revisitable if
 CUDA-Rust stabilizes a serve-class operator surface. All new kernel
 work lands in `crates/kernels` (NVRTC JIT + the offline compile gate).
+
+## CSA2 layer modes (A1) — mode matrix and retention classes
+
+Per-layer read-sparsity policies over the same MLA caches (`dsa::mode`):
+KV rows are always written; a mode changes which rows a layer reads and
+whether the indexer runs.
+
+| Mode | Indexer | Read set | mscale | Device dispatch |
+|---|---|---|---|---|
+| `Full` | skipped (no `indexer_k`) | all causal rows | none (`sm_scale`) | dense prefill kernel / all-indices decode |
+| `Dsa{k}` | thunder+conv+gate | top-k per query | `mscale(k)` | `di_serve_thunder_logits` + `dot_scores` |
+| `Swa{w}` | skipped | trailing `w` rows | none | window kernel |
+| `Cascade{k}` | conv-primary blend (`CASCADE_MIX_EXPONENT`) | top-k per query | `mscale(k)` | thunder/conv launches |
+| `Moba{b,keep}` | block-affinity gating | kept blocks' causal members | `mscale(keep*ceil(n/b))` | study mode |
+
+Retention classes (`LayerPlan::retention_bounds`): `Full`/`Moba` are
+unbounded (paged-full); `Swa{w}` and `Dsa`/`Cascade` under an
+`extrapolation_window` are bounded to `w` rows — ring-backed candidates;
+the last self layer always carries the cross-reader bound
+`cross_attn_window + runtime_backtracking_tokens`. The device-side
+per-layer page budgets + ring-backed pools are the named follow-up.
+
+HC streams (A3, readiness): `hc_streams` N = N activation planes in serve
+graphs (N=2 doubles activation DRAM — memory math first; the runtime
+refuses N > 1 until the planes land). LSA (A2): paper published, kernels
+pending, seam landed (`TopKIndexer` + the paged-cache `fetch_hook`).

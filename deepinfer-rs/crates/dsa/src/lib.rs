@@ -16,15 +16,25 @@
 //! * **cascade conv** ([`conv_scores`]) — the spatial branch: causal
 //!   depthwise convolutions over the key sequence followed by a gated
 //!   RMSNorm;
-//! * **coefficient gating** ([`gate_and_combine`]) — per-query sigmoid
-//!   gates blend the two branches;
-//! * **selection** ([`select_top_k`]) — block-wise pre-selection followed
-//!   by a global top-k with deterministic tie-breaking, plus the V3.2
-//!   [`mscale`] constant and context extrapolation.
+//! * **coefficient gating** ([`gate_and_combine`], and the gate-exponent
+//!   variant [`gate_and_combine_exponent`] behind the Cascade layer
+//!   mode) — per-query sigmoid gates blend the two branches;
+//! * **selection** ([`select_top_k`], and the layer-mode dispatch
+//!   [`mode_select`]) — block-wise pre-selection followed by a global
+//!   top-k with deterministic tie-breaking, plus the V3.2 [`mscale`]
+//!   constant and context extrapolation.
+//! * **layer modes** ([`mode`]) — the CSA2 axis: per-layer read-sparsity
+//!   policies ([`LayerMode`], [`LayerPlan`]) over the same MLA caches;
+//! * **indexer seam** ([`TopKIndexer`]) — the trait the runtime's step-4
+//!   call site goes through, with the lightning indexer as the only
+//!   in-tree impl and the LSA neural-memory indexer shape reserved in
+//!   [`lsa`] (landing gated on FlashMLA LSA kernels).
 //!
-//! [`indexer_forward`] chains all stages end-to-end. The causal clip keeps
-//! keys `j <= i` (the V3.2 "current token" fix); masked entries carry the
-//! `-inf` score sentinel and are never selected.
+//! [`indexer_scores`] is the score stage (projections + branches + gate
+//! blend); [`indexer_forward`] chains scores + selection end-to-end (the
+//! `Dsa` layer-mode arm). The causal clip keeps keys `j <= i` (the V3.2
+//! "current token" fix); masked entries carry the `-inf` score sentinel
+//! and are never selected.
 //!
 //! ## Fidelity notes / modeling choices
 //!
@@ -51,14 +61,21 @@
 pub mod config;
 pub mod conv;
 pub mod gate;
+pub mod lsa;
+pub mod mode;
 pub mod select;
 pub mod thunder;
 pub mod weights;
 
 pub use config::LightningIndexerConfig;
 pub use conv::conv_scores;
-pub use gate::gate_and_combine;
-pub use select::{mscale, select_top_k};
+pub use gate::{gate_and_combine, gate_and_combine_exponent};
+pub use lsa::NeuralMemoryIndexer;
+pub use mode::{
+    narrow_extrapolation, LayerMode, LayerPlan, ModeDefaults, CASCADE_MIX_EXPONENT, MAX_MODES,
+    MAX_MODE_PARAM,
+};
+pub use select::{block_gate_indices, mode_select, mscale, select_top_k};
 pub use thunder::thunder_scores;
 pub use weights::{conv_norm_gain_from_wk, LightningIndexerWeights};
 
@@ -101,26 +118,33 @@ pub(crate) fn ensure_scores_valid(x: &[f32], name: &str) -> Result<()> {
     Ok(())
 }
 
-/// End-to-end lightning-indexer forward pass.
+/// The lightning-indexer **score stage** (the LSA seam's lightning arm and
+/// the runtime's layer-mode step 4): projects `q_hidden` (`[s_q, hidden]`)
+/// and `k_hidden` (`[s_kv, hidden]`) through `wq`/`wk` into index-dim
+/// vectors, computes the per-query head weights `w_i = weights_proj @ q_i`,
+/// scores with the thunder and conv branches (both causally clipped), and
+/// blends them with coefficient gating (driven by the RAW hidden queries
+/// and their sequence mean).
 ///
-/// Projects `q_hidden` (`[s_q, hidden]`) and `k_hidden` (`[s_kv, hidden]`)
-/// through `wq`/`wk` into index-dim vectors, computes the per-query head
-/// weights `w_i = weights_proj @ q_i`, scores with the thunder and conv
-/// branches (both causally clipped), blends them with coefficient gating
-/// (driven by the RAW hidden queries and their sequence mean), and selects
-/// the top-k key positions with [`select_top_k`] (including any
-/// `extrapolation_window` restriction).
+/// `mix_exponent == 1.0` is the neutral blend (bit-identical to the
+/// historical DSA path); the [`LayerMode::Cascade`] arm passes
+/// [`CASCADE_MIX_EXPONENT`] — see [`gate_and_combine_exponent`].
 ///
-/// Returns `[s_q, K]` with `K = min(topk_tokens, s_kv)`: per query, the
-/// selected key positions sorted ascending, padded with `-1`.
-pub fn indexer_forward(
+/// Returns the blended `[s_q, s_kv]` score matrix: the `-inf` causal
+/// sentinel is preserved, never selected by [`select_top_k`] /
+/// [`mode_select`].
+///
+/// # Errors
+/// See [`indexer_forward`] (both share the validation set).
+pub fn indexer_scores(
     w: &LightningIndexerWeights,
     cfg: &LightningIndexerConfig,
     q_hidden: &[f32],
     k_hidden: &[f32],
     s_q: usize,
     s_kv: usize,
-) -> Result<Vec<i32>> {
+    mix_exponent: f32,
+) -> Result<Vec<f32>> {
     ensure!(
         cfg.hidden_size >= 1,
         InvalidArgument,
@@ -254,9 +278,98 @@ pub fn indexer_forward(
     )?;
     let gain = weights::conv_norm_gain_from_wk(&w.wk, index_dim, hidden);
     let conv = conv_scores(&q, &k, s_q, s_kv, index_dim, &w.conv_weights, &gain, true)?;
-    gate_and_combine(q_hidden, s_q, hidden, &w.gate_proj, &mut thunder, &conv)?;
+    gate_and_combine_exponent(
+        q_hidden,
+        s_q,
+        hidden,
+        &w.gate_proj,
+        &mut thunder,
+        &conv,
+        mix_exponent,
+    )?;
 
-    select_top_k(&thunder, s_q, s_kv, cfg)
+    Ok(thunder)
+}
+
+/// End-to-end lightning-indexer forward pass (the `Dsa` layer-mode arm):
+/// [`indexer_scores`] with the neutral blend, then [`select_top_k`].
+///
+/// Returns `[s_q, K]` with `K = min(topk_tokens, s_kv)`: per query, the
+/// selected key positions sorted ascending, padded with `-1`.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] / [`Error::OutOfRange`] on non-positive
+/// config fields; [`Error::DimensionMismatch`] on any weight- or
+/// input-shape disagreement; [`Error::CapacityExceeded`] on size
+/// overflow; [`Error::Numerical`] on non-finite inputs or scores.
+pub fn indexer_forward(
+    w: &LightningIndexerWeights,
+    cfg: &LightningIndexerConfig,
+    q_hidden: &[f32],
+    k_hidden: &[f32],
+    s_q: usize,
+    s_kv: usize,
+) -> Result<Vec<i32>> {
+    let scores = indexer_scores(w, cfg, q_hidden, k_hidden, s_q, s_kv, 1.0)?;
+    select_top_k(&scores, s_q, s_kv, cfg)
+}
+
+/// The A2 LSA seam: the indexer abstraction the runtime's step-4 call
+/// site goes through. The lightning indexer (thunder + conv + gate +
+/// select, unchanged math) is the only in-tree implementation; the LSA
+/// neural-memory indexer shape (FlashMemory-DeepSeek-V4,
+/// arXiv:2606.09079 — a *neural memory* state scored proactively,
+/// returning positions before they are paged in) lands behind this trait
+/// once FlashMLA ships the kernels (P2-12). See [`lsa`].
+pub trait TopKIndexer {
+    /// The blended `[s_q, s_kv]` score matrix (`-inf` sentinel preserved);
+    /// `mix_exponent == 1.0` is the neutral blend (see
+    /// [`gate_and_combine_exponent`]).
+    ///
+    /// # Errors
+    /// Implementation-defined; the lightning arm mirrors
+    /// [`indexer_scores`].
+    fn scores_ex(
+        &self,
+        cfg: &LightningIndexerConfig,
+        q_hidden: &[f32],
+        k_hidden: &[f32],
+        s_q: usize,
+        s_kv: usize,
+        mix_exponent: f32,
+    ) -> Result<Vec<f32>>;
+
+    /// Selection over the neutral-blend scores (the default `Dsa` arm:
+    /// [`select_top_k`]).
+    ///
+    /// # Errors
+    /// Implementation-defined; the lightning arm mirrors
+    /// [`indexer_forward`].
+    fn select(
+        &self,
+        cfg: &LightningIndexerConfig,
+        q_hidden: &[f32],
+        k_hidden: &[f32],
+        s_q: usize,
+        s_kv: usize,
+    ) -> Result<Vec<i32>> {
+        let scores = self.scores_ex(cfg, q_hidden, k_hidden, s_q, s_kv, 1.0)?;
+        select_top_k(&scores, s_q, s_kv, cfg)
+    }
+}
+
+impl TopKIndexer for LightningIndexerWeights {
+    fn scores_ex(
+        &self,
+        cfg: &LightningIndexerConfig,
+        q_hidden: &[f32],
+        k_hidden: &[f32],
+        s_q: usize,
+        s_kv: usize,
+        mix_exponent: f32,
+    ) -> Result<Vec<f32>> {
+        indexer_scores(self, cfg, q_hidden, k_hidden, s_q, s_kv, mix_exponent)
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +516,56 @@ mod tests {
         assert!(indexer_forward(&w, &bad_cfg, &qh, &kh, 2, 2).is_err());
         let nan_qh = vec![f32::NAN; 2 * cfg.hidden_size];
         assert!(indexer_forward(&w, &cfg, &nan_qh, &kh, 2, 2).is_err());
+    }
+
+    #[test]
+    fn trait_select_matches_indexer_forward() {
+        // The A2 seam golden: the TopKIndexer trait call equals the
+        // end-to-end convenience wrapper for every (seed, shape) pair.
+        let cfg = small_cfg();
+        for seed in [0xA2u64, 0xA3, 0xA4] {
+            let mut rng = Philox::new(seed, 5);
+            let w = LightningIndexerWeights::from_config(&cfg, &mut rng);
+            let (s_q, s_kv) = (5, 8);
+            let qh = random_vec(&mut rng, s_q * cfg.hidden_size, 1.0);
+            let kh = random_vec(&mut rng, s_kv * cfg.hidden_size, 1.0);
+            let a = indexer_forward(&w, &cfg, &qh, &kh, s_q, s_kv).unwrap();
+            let b: Vec<i32> = TopKIndexer::select(&w, &cfg, &qh, &kh, s_q, s_kv).unwrap();
+            let c = w.select(&cfg, &qh, &kh, s_q, s_kv).unwrap();
+            assert_eq!(a, b, "trait call must match indexer_forward (seed {seed})");
+            assert_eq!(a, c, "inherent trait call must match (seed {seed})");
+        }
+    }
+
+    #[test]
+    fn cascade_exponent_changes_scores_neutrally_identity() {
+        let cfg = small_cfg();
+        let mut rng = Philox::new(0xCA5C, 2);
+        let w = LightningIndexerWeights::from_config(&cfg, &mut rng);
+        let (s_q, s_kv) = (6, 9);
+        let qh = random_vec(&mut rng, s_q * cfg.hidden_size, 1.0);
+        let kh = random_vec(&mut rng, s_kv * cfg.hidden_size, 1.0);
+        // Neutral exponent: bit-identical to the Dsa score stage.
+        let a = indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, 1.0).unwrap();
+        let b = TopKIndexer::scores_ex(&w, &cfg, &qh, &kh, s_q, s_kv, 1.0).unwrap();
+        assert_eq!(a, b);
+        // The cascade exponent (conv-primary prior) changes the blend.
+        let c = indexer_scores(
+            &w,
+            &cfg,
+            &qh,
+            &kh,
+            s_q,
+            s_kv,
+            CASCADE_MIX_EXPONENT,
+        )
+        .unwrap();
+        assert_eq!(c.len(), a.len());
+        assert_ne!(c, a, "the cascade blend must differ from the neutral one");
+        assert!(c.iter().all(|v| v.is_finite() || v == f32::NEG_INFINITY));
+        // Invalid exponents are rejected by the score stage.
+        assert!(indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, 0.0).is_err());
+        assert!(indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, f32::NAN).is_err());
     }
 
     #[test]

@@ -81,6 +81,10 @@ pub(crate) struct ModelWeights {
     /// init does not synthesize one; attached by [`crate::loader`] or
     /// [`crate::DeepSeekModel::set_block_drafter`]).
     pub(crate) block_drafter: Option<deepinfer_mtp::BlockDrafter>,
+    /// P-EAGLE-class parallel draft head (A4; optional — attached by
+    /// [`crate::DeepSeekModel::set_parallel_drafter`]; random init does
+    /// not synthesize one).
+    pub(crate) parallel_drafter: Option<deepinfer_mtp::ParallelDraftHead>,
     /// Shared RoPE table (built once from the config; cloned into each
     /// layer's `MlaWeights`).
     pub(crate) rope: Rope,
@@ -335,6 +339,7 @@ pub(crate) fn random_init(cfg: &ModelConfig, seed: u64) -> Result<ModelWeights> 
         cross_layers,
         mtp: Some(mtp),
         block_drafter: None,
+        parallel_drafter: None,
         rope,
     })
 }

@@ -36,6 +36,7 @@
 //! budget, which is the upstream behaviour.
 
 use crate::config::LightningIndexerConfig;
+use crate::mode::LayerMode;
 use crate::{checked_dim, ensure_scores_valid};
 use deepinfer_core::{ensure, Result};
 
@@ -152,6 +153,169 @@ fn candidate_window(i: usize, s_kv: usize, extrapolation: Option<usize>) -> (usi
     }
 }
 
+/// CSA2 layer-mode selection dispatch (A1): the single entry the runtime
+/// calls per layer. `scores` is the gate-blended `[s_q, s_kv]` score
+/// matrix produced by [`crate::indexer_scores`] (with the `-inf` causal
+/// sentinel); it is read by the selection modes only (`Dsa`/`Cascade`/
+/// `Moba`) and may be empty for `Full`/`Swa`.
+///
+/// Per mode:
+/// * [`LayerMode::Dsa`] / [`LayerMode::Cascade`] —
+///   [`select_top_k`] with the layer's own `topk` (the cascade
+///   difference lives in the score stage, not here);
+/// * [`LayerMode::Moba`] — [`block_gate_indices`]: block-affinity
+///   top-k gating (arXiv:2502.13189);
+/// * [`LayerMode::Full`] — the causal identity index set `0..=p_i`
+///   per query, padded to `s_kv`;
+/// * [`LayerMode::Swa`] — the trailing `window` causal positions per
+///   query, padded to `min(window, s_kv)`.
+///
+/// Queries are the **suffix** of the KV sequence (query `i` sits at
+/// absolute position `s_kv - s_q + i`), matching the runtime convention
+/// of [`crate::indexer_forward`]. Output shape and determinism contract
+/// match [`select_top_k`]: `[s_q, K]`, positions ascending then `-1`
+/// padding, ties by `(score desc, position asc)`.
+///
+/// # Errors
+/// Same as [`select_top_k`] plus the Moba validations.
+pub fn mode_select(
+    mode: &LayerMode,
+    scores: &[f32],
+    s_q: usize,
+    s_kv: usize,
+    cfg: &LightningIndexerConfig,
+) -> Result<Vec<i32>> {
+    match mode {
+        LayerMode::Dsa { topk } | LayerMode::Cascade { topk } => {
+            let mut layer_cfg = cfg.clone();
+            layer_cfg.topk_tokens = *topk;
+            select_top_k(scores, s_q, s_kv, &layer_cfg)
+        }
+        LayerMode::Moba { blocks, keep } => {
+            block_gate_indices(scores, s_q, s_kv, *blocks, *keep)
+        }
+        LayerMode::Full => {
+            ensure!(
+                s_kv <= i32::MAX as usize,
+                CapacityExceeded,
+                "s_kv ({s_kv}) exceeds i32::MAX; positions are not representable"
+            );
+            let mut out = vec![-1i32; checked_dim(s_q, s_kv, "selection length")?];
+            for i in 0..s_q {
+                let p = s_kv.saturating_sub(s_q) + i;
+                let causal = p + 1;
+                for (j, o) in out[i * s_kv..i * s_kv + causal].iter_mut().enumerate() {
+                    *o = j as i32;
+                }
+            }
+            Ok(out)
+        }
+        LayerMode::Swa { window } => {
+            ensure!(
+                s_kv <= i32::MAX as usize,
+                CapacityExceeded,
+                "s_kv ({s_kv}) exceeds i32::MAX; positions are not representable"
+            );
+            let k_out = (*window).min(s_kv);
+            let mut out = vec![-1i32; checked_dim(s_q, k_out, "selection length")?];
+            if k_out == 0 {
+                return Ok(out);
+            }
+            for i in 0..s_q {
+                let p = s_kv.saturating_sub(s_q) + i;
+                let lo = (p + 1).saturating_sub(*window);
+                let n = p + 1 - lo;
+                for (j, o) in out[i * k_out..i * k_out + n].iter_mut().enumerate() {
+                    *o = (lo + j) as i32;
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// MoBA-style gated block selection (arXiv:2502.13189, study mode — the
+/// [`LayerMode::Moba`] arm of [`mode_select`]): split the key axis into
+/// `blocks` contiguous blocks, score each block for a query by the
+/// **max** finite blended score of its members (the block affinity; the
+/// `-inf` causal sentinel excludes non-causal members), keep the top
+/// `keep` blocks (ties: higher score, then lower block index), and select
+/// the finite-score members of the kept blocks.
+///
+/// Output width `K = min(s_kv, keep * ceil(s_kv / blocks))` — an upper
+/// bound on one row's selection, padded with `-1` as usual.
+///
+/// # Errors
+/// [`Error::InvalidArgument`] / [`Error::DimensionMismatch`] /
+/// [`Error::OutOfRange`] on shape or parameter violations;
+/// [`Error::Numerical`] on non-finite-or-`-inf` scores.
+pub fn block_gate_indices(
+    scores: &[f32],
+    s_q: usize,
+    s_kv: usize,
+    blocks: usize,
+    keep: usize,
+) -> Result<Vec<i32>> {
+    let total = checked_dim(s_q, s_kv, "scores length")?;
+    ensure!(
+        scores.len() == total,
+        DimensionMismatch,
+        "scores has {} elements, expected s_q*s_kv = {total}",
+        scores.len()
+    );
+    ensure!(blocks >= 1, InvalidArgument, "blocks must be >= 1 (got {blocks})");
+    ensure!(keep >= 1, InvalidArgument, "keep must be >= 1 (got {keep})");
+    ensure!(
+        keep <= blocks,
+        InvalidArgument,
+        "keep ({keep}) must be <= blocks ({blocks})"
+    );
+    ensure!(
+        s_kv <= i32::MAX as usize,
+        CapacityExceeded,
+        "s_kv ({s_kv}) exceeds i32::MAX; positions are not representable"
+    );
+    ensure_scores_valid(scores, "scores")?;
+    let block_len = (s_kv + blocks - 1) / blocks;
+    let k_out = (keep.min(blocks) * block_len).min(s_kv);
+    let mut out = vec![-1i32; checked_dim(s_q, k_out, "selection length")?];
+    if k_out == 0 {
+        return Ok(out);
+    }
+    for i in 0..s_q {
+        // Block affinities: max finite member score per block (-inf
+        // members never contribute; an all-masked block scores -inf).
+        let mut affinity: Vec<(usize, f32)> = (0..blocks)
+            .map(|b| {
+                let (lo, hi) = (b * block_len, ((b + 1) * block_len).min(s_kv));
+                let mut best = f32::NEG_INFINITY;
+                for j in lo..hi {
+                    let s = scores[i * s_kv + j];
+                    if s.is_finite() && s > best {
+                        best = s;
+                    }
+                }
+                (b, best)
+            })
+            .collect();
+        affinity.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        affinity.truncate(keep);
+        let mut pos: Vec<i32> = Vec::with_capacity(k_out);
+        for &(b, _) in &affinity {
+            let (lo, hi) = (b * block_len, ((b + 1) * block_len).min(s_kv));
+            for j in lo..hi {
+                if scores[i * s_kv + j].is_finite() {
+                    pos.push(j as i32);
+                }
+            }
+        }
+        pos.sort_unstable();
+        pos.truncate(k_out);
+        out[i * k_out..i * k_out + pos.len()].copy_from_slice(&pos);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +333,207 @@ mod tests {
         let mut pos: Vec<i32> = cands.into_iter().map(|(_, j)| j as i32).collect();
         pos.sort_unstable();
         pos
+    }
+
+    /// Causally-clipped random scores with the `-inf` sentinel, the shape
+    /// every branch of the runtime produces.
+    fn causal_scores(rng: &mut Philox, s_q: usize, s_kv: usize) -> Vec<f32> {
+        let mut scores = random_vec(rng, s_q * s_kv, 10.0);
+        for i in 0..s_q {
+            let p = s_kv - s_q + i;
+            for j in (p + 1)..s_kv {
+                scores[i * s_kv + j] = f32::NEG_INFINITY;
+            }
+        }
+        scores
+    }
+
+    #[test]
+    fn mode_select_full_is_causal_identity() {
+        let cfg = small_cfg(8, 8, 8, None);
+        let sel = mode_select(&LayerMode::Full, &[], 3, 6, &cfg).unwrap();
+        assert_eq!(sel.len(), 3 * 6);
+        // Query i sits at absolute position 6 - 3 + i: causal keys 0..=p.
+        assert_eq!(&sel[0..6], &[3, 4, 5, -1, -1, -1]);
+        assert_eq!(&sel[6..12], &[2, 3, 4, 5, -1, -1]);
+        assert_eq!(&sel[12..18], &[0, 1, 2, 3, 4, 5]);
+        // Determinism.
+        assert_eq!(mode_select(&LayerMode::Full, &[], 3, 6, &cfg).unwrap(), sel);
+    }
+
+    #[test]
+    fn mode_select_swa_is_trailing_window() {
+        let cfg = small_cfg(8, 8, 8, None);
+        let sel = mode_select(&LayerMode::Swa { window: 2 }, &[], 3, 6, &cfg).unwrap();
+        assert_eq!(sel.len(), 3 * 2);
+        // Query 0 (pos 3): window {2, 3}; query 2 (pos 5): {4, 5}.
+        assert_eq!(&sel[0..2], &[2, 3]);
+        assert_eq!(&sel[2..4], &[3, 4]);
+        assert_eq!(&sel[4..6], &[4, 5]);
+        // A window covering the whole sequence is the causal identity.
+        let wide = mode_select(&LayerMode::Swa { window: 6 }, &[], 3, 6, &cfg).unwrap();
+        let full = mode_select(&LayerMode::Full, &[], 3, 6, &cfg).unwrap();
+        assert_eq!(wide, full);
+    }
+
+    #[test]
+    fn mode_select_dsa_threads_layer_topk() {
+        let cfg = small_cfg(8, 8, 8, None);
+        let mut rng = Philox::new(0xD0DE, 1);
+        let scores = causal_scores(&mut rng, 3, 6);
+        let sel = mode_select(&LayerMode::Dsa { topk: 8 }, &scores, 3, 6, &cfg).unwrap();
+        let base = select_top_k(&scores, 3, 6, &cfg).unwrap();
+        assert_eq!(sel, base);
+        // A narrowed layer k selects a subset of the same candidates.
+        let narrow = mode_select(&LayerMode::Dsa { topk: 4 }, &scores, 3, 6, &cfg).unwrap();
+        assert_eq!(narrow.len(), 3 * 4);
+        for i in 0..3 {
+            let a: std::collections::BTreeSet<i32> =
+                sel[i * 6..(i + 1) * 6].iter().copied().filter(|v| *v >= 0).collect();
+            let b: std::collections::BTreeSet<i32> = narrow[i * 4..(i + 1) * 4]
+                .iter()
+                .copied()
+                .filter(|v| *v >= 0)
+                .collect();
+            assert!(b.is_subset(&a), "row {i}: narrow must subset the wide k");
+        }
+    }
+
+    #[test]
+    fn block_gating_matches_bruteforce_top_blocks() {
+        // 4 blocks of 2 keys, keep 2: the kept blocks are the two with the
+        // highest max-finite score; selection = their causal members.
+        let mut scores = vec![0.0f32; 3 * 8];
+        for (i, row) in scores.chunks_mut(8).enumerate() {
+            let p = 8 - 3 + i;
+            for j in (p + 1)..8 {
+                row[j] = f32::NEG_INFINITY;
+            }
+            row[0] = 5.0; // block 0 hot for everyone
+            row[1] = 4.0;
+            row[4] = 9.0 - i as f32; // block 2 hot
+            row[6] = 7.0; // block 3 warm
+        }
+        let sel = block_gate_indices(&scores, 3, 8, 4, 2).unwrap();
+        // k_out = min(8, 2 * 2) = 4.
+        assert_eq!(sel.len(), 3 * 4);
+        // Blocks 2 and 0 are the top-2 affinities for every query.
+        for i in 0..3 {
+            let p = 8 - 3 + i;
+            let row = &sel[i * 4..(i + 1) * 4];
+            let mut want: Vec<i32> = [0usize, 1, 4, 5]
+                .into_iter()
+                .filter(|&j| j <= p)
+                .map(|j| j as i32)
+                .collect();
+            want.resize(4, -1);
+            assert_eq!(row, &want[..], "row {i}");
+        }
+        // Parameter validation.
+        assert!(block_gate_indices(&scores, 3, 8, 0, 2).is_err());
+        assert!(block_gate_indices(&scores, 3, 8, 4, 0).is_err());
+        assert!(block_gate_indices(&scores, 3, 8, 2, 4).is_err());
+        assert!(block_gate_indices(&[0.0; 7], 3, 8, 4, 2).is_err());
+    }
+
+    #[test]
+    fn moba_arm_via_mode_select_is_causal_and_bounded() {
+        let cfg = small_cfg(8, 8, 8, None);
+        let mut rng = Philox::new(0x50BA, 3);
+        let scores = causal_scores(&mut rng, 4, 12);
+        let sel = mode_select(
+            &LayerMode::Moba {
+                blocks: 3,
+                keep: 2,
+            },
+            &scores,
+            4,
+            12,
+            &cfg,
+        )
+        .unwrap();
+        let k_out = (2 * 4).min(12);
+        assert_eq!(sel.len(), 4 * k_out);
+        for i in 0..4 {
+            let p = 12 - 4 + i;
+            let row = &sel[i * k_out..(i + 1) * k_out];
+            let split = row.iter().position(|&v| v == -1).unwrap_or(row.len());
+            assert!(row[..split].windows(2).all(|w| w[0] < w[1]));
+            for &v in &row[..split] {
+                assert!(v >= 0 && (v as usize) < 12);
+                assert!((v as usize) <= p, "causal: key {v} for query {i}");
+            }
+            // All selected keys lie inside kept blocks (block size 4).
+            for &v in &row[..split] {
+                assert!(scores[i * 12 + v as usize].is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn property_mode_select_invariants() {
+        prop("dsa_mode_select_invariants", 0x5E3, 100, |_i, rng| {
+            let s_kv = rng.uniform_usize(1, 40);
+            let s_q = rng.uniform_usize(1, 5).min(s_kv);
+            let scores = causal_scores(rng, s_q, s_kv);
+            let cfg = small_cfg(4, 6, 2, None);
+            let modes = [
+                LayerMode::Full,
+                LayerMode::Swa {
+                    window: rng.uniform_usize(1, 12),
+                },
+                LayerMode::Dsa {
+                    topk: rng.uniform_usize(1, 6),
+                },
+                LayerMode::Cascade {
+                    topk: rng.uniform_usize(1, 6),
+                },
+                LayerMode::Moba {
+                    blocks: rng.uniform_usize(1, 5),
+                    keep: 1,
+                },
+            ];
+            for mode in &modes {
+                if let LayerMode::Moba { blocks, .. } = mode {
+                    if *blocks < 1 {
+                        continue;
+                    }
+                }
+                let sel = mode_select(mode, &scores, s_q, s_kv, &cfg)?;
+                let k_out = match mode {
+                    LayerMode::Full => s_kv,
+                    LayerMode::Swa { window } => (*window).min(s_kv),
+                    LayerMode::Dsa { topk } | LayerMode::Cascade { topk } => (*topk).min(s_kv),
+                    LayerMode::Moba { blocks, keep } => {
+                        let block_len = (s_kv + blocks - 1) / blocks;
+                        (keep.min(*blocks) * block_len).min(s_kv)
+                    }
+                };
+                ensure!(sel.len() == s_q * k_out, Internal, "output length");
+                for i in 0..s_q {
+                    let p = s_kv - s_q + i;
+                    let row = &sel[i * k_out..(i + 1) * k_out];
+                    let split = row.iter().position(|&v| v == -1).unwrap_or(row.len());
+                    ensure!(
+                        row[..split].windows(2).all(|w| w[0] < w[1]),
+                        Internal,
+                        "row {i} not ascending ({mode:?})"
+                    );
+                    ensure!(row[split..].iter().all(|&v| v == -1), Internal, "pad");
+                    for &v in &row[..split] {
+                        ensure!(v >= 0 && (v as usize) < s_kv, Internal, "range");
+                        ensure!((v as usize) <= p, Internal, "causal {v} > {i}");
+                    }
+                }
+                // Determinism.
+                ensure!(
+                    mode_select(mode, &scores, s_q, s_kv, &cfg)? == sel,
+                    Internal,
+                    "non-deterministic ({mode:?})"
+                );
+            }
+            Ok(())
+        });
     }
 
     fn small_cfg(

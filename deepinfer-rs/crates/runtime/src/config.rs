@@ -13,7 +13,7 @@
 
 use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
-use deepinfer_dsa::LightningIndexerConfig;
+use deepinfer_dsa::{LayerMode, LayerPlan, LightningIndexerConfig, ModeDefaults};
 use deepinfer_mla::CacheFormat;
 use deepinfer_moe::MoeConfig;
 use deepinfer_mtp::MtpConfig;
@@ -93,6 +93,57 @@ impl Default for LoopSpec {
 /// dials observed so far are 1-4).
 pub const MAX_LOOP_K: usize = 8;
 
+/// A3 residual-stream readiness spec (the HC -> mHC -> xHC lane:
+/// arXiv:2409.19606 HC, DeepSeek's Dec-2025 mHC doubly-stochastic
+/// variant, arXiv:2607.14530 xHC with N as a scaling axis).
+///
+/// Streams and mixing matrices are **checkpoint weights** — the Sinkhorn
+/// projection is a train-time constraint that never runs at inference;
+/// serving cost is N x activation memory plus per-layer
+/// `[N x (N+1)]` mixing matmuls. `n_streams == 1` is the vanilla
+/// residual stack (the bit-identity default); the runtime refuses
+/// `n_streams > 1` at model construction until the stream planes land
+/// (see `crates/runtime/src/hc.rs` for the mixer math and
+/// `MAX_STREAMS` for the xHC cap — memory math first: N = 2 doubles
+/// activation DRAM in serve graphs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSpec {
+    /// Number of parallel residual streams, `1..=MAX_STREAMS`.
+    pub n_streams: usize,
+    /// Whether the per-token mixing head is enabled (the MHC-D shape).
+    pub token_wise: bool,
+}
+
+impl Default for StreamSpec {
+    fn default() -> Self {
+        StreamSpec {
+            n_streams: 1,
+            token_wise: false,
+        }
+    }
+}
+
+/// Hard bound on HC residual streams (the xHC N-scaling axis is capped
+/// here; every plane is graph-static activation memory).
+pub const MAX_STREAMS: usize = 4;
+
+impl StreamSpec {
+    /// Validates the stream spec.
+    ///
+    /// # Errors
+    /// [`Error::OutOfRange`] when `n_streams` is outside
+    /// `[1, MAX_STREAMS]`.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.n_streams >= 1 && self.n_streams <= MAX_STREAMS,
+            OutOfRange,
+            "hc_streams must be in [1, {MAX_STREAMS}] (got {})",
+            self.n_streams
+        );
+        Ok(())
+    }
+}
+
 impl LoopSpec {
     /// The number of virtual self layers the model executes:
     /// `loop_pre + loop_k * loop_core + post`.
@@ -148,6 +199,13 @@ pub struct ModelConfig {
     /// Loop topology of the self stack (L1; default = the plain
     /// un-looped stack).
     pub loop_spec: LoopSpec,
+    /// CSA2 layer-mode plan over the self stack (A1; one mode per
+    /// **virtual** layer; default = all-`Dsa`, bit-identical to the
+    /// pre-CSA2 runtime).
+    pub layer_plan: LayerPlan,
+    /// HC residual-stream spec (A3 readiness; default = the vanilla
+    /// 1-stream stack).
+    pub hc: StreamSpec,
     /// Attention heads per layer.
     pub n_heads: usize,
     /// Absorbed per-head attention width (latent + rope; V4.1: 512).
@@ -219,6 +277,8 @@ impl ModelConfig {
             n_self_layers: 2,
             n_cross_layers: 2,
             loop_spec: LoopSpec::default(),
+            layer_plan: LayerPlan::all_dsa(8, 2),
+            hc: StreamSpec::default(),
             n_heads: 2,
             head_dim: 512,
             q_lora_rank: 32,
@@ -433,6 +493,52 @@ impl ModelConfig {
                 "dsa.extrapolation_window must be in [1, {MAX_WINDOW}] (got {xw})"
             );
         }
+        // A1 (CSA2): one mode per VIRTUAL self layer; selection modes
+        // never widen past the indexer's configured top-k; with cross
+        // layers present the LAST self layer's read horizon must cover
+        // the cross stack's dense window (the only cross-stack reader
+        // reads through `cross_attn_window`; the full rollback reserve
+        // is added on top by the retention planner — see
+        // `deepinfer_dsa::LayerPlan::retention_bounds`).
+        let n_virtual = self.loop_spec.n_virtual(self.n_self_layers);
+        ensure!(
+            self.layer_plan.modes.len() == n_virtual,
+            InvalidArgument,
+            "layer_plan has {} modes but the self stack executes {} virtual layers",
+            self.layer_plan.modes.len(),
+            n_virtual
+        );
+        self.layer_plan.validate()?;
+        for (l, m) in self.layer_plan.modes.iter().enumerate() {
+            if let LayerMode::Dsa { topk } | LayerMode::Cascade { topk } = m {
+                ensure!(
+                    *topk <= self.dsa.topk_tokens,
+                    InvalidArgument,
+                    "layer {l}: mode topk ({topk}) exceeds dsa.topk_tokens ({})",
+                    self.dsa.topk_tokens
+                );
+            }
+            if let LayerMode::Swa { window } = m {
+                ensure!(
+                    *window <= MAX_WINDOW,
+                    OutOfRange,
+                    "layer {l}: swa window ({window}) must be <= {MAX_WINDOW}"
+                );
+            }
+        }
+        if self.n_cross_layers > 0 {
+            let last = n_virtual - 1;
+            if let Some(bound) = self.layer_plan.modes[last].mode_bound(self.dsa.extrapolation_window) {
+                ensure!(
+                    bound >= self.cross_attn_window,
+                    InvalidArgument,
+                    "layer {last} (the cross reader) is bounded to {bound} rows but the cross                      stack densely reads cross_attn_window = {}",
+                    self.cross_attn_window
+                );
+            }
+        }
+        // A3 (HC streams): parse-and-validate readiness.
+        self.hc.validate()?;
         let m = &self.moe;
         ensure!(
             m.hidden == self.hidden_size,
@@ -599,6 +705,23 @@ impl ModelConfig {
 
         let loop_spec = Self::parse_loop(json, n_self_layers)?;
         let dsa = Self::parse_dsa(json, hidden_size)?;
+        // A1: the layer-mode plan over the VIRTUAL self stack (looped
+        // stacks included), defaulting to all-Dsa(topk) — bit-identical
+        // to the pre-CSA2 behavior on every checkpoint without the keys.
+        let layer_plan = {
+            let defaults = ModeDefaults::new(dsa.topk_tokens, swa_window);
+            LayerPlan::parse(json, loop_spec.n_virtual(n_self_layers), &defaults)?
+        };
+        // A3: the HC residual-stream spec (readiness; 1 = the vanilla
+        // stack). JSON keys `hc_streams` / `hc_token_wise`.
+        let hc = StreamSpec {
+            n_streams: match json.u64_field("hc_streams") {
+                Some(v) => usize::try_from(v)
+                    .map_err(|_| Error::Checkpoint("hc_streams overflows usize".into()))?,
+                None => 1,
+            },
+            token_wise: json.bool_field("hc_token_wise").unwrap_or(false),
+        };
         let moe = Self::parse_moe(json, hidden_size)?;
 
         Ok(ModelConfig {
@@ -620,6 +743,8 @@ impl ModelConfig {
             cross_attn_window,
             tie_word_embeddings,
             loop_spec,
+            layer_plan,
+            hc,
             cache,
             dsa,
             moe,
@@ -987,6 +1112,80 @@ mod tests {
         bad(|c| c.dsa.hidden_size = 32);
         bad(|c| c.mtp.vocab = 128);
         bad(|c| c.max_position_embeddings = 0);
+    }
+
+    #[test]
+    fn layer_plan_parses_and_validates() {
+        // Default (no keys): all-Dsa with the checkpoint top-k — the
+        // bit-identity golden.
+        let mut cfg = ModelConfig::from_json(&Json::parse("{}").unwrap()).unwrap();
+        assert_eq!(cfg.dsa.topk_tokens, 2048);
+        assert!(cfg
+            .layer_plan
+            .modes
+            .iter()
+            .all(|m| matches!(m, LayerMode::Dsa { topk: 2048 })));
+        // layer_modes strings.
+        let json = Json::parse(
+            r#"{"layer_modes": ["full", "dsa:1024", "swa:512", "cascade:512", "moba:4:2"]}"#,
+        )
+        .unwrap();
+        let cfg = ModelConfig::from_json(&json).unwrap();
+        assert_eq!(
+            cfg.layer_plan.modes,
+            vec![
+                LayerMode::Full,
+                LayerMode::Dsa { topk: 1024 },
+                LayerMode::Swa { window: 512 },
+                LayerMode::Cascade { topk: 512 },
+                LayerMode::Moba {
+                    blocks: 4,
+                    keep: 2
+                },
+            ]
+        );
+        // hybrid_ratio 3:1 over 48 layers -> 12 full layers, evenly
+        // interleaved (the Qwen3-Next/Kimi shape).
+        let json = Json::parse(r#"{"hybrid_ratio": "3:1"}"#).unwrap();
+        let cfg = ModelConfig::from_json(&json).unwrap();
+        assert_eq!(cfg.n_self_layers, 24); // n_virtual under the default loop
+        let fulls = cfg
+            .layer_plan
+            .modes
+            .iter()
+            .filter(|m| **m == LayerMode::Full)
+            .count();
+        assert_eq!(fulls, 6, "24-layer stack at 3:1 -> 6 full layers");
+        // Widening a layer topk past the checkpoint k: rejected.
+        let json = Json::parse(
+            r#"{"layer_modes": ["full", "dsa:4096"], "dsa": {"topk_tokens": 2048}}"#,
+        )
+        .unwrap();
+        assert!(ModelConfig::from_json(&json).is_err());
+        // Wrong plan length: rejected.
+        let json = Json::parse(r#"{"layer_modes": ["full"]}"#).unwrap();
+        assert!(ModelConfig::from_json(&json).is_err());
+        // Last self layer bounded below the cross window: rejected.
+        let mut bad = ModelConfig::from_json(&Json::parse("{}").unwrap()).unwrap();
+        let last = bad.loop_spec.n_virtual(bad.n_self_layers) - 1;
+        bad.layer_plan.modes[last] = LayerMode::Swa { window: 128 };
+        assert!(bad.validate().is_err());
+        // ... a window covering the cross stack is fine.
+        bad.layer_plan.modes[last] = LayerMode::Swa {
+            window: DEFAULT_CROSS_ATTN_WINDOW,
+        };
+        bad.validate().unwrap();
+        // HC stream spec: parse + bound.
+        let json = Json::parse(r#"{"hc_streams": 2, "hc_token_wise": true}"#).unwrap();
+        let cfg = ModelConfig::from_json(&json).unwrap();
+        assert_eq!(cfg.hc.n_streams, 2);
+        assert!(cfg.hc.token_wise);
+        assert!(
+            cfg.validate().is_ok(),
+            "config-level readiness: the model constructor owns the n>1 refusal"
+        );
+        let json = Json::parse(&format!(r#"{{"hc_streams": {}}}"#, MAX_STREAMS + 1)).unwrap();
+        assert!(ModelConfig::from_json(&json).is_err());
     }
 
     #[test]

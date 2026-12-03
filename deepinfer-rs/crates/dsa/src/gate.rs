@@ -26,8 +26,14 @@ use deepinfer_core::{ensure, Result};
 
 use crate::{checked_dim, ensure_finite, ensure_scores_valid, sigmoid};
 
+/// Gate-blend exponent bounds (the [`crate::CASCADE_MIX_EXPONENT`] knob):
+/// `(0, 16]` — a *prior*, not a selector replacement.
+pub(crate) const MIN_MIX_EXPONENT: f32 = 0.0;
+pub(crate) const MAX_MIX_EXPONENT: f32 = 16.0;
+
 /// Blends `thunder` and `conv` score matrices in place with per-query
-/// coefficient gating.
+/// coefficient gating (the neutral blend: exponent `1.0`, bit-identical
+/// to the historical DSA path).
 ///
 /// * `q`: `[s_q, hidden]` raw hidden-state queries.
 /// * `gate_proj`: `[2, 2*hidden]` gating projection.
@@ -44,6 +50,35 @@ pub fn gate_and_combine(
     gate_proj: &[f32],
     thunder: &mut [f32],
     conv: &[f32],
+) -> Result<()> {
+    gate_and_combine_exponent(q, s_q, hidden, gate_proj, thunder, conv, 1.0)
+}
+
+/// The general blend with a gate **exponent** `mix_exponent` (the
+/// [`crate::LayerMode::Cascade`] knob): both sigmoid gates are raised to
+/// `mix_exponent` before the normalized blend. `1.0` is the neutral
+/// blend (bit-identical to [`gate_and_combine`]); an exponent below 1
+/// flattens the mix toward the equal-weight average — shifting weight
+/// toward the spatial (cascade-conv) branch wherever the thunder gate
+/// dominates, the long-range spatial prior that defines the Cascade
+/// layer mode — and an exponent above 1 sharpens it toward the
+/// branch-specific winner.
+///
+/// Determinism note: the exponent is applied as a branch on `== 1.0`
+/// (the exact neutral case passes the raw gates through, so the neutral
+/// path is bit-identical by construction, not by `powf` semantics).
+///
+/// # Errors
+/// [`Error::InvalidArgument`] when `mix_exponent` is non-finite or outside
+/// `(0, {MAX_MIX_EXPONENT}]`, plus the [`gate_and_combine`] validations.
+pub fn gate_and_combine_exponent(
+    q: &[f32],
+    s_q: usize,
+    hidden: usize,
+    gate_proj: &[f32],
+    thunder: &mut [f32],
+    conv: &[f32],
+    mix_exponent: f32,
 ) -> Result<()> {
     ensure!(
         hidden >= 1,
@@ -75,6 +110,11 @@ pub fn gate_and_combine(
     ensure_finite(gate_proj, "gate_proj")?;
     ensure_scores_valid(thunder, "thunder")?;
     ensure_scores_valid(conv, "conv")?;
+    ensure!(
+        mix_exponent.is_finite() && mix_exponent > MIN_MIX_EXPONENT && mix_exponent <= MAX_MIX_EXPONENT,
+        InvalidArgument,
+        "mix_exponent must be finite and in ({MIN_MIX_EXPONENT}, {MAX_MIX_EXPONENT}] (got {mix_exponent})"
+    );
     if s_q == 0 {
         ensure!(
             thunder.is_empty(),
@@ -124,6 +164,13 @@ pub fn gate_and_combine(
         );
         let g_t = sigmoid(raw_t);
         let g_c = sigmoid(raw_c);
+        // The exact neutral exponent passes the raw gates through
+        // (bit-identity by construction, not by powf semantics).
+        let (g_t, g_c) = if mix_exponent == 1.0 {
+            (g_t, g_c)
+        } else {
+            (g_t.powf(mix_exponent), g_c.powf(mix_exponent))
+        };
         let denom = g_t + g_c;
         let base = i * cols;
         for j in 0..cols {
@@ -148,6 +195,52 @@ pub fn gate_and_combine(
 mod tests {
     use super::*;
     use deepinfer_core::prop::{prop, random_vec};
+
+    #[test]
+    fn exponent_one_is_bit_identical_and_conv_primary_flattens() {
+        // Thunder gate 0.9, conv gate 0.1 (thunder-dominant): exponents
+        // below 1 flatten the blend toward the equal-weight average, so a
+        // conv-heavier cell moves toward (th+cv)/2 monotonically.
+        let q = vec![2.0f32, 2.0]; // mean_q = [2, 2]
+        // row 0 -> raw_t = 2.2 (sigma ~0.9); row 1 -> raw_c = -2.2
+        // (sigma ~0.1): a thunder-dominant gate pair.
+        let gate_proj = [1.1f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.1];
+        let mut neutral = [10.0f32, 0.0];
+        let conv = [0.0f32, 6.0];
+        gate_and_combine_exponent(&q, 1, 2, &gate_proj, &mut neutral, &conv, 1.0).unwrap();
+        let mut reference = [10.0f32, 0.0];
+        gate_and_combine(&q, 1, 2, &gate_proj, &mut reference, &conv).unwrap();
+        assert_eq!(neutral, reference, "exponent 1.0 must be bit-identical");
+
+        let mut flat = [10.0f32, 0.0];
+        gate_and_combine_exponent(&q, 1, 2, &gate_proj, &mut flat, &conv, 0.5).unwrap();
+        // Cell 0: thunder-dominant (10 vs 0) — flattening pulls it DOWN
+        // toward the 5.0 average; cell 1: conv-dominant — pulled UP.
+        assert!(flat[0] < neutral[0], "flattened {} !< neutral {}", flat[0], neutral[0]);
+        assert!(flat[1] > neutral[1], "flattened {} !> neutral {}", flat[1], neutral[1]);
+        assert!(flat[0] > 5.0 - 1e-4 && flat[0] < 10.0);
+        assert!(flat[1] > 0.0 && flat[1] < 3.0 + 1e-4);
+        // Monotone approach to the average as the exponent drops.
+        let mut prev = flat[0];
+        for e in [0.4f32, 0.2, 0.1] {
+            let mut m = [10.0f32, 0.0];
+            gate_and_combine_exponent(&q, 1, 2, &gate_proj, &mut m, &conv, e).unwrap();
+            assert!(m[0] <= prev, "exponent {e} did not flatten further");
+            prev = m[0];
+        }
+        // Invalid exponents are rejected.
+        for bad in [0.0f32, -1.0, 17.0, f32::NAN] {
+            let mut m = [10.0f32, 0.0];
+            assert!(
+                gate_and_combine_exponent(&q, 1, 2, &gate_proj, &mut m, &conv, bad).is_err(),
+                "exponent {bad} must be rejected"
+            );
+        }
+        // -inf propagation is unchanged by the exponent.
+        let mut masked = [f32::NEG_INFINITY, 10.0];
+        gate_and_combine_exponent(&q, 1, 2, &gate_proj, &mut masked, &conv, 0.5).unwrap();
+        assert_eq!(masked[0], f32::NEG_INFINITY);
+    }
 
     #[test]
     fn gates_are_in_unit_interval_and_blend_hand_case() {

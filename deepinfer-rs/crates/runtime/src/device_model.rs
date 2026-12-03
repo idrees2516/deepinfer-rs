@@ -3291,6 +3291,8 @@ mod tests {
             n_self_layers: 1,
             n_cross_layers: 1,
             loop_spec: Default::default(),
+            layer_plan: deepinfer_dsa::LayerPlan::all_dsa(8, 1),
+            hc: Default::default(),
             n_heads: 4,
             head_dim: 512,
             q_lora_rank: 128,

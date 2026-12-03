@@ -439,6 +439,70 @@ A2 is a two-day seam that de-risks the post-DSA generation.
 House contract on every item: CPU goldens, auto-skipping device goldens,
 `golden_run --record/--verify` entries, 0-warning clippy, docs sync.
 
+## 8b. Implementation status (2026-12-03, landed this pass)
+
+Landed (CPU side; house tests inline, goldens pending a `cargo test` run —
+no Rust toolchain in this environment):
+
+- **A1 (core)**: `crates/dsa/src/mode.rs` (new: `LayerMode`, `LayerPlan`,
+  parse from `layer_modes`/`hybrid_ratio`+`full_first`, `validate`,
+  `mode_bound`, `retention_bounds`, `narrow`, `CASCADE_MIX_EXPONENT`);
+  `select.rs` `mode_select` + `block_gate_indices` (Moba arm vs brute
+  force); `gate.rs` `gate_and_combine_exponent` (Cascade knob, e=1
+  bit-identical); `lib.rs` `indexer_scores` split (scores stage) +
+  re-exports; `runtime/config.rs` `ModelConfig.layer_plan` (default =
+  all-Dsa, bit-identical; last-layer cross-reader bound rule);
+  `runtime/model.rs` per-mode step-4/5 dispatch: indexer skip for
+  Full/Swa (incl. `indexer_k` skip), per-layer `mscale(k_l)`, Full
+  prefill → `flash_mla_dense_prefill`, Swa → trailing-window index
+  sets. Retention classes: `LayerPlan::retention_bounds` implements the
+  §1.2 formula (placed in `dsa` rather than `swa/planner.rs` to avoid a
+  new crate dependency edge; `swa`'s
+  `runtime_backtracking_tokens` feeds its `backtracking` parameter).
+- **A2 (seam)**: `TopKIndexer` trait (`scores_ex`/`select`) on the
+  lightning weights (`trait call == indexer_forward` golden);
+  `dsa/src/lsa.rs` paper-cited stub; `mla/src/cache.rs` `FetchHook` +
+  `set_fetch_hook`/`take_fetch_hook`/`row_f32_fetch` (rows produced on
+  demand, no in-tree caller); runtime step-4 goes through the trait.
+- **A3 (readiness)**: `runtime/config.rs` `StreamSpec`
+  (`hc_streams`/`hc_token_wise`, `MAX_STREAMS = 4`, parse+validate);
+  `runtime/src/hc.rs` (new): the `[N×N]` pre-mix readout + `[N×(N+1)]`
+  post-mix update math, `HcMix::identity(1)` == vanilla-residual
+  bit-identity golden, stored-layer mapping. `DeepSeekModel::from_parts`
+  refuses `n_streams > 1` until the stream planes land (no silent
+  wrong-serving).
+- **A4**: `DraftModel::draft_parallel` trait method (default = k ×
+  `draft_step`, chain-semantics golden); `mtp/src/parallel.rs` (new):
+  `ParallelDraftHead` (shared trunk = `MtpWeights::forward_shared`, k
+  per-position heads, `propose_k` one-pass); `MtpWeights::forward_shared`
+  split (bit-identical); runtime attach path
+  (`set_parallel_drafter`/`draft_parallel`) + `ModelWeights.parallel_drafter`.
+- **A5**: `mtp::curve_depth` (prefix threshold over the per-position
+  curve) + tests; `server/engine.rs` depth controller v2: per-request
+  `spec_curve` from the previous round's `predicted_accept_rates`, cap =
+  longest prefix with rate ≥ `SPEC_CURVE_TAU` (0.5), EMA rule as the
+  no-curve fallback, billing contract unchanged.
+- **A6**: the battery rides inline — model-level goldens:
+  `default_layer_plan_is_bit_identical_to_all_dsa`,
+  `full_layer_equals_wide_swa_and_skips_the_indexer`,
+  `mixed_plan_deterministic_and_rollback_exact`,
+  `cascade_mode_changes_selection_deterministically`,
+  `moba_study_mode_runs_deterministically`,
+  `parallel_drafter_attaches_and_proposes`,
+  `hc_stream_planes_are_refused_at_construction`; dsa-level: plan parse
+  goldens, `mode_select` invariants (property), Moba vs brute force;
+  mtp-level: trait-default chain golden, one-pass validity.
+
+Named follow-ups (the device side, deliberately not blind-written):
+`device_model.rs`/`serve.rs` per-mode graph arms + launcher skip for
+Full/Swa groups; paged-pool retention budgets + ring-backed arms
+(`swa/ring.rs`); `.cu` mode-conditional launchers; server
+`SpecDrafterChoice::Parallel` routing (the engine enum change needs an
+exhaustive-match pass under cargo); loader `mtp_parallel_head` tensors;
+`golden_run` entries + `ruler_lite.rs` (compile-checked examples need the
+toolchain); HC stream-plane wiring in `forward_tokens` + loader mix
+tensors; metrics position buckets + bench workload suite.
+
 ## 9. Source register
 
 - DSA / DeepSeek-V3.2-Exp — arXiv:2509.07152; vLLM day-0 post

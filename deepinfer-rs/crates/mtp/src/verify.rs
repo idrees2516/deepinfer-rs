@@ -442,6 +442,34 @@ pub fn predicted_accept_rates(
     Some(rates)
 }
 
+/// A5 acceptance-modeling v2 depth rule: the per-position draft cap from
+/// the **previous round's** predicted-acceptance curve — the longest
+/// prefix `p` where `curve[p] >= tau` (predicted rates are prefix
+/// products, so the curve is non-increasing and the prefix is exact),
+/// bounded by `cap`. Returns `0` when the curve is empty or nothing
+/// clears `tau` (the caller falls back to the single-EMA rule on `0`
+/// when no curve exists yet, or drafts the minimum depth otherwise).
+///
+/// The MLSys'26 measurement paper (arXiv:2601.11580) finding this
+/// implements: most of the speculative-decoding loss is drafting into
+/// positions that never accept — cap the depth where the curve says the
+/// draft will be rejected anyway.
+pub fn curve_depth(curve: &[f64], tau: f64, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let n = curve.len().min(cap);
+    let mut depth = 0;
+    for &r in &curve[..n] {
+        if r >= tau {
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+    depth
+}
+
 /// Softmax probability of `tok` under `row` at temperature `temp`
 /// (non-finite entries never win, mirroring [`greedy_pick`]): the
 /// stable max-shifted form. A row without any finite entry or an
@@ -1055,5 +1083,36 @@ mod predicted_tests {
         let drafts2 = [dt(1)];
         let rates = predicted_accept_rates(&drafts2, &[nan_row.clone(), nan_row], 1, 1.0).unwrap();
         assert!(rates[0] > 0.9);
+    }
+
+    #[test]
+    fn curve_depth_is_the_prefix_threshold() {
+        // A5 v2: longest prefix with rate >= tau, bounded by cap.
+        let curve = [0.9f64, 0.8, 0.55, 0.4, 0.1];
+        assert_eq!(curve_depth(&curve, 0.5, 10), 3);
+        assert_eq!(curve_depth(&curve, 0.75, 10), 2);
+        assert_eq!(curve_depth(&curve, 0.0, 10), 5);
+        assert_eq!(curve_depth(&curve, 0.95, 10), 0, "nothing clears tau");
+        // Cap bound.
+        assert_eq!(curve_depth(&curve, 0.5, 2), 2);
+        assert_eq!(curve_depth(&curve, 0.5, 0), 0);
+        // Empty curve -> 0 (the EMA fallback owns that case).
+        assert_eq!(curve_depth(&[], 0.5, 10), 0);
+        // A gap in the prefix stops the walk (defensive: rates are
+        // non-increasing products, but the rule is a strict prefix).
+        let gapped = [0.9f64, 0.1, 0.9];
+        assert_eq!(curve_depth(&gapped, 0.5, 10), 1);
+        // With the predicted-rate contract: prefix products are
+        // non-increasing, so the prefix rule equals the count of entries
+        // clearing tau.
+        let rates = predicted_accept_rates(
+            &[dt(1), dt(1), dt(1)],
+            &[spiked(1, 4), spiked(1, 4), spiked(1, 4)],
+            2,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(curve_depth(&rates, 0.5, 10), 3);
+        assert!(rates.windows(2).all(|w| w[0] >= w[1]), "prefix products");
     }
 }

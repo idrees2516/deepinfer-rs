@@ -25,6 +25,7 @@ pub mod copy_stream;
 pub mod device_model;
 pub mod generate;
 pub mod gpu_span;
+pub mod hc;
 pub mod loader;
 pub mod model;
 pub mod pd_wire;
