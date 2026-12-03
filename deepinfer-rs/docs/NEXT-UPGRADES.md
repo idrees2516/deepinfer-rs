@@ -562,8 +562,12 @@ value order:
 
 ### Watch list (updated)
 
-P2-12 DeepSeek-V4 LSA / neural memory indexer (needs published
-kernels), the JIL security note (no length prediction anywhere), the
+P2-12 DeepSeek-V4 LSA / neural memory indexer — the paper is out
+(FlashMemory-DeepSeek-V4, arXiv:2606.09079: Lookahead Sparse Attention
+over a neural memory indexer, proactive KV fetch); FlashMLA kernels
+still pending, and the activation seam (indexer trait + paged-cache
+fetch hook) is sequenced as item A2 of `docs/A-SERIES.md` (the
+sparse-attention / MHC / speculative-decoding deep-dive plan). The JIL security note (no length prediction anywhere), the
 gRPC question (deferred behind the zero-dependency rule), and now the
 tessera upstream itself — its description family (a YOCO form would
 close the biggest Leg A gap), its kept-row dtypes (FP8/FP4 rows) and
