@@ -1118,16 +1118,18 @@ mod tests {
     fn layer_plan_parses_and_validates() {
         // Default (no keys): all-Dsa with the checkpoint top-k — the
         // bit-identity golden.
-        let mut cfg = ModelConfig::from_json(&Json::parse("{}").unwrap()).unwrap();
+        let cfg = ModelConfig::from_json(&Json::parse("{}").unwrap()).unwrap();
         assert_eq!(cfg.dsa.topk_tokens, 2048);
         assert!(cfg
             .layer_plan
             .modes
             .iter()
             .all(|m| matches!(m, LayerMode::Dsa { topk: 2048 })));
-        // layer_modes strings.
+        // layer_modes strings (on a 5-layer pure-self model: the plan
+        // length must equal the virtual self-layer count).
         let json = Json::parse(
-            r#"{"layer_modes": ["full", "dsa:1024", "swa:512", "cascade:512", "moba:4:2"]}"#,
+            r#"{"n_layers": 5, "n_self_layers": 5, "n_cross_layers": 0,
+                "layer_modes": ["full", "dsa:1024", "swa:512", "cascade:512", "moba:4:2"]}"#,
         )
         .unwrap();
         let cfg = ModelConfig::from_json(&json).unwrap();

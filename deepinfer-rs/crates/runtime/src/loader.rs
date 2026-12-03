@@ -1154,6 +1154,9 @@ mod tests {
             loop_k: 2,
             input_injection: false,
         };
+        // One mode per VIRTUAL layer: pre + 2 x core = 3.
+        cfg.layer_plan.modes =
+            vec![deepinfer_dsa::LayerMode::Dsa { topk: cfg.dsa.topk_tokens }; 3];
         let mut model = DeepSeekModel::random_init(&cfg, 33).unwrap();
         let dir = temp_dir("looped_rt");
         write_safetensors(

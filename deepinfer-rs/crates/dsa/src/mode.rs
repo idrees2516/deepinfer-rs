@@ -233,14 +233,28 @@ impl LayerMode {
     /// non-positive or over-large parameter, or `moba` with
     /// `keep > blocks`.
     pub fn validate(&self) -> Result<()> {
-        let (name, params) = match self {
+        let mut pbuf = [0usize; 2];
+        let (name, params): (&str, &[usize]) = match self {
             LayerMode::Full => return Ok(()),
-            LayerMode::Dsa { topk } => ("dsa", [*topk]),
-            LayerMode::Swa { window } => ("swa", [*window]),
-            LayerMode::Cascade { topk } => ("cascade", [*topk]),
-            LayerMode::Moba { blocks, keep } => ("moba", [*blocks, *keep]),
+            LayerMode::Dsa { topk } => {
+                pbuf[0] = *topk;
+                ("dsa", &pbuf[..1])
+            }
+            LayerMode::Swa { window } => {
+                pbuf[0] = *window;
+                ("swa", &pbuf[..1])
+            }
+            LayerMode::Cascade { topk } => {
+                pbuf[0] = *topk;
+                ("cascade", &pbuf[..1])
+            }
+            LayerMode::Moba { blocks, keep } => {
+                pbuf[0] = *blocks;
+                pbuf[1] = *keep;
+                ("moba", &pbuf[..2])
+            }
         };
-        for &v in &params {
+        for &v in params {
             ensure!(
                 (1..=MAX_MODE_PARAM).contains(&v),
                 OutOfRange,
@@ -770,21 +784,24 @@ mod tests {
                 LayerMode::Dsa { topk: 8 },
             ],
         };
-        // Without cross layers: own bounds only.
+        // Without cross layers: own bounds only (Dsa layers bounded by
+        // the extrapolation window, Full unbounded).
         assert_eq!(
             plan.retention_bounds(Some(8), 512, false, 7),
-            vec![None, None, Some(16), None]
+            vec![None, Some(8), Some(16), Some(8)]
         );
         // With cross layers: the LAST layer's bound is lifted to
-        // cross_attn_window + backtracking (extrapolation 8 < 512+7).
+        // max(own, cross_attn_window + backtracking) (extrapolation 8
+        // < 512+7).
         assert_eq!(
             plan.retention_bounds(Some(8), 512, true, 7),
-            vec![None, None, Some(16), Some(519)]
+            vec![None, Some(8), Some(16), Some(519)]
         );
-        // Without extrapolation the last layer is unbounded anyway.
+        // Without extrapolation the own bound is unbounded, but the
+        // last layer still carries the cross-reader bound.
         assert_eq!(
             plan.retention_bounds(None, 512, true, 7),
-            vec![None, None, Some(16), None]
+            vec![None, None, Some(16), Some(519)]
         );
         // A wide swa window on the last layer: max(own, cross).
         let plan = LayerPlan {

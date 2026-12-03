@@ -562,7 +562,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.len(), a.len());
         assert_ne!(c, a, "the cascade blend must differ from the neutral one");
-        assert!(c.iter().all(|v| v.is_finite() || v == f32::NEG_INFINITY));
+        assert!(c.iter().all(|v| v.is_finite() || *v == f32::NEG_INFINITY));
         // Invalid exponents are rejected by the score stage.
         assert!(indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, 0.0).is_err());
         assert!(indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, f32::NAN).is_err());

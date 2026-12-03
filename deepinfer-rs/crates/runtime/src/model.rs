@@ -961,9 +961,14 @@ fn self_layer_forward(
             &mut attn,
             &mut lse,
         )?;
-    } else if matches!(mode, LayerMode::Full) {
+    } else if matches!(mode, LayerMode::Full)
+        || matches!(mode, LayerMode::Swa { window } if *window >= total)
+    {
         // A1: the Full prefill arm — the mla crate's dense causal kernel
-        // (no selection gather; plain sm_scale, no mscale).
+        // (no selection gather; plain sm_scale, no mscale). A Swa layer
+        // whose window covers the whole sequence reads the same causal
+        // rows, so it takes the same dense arm: bit-identical to Full
+        // (and cheaper than the gather-driven sparse prefill).
         let mut kv_all = zeros(total * hd)?;
         for p in 0..total {
             let phys = cache.physical_index(seq, p)?;
@@ -1447,6 +1452,7 @@ mod tests {
     #[test]
     fn looped_k2_matches_the_unrolled_reference() {
         use crate::config::LoopSpec;
+        use deepinfer_dsa::LayerPlan;
         let looped_cfg = ModelConfig {
             loop_spec: LoopSpec {
                 loop_pre: 1,
@@ -1454,12 +1460,15 @@ mod tests {
                 loop_k: 2,
                 input_injection: false,
             },
+            // One mode per VIRTUAL layer: pre + 2 x core = 3.
+            layer_plan: LayerPlan::all_dsa(8, 3),
             ..ModelConfig::v41_tiny()
         };
         let unrolled_cfg = ModelConfig {
             n_self_layers: 3,
             n_layers: 3 + ModelConfig::v41_tiny().n_cross_layers,
             loop_spec: LoopSpec::default(),
+            layer_plan: LayerPlan::all_dsa(8, 3),
             ..ModelConfig::v41_tiny()
         };
 
@@ -1499,6 +1508,7 @@ mod tests {
     #[test]
     fn input_injection_changes_the_forward_deterministically() {
         use crate::config::LoopSpec;
+        use deepinfer_dsa::LayerPlan;
         let mk = |inj: bool| {
             let cfg = ModelConfig {
                 loop_spec: LoopSpec {
@@ -1507,6 +1517,7 @@ mod tests {
                     loop_k: 2,
                     input_injection: inj,
                 },
+                layer_plan: LayerPlan::all_dsa(8, 3),
                 ..ModelConfig::v41_tiny()
             };
             let mut m = DeepSeekModel::random_init(&cfg, 55).unwrap();
@@ -1790,13 +1801,18 @@ mod tests {
             tb = deepinfer_core::math::argmax(&xb).unwrap() as u32;
         }
         // Rollback across the mixed-mode boundary: appending 3 and
-        // rolling back 2 must equal appending 1 exactly.
-        let keep = a.decode_step(0, 11).unwrap();
-        let _drop = a.decode_step(0, 12).unwrap();
+        // rolling back 2 then replaying the same 2 tokens must be
+        // bit-identical to the original 3-token forward (the MTP
+        // rejection contract).
+        let s1 = a.decode_step(0, 11).unwrap();
+        let s12 = a.decode_step(0, 12).unwrap();
+        let s123 = a.decode_step(0, 13).unwrap();
         a.rollback_seq(0, 2).unwrap();
-        let after = a.decode_step(0, 12).unwrap();
-        assert_eq!(after, _drop, "rollback over mode boundaries must be exact");
-        assert_ne!(keep, _drop);
+        let replayed = a.decode_step(0, 12).unwrap();
+        assert_eq!(replayed, s12, "rollback of 2 then re-append must be exact");
+        let replayed2 = a.decode_step(0, 13).unwrap();
+        assert_eq!(replayed2, s123, "the full replay chain must be exact");
+        assert_ne!(s1, s123);
     }
 
     /// A1 battery entry 4: the Cascade mode re-weights the gate blend
@@ -1804,23 +1820,81 @@ mod tests {
     /// with Dsa layers at the same k, deterministically.
     #[test]
     fn cascade_mode_changes_selection_deterministically() {
+        // A hand-crafted flip fixture: at tiny scale the random gates sit
+        // near 0.5/0.5, where the exponent only perturbs the blend by
+        // ~0.1% and the top-k never flips (verified: 0/256 query-rows over
+        // 32 seeds). So the layer-0 indexer is crafted to force the flip:
+        // thunder ranks key A over key B, the conv branch ranks B over A,
+        // and the gates are extreme (g_thunder ~ 0.011) — the neutral
+        // blend is conv-dominant (selects B) while the cascade exponent
+        // (gates^0.5) lifts the thunder share above the crossover
+        // (selects A). Both selections carry wide margins, so the
+        // end-to-end difference is deterministic.
         use deepinfer_dsa::LayerMode;
         let mk = |mode: LayerMode| {
             let mut cfg = ModelConfig::v41_tiny();
             let n = cfg.n_self_layers;
+            cfg.dsa.conv_kernels = vec![1]; // single-tap cascade for the craft
             cfg.layer_plan.modes = vec![mode; n];
             let mut m = DeepSeekModel::random_init(&cfg, 55).unwrap();
-            let l = m.prefill(0, &[2, 4, 6, 8]).unwrap();
+            // Residual rows: token 0 -> e_1, token 1 -> e_0.
+            let h = 64usize;
+            for (t, c) in [(0usize, 1usize), (1, 0)] {
+                for v in m.weights.embed[t * h..(t + 1) * h].iter_mut() {
+                    *v = 0.0;
+                }
+                m.weights.embed[t * h + c] = 1.0;
+            }
+            let idx = cfg.dsa.num_heads * cfg.dsa.head_dim; // 16
+            let w = &mut m.weights.self_layers[0].indexer;
+            // wq: query (token 1 -> e_0) projects to [head0: 1s, head1: 2s].
+            for r in 0..idx {
+                for c in 0..h {
+                    w.wq[r * h + c] = 0.0;
+                    w.wk[r * h + c] = 0.0;
+                }
+                w.wq[r * h] = if r < 8 { 1.0 } else { 2.0 };
+            }
+            // wk: token 1 -> e_0 projects to key B (head1-aligned);
+            //      token 0 -> e_1 projects to key A (head0-aligned).
+            for r in 8..idx {
+                w.wk[r * h] = 1.0; // col 0 -> head1
+            }
+            for r in 0..8 {
+                w.wk[r * h + 1] = 1.0; // col 1 -> head0
+            }
+            // Per-query head weights: thunder(A) = 8*25 = 200,
+            // thunder(B) = 8*1.25 = 10.
+            for v in w.weights_proj.iter_mut() {
+                *v = 0.0;
+            }
+            for r in 0..8 {
+                w.weights_proj[r] = 3.125;
+            }
+            for r in 8..idx {
+                w.weights_proj[idx + r] = 0.078_125;
+            }
+            // Gates: raw_t = -4.5 (g_t ~ 0.011), raw_c = +4.5 (g_c ~ 0.989).
+            for v in w.gate_proj.iter_mut() {
+                *v = 0.0;
+            }
+            w.gate_proj[0] = -3.0;
+            w.gate_proj[h] = -3.0;
+            w.gate_proj[2 * h] = 3.0;
+            w.gate_proj[2 * h + h] = 3.0;
+            // Single-tap conv with unit weight.
+            w.conv_weights = vec![vec![1.0]];
+            let l = m.prefill(0, &[0, 1]).unwrap();
             let r = m.decode_step(0, 3).unwrap();
             (l, r)
         };
-        let (dl, dr) = mk(LayerMode::Dsa { topk: 8 });
-        let (cl, cr) = mk(LayerMode::Cascade { topk: 8 });
+        let (dl, dr) = mk(LayerMode::Dsa { topk: 1 });
+        let (cl, cr) = mk(LayerMode::Cascade { topk: 1 });
         assert_ne!(dl, cl, "the cascade blend must change the forward");
         assert_ne!(dr, cr);
         // Determinism of each mode.
-        assert_eq!(mk(LayerMode::Cascade { topk: 8 }), (cl, cr));
-        assert_eq!(mk(LayerMode::Dsa { topk: 8 }), (dl, dr));
+        assert_eq!(mk(LayerMode::Cascade { topk: 1 }), (cl, cr));
+        assert_eq!(mk(LayerMode::Dsa { topk: 1 }), (dl, dr));
     }
 
     /// A1 battery entry 5: a moba study-mode layer runs and stays causal
@@ -1852,7 +1926,7 @@ mod tests {
     /// through the ordinary path.
     #[test]
     fn parallel_drafter_attaches_and_proposes() {
-        use deepinfer_mtp::{DraftToken, ParallelDraftHead};
+        use deepinfer_mtp::ParallelDraftHead;
         let mut m = tiny_model(23);
         assert!(!m.has_parallel_drafter());
         let mtp_cfg = deepinfer_mtp::MtpConfig {
@@ -1869,7 +1943,7 @@ mod tests {
             .collect();
         let toks = m.draft_parallel(30, &hidden, 3).unwrap();
         assert_eq!(toks.len(), 3);
-        for (j, d: &DraftToken) in toks.iter().enumerate() {
+        for (j, d) in toks.iter().enumerate() {
             assert!((d.token as usize) < m.config.vocab_size, "head {j}");
             assert!(d.confidence > 0.0 && d.confidence <= 1.0 + 1e-5);
         }

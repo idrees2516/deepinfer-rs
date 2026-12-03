@@ -4764,10 +4764,12 @@ mod tests {
         handle.shutdown();
         assert_eq!((f, n), (Finish::Length, 8));
         // 8 rounds (one bonus token each): the depths run
-        // [5, 1, 1, 1, 1, 2, 1, 1] = 13 drafted tokens — vs 40 for a
-        // fixed depth-5 controller. The EMA math is pinned by the
-        // f32 controller simulation.
-        assert_eq!(m.spec_draft_tokens.get(), 13, "depth decayed to 1");
+        // [5, 1, 1, 1, 1, 1, 1, 1] = 12 drafted tokens — vs 40 for a
+        // fixed depth-5 controller. After the first all-rejecting round
+        // the A5 curve cap (an all-rejected curve is one entry long, so
+        // `curve_depth` caps at 1) keeps the depth at 1 even where the
+        // EMA alone (`round(ema * 6) - 1`) would lift it to 2.
+        assert_eq!(m.spec_draft_tokens.get(), 12, "depth decayed to 1");
 
         // (b) Accepting drafts: the full chain stays at 5 (clamped by
         // the remaining budget near the end).

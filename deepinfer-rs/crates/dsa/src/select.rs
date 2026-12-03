@@ -354,8 +354,8 @@ mod tests {
         let sel = mode_select(&LayerMode::Full, &[], 3, 6, &cfg).unwrap();
         assert_eq!(sel.len(), 3 * 6);
         // Query i sits at absolute position 6 - 3 + i: causal keys 0..=p.
-        assert_eq!(&sel[0..6], &[3, 4, 5, -1, -1, -1]);
-        assert_eq!(&sel[6..12], &[2, 3, 4, 5, -1, -1]);
+        assert_eq!(&sel[0..6], &[0, 1, 2, 3, -1, -1]);
+        assert_eq!(&sel[6..12], &[0, 1, 2, 3, 4, -1]);
         assert_eq!(&sel[12..18], &[0, 1, 2, 3, 4, 5]);
         // Determinism.
         assert_eq!(mode_select(&LayerMode::Full, &[], 3, 6, &cfg).unwrap(), sel);
@@ -406,13 +406,15 @@ mod tests {
         let mut scores = vec![0.0f32; 3 * 8];
         for (i, row) in scores.chunks_mut(8).enumerate() {
             let p = 8 - 3 + i;
-            for j in (p + 1)..8 {
-                row[j] = f32::NEG_INFINITY;
-            }
             row[0] = 5.0; // block 0 hot for everyone
             row[1] = 4.0;
             row[4] = 9.0 - i as f32; // block 2 hot
-            row[6] = 7.0; // block 3 warm
+            row[6] = 4.5; // block 3 warm, but below block 0
+            // Assign hot values BEFORE the causal mask so masked entries
+            // stay masked (row[6] must be -inf for query 0).
+            for j in (p + 1)..8 {
+                row[j] = f32::NEG_INFINITY;
+            }
         }
         let sel = block_gate_indices(&scores, 3, 8, 4, 2).unwrap();
         // k_out = min(8, 2 * 2) = 4.
@@ -506,7 +508,7 @@ mod tests {
                     LayerMode::Dsa { topk } | LayerMode::Cascade { topk } => (*topk).min(s_kv),
                     LayerMode::Moba { blocks, keep } => {
                         let block_len = (s_kv + blocks - 1) / blocks;
-                        (keep.min(*blocks) * block_len).min(s_kv)
+                        ((*keep).min(*blocks) * block_len).min(s_kv)
                     }
                 };
                 ensure!(sel.len() == s_q * k_out, Internal, "output length");

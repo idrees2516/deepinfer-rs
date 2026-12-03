@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn one_pass_proposes_k_valid_deterministic_tokens() {
-        let mut rng = Philox::new(0xEAG1, 7);
+        let mut rng = Philox::new(0xEAA1, 7);
         let head = ParallelDraftHead::from_config(&cfg(), 4, &mut rng);
         let h: Vec<f32> = (0..8).map(|i| (i as f32) * 0.2 - 0.7).collect();
         let a = head.propose_k(3, &h).unwrap();
@@ -243,7 +243,7 @@ mod tests {
         // The default `draft_parallel` on the NEXTN chain drafter is
         // exactly k chained draft_step calls from the anchor — the
         // P-EAGLE-compatibility golden every existing drafter relies on.
-        let mut rng = Philox::new(0xEAG2, 3);
+        let mut rng = Philox::new(0xEAA2, 3);
         let mut chain: NextNetDraft = NextNetDraft::from_config(&cfg(), &mut rng);
         let h: Vec<f32> = (0..8).map(|i| (i as f32) * 0.15 - 0.5).collect();
         let got = DraftModel::draft_parallel(&mut chain, 5, &h, 4).unwrap();
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn parallel_trait_impl_and_k_bounds() {
-        let mut rng = Philox::new(0xEAG3, 5);
+        let mut rng = Philox::new(0xEAA3, 5);
         let mut head = ParallelDraftHead::from_config(&cfg(), 3, &mut rng);
         let h = vec![0.1f32; 8];
         let out = DraftModel::draft_parallel(&mut head, 2, &h, 2).unwrap();
@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn from_config_clamps_head_count() {
-        let mut rng = Philox::new(0xEAG4, 1);
+        let mut rng = Philox::new(0xEAA4, 1);
         let head = ParallelDraftHead::from_config(&cfg(), 0, &mut rng);
         assert_eq!(head.heads.len(), 1); // clamped to 1
         let head = ParallelDraftHead::from_config(&cfg(), MAX_PARALLEL_HEADS + 4, &mut rng);
