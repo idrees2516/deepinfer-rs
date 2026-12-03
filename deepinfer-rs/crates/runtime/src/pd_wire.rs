@@ -3,8 +3,9 @@
 //!
 //! A prefix snapshot is serialized into the little-endian byte form
 //! the `deepinfer-pd` protocol's `Snapshot` KV unit carries — the
-//! exact f32 KV shadow rows, the DSA indexer-key rows and the SWA
-//! rings (retention window + rows, oldest..newest). The format is
+//! exact f32 KV shadow rows, the DSA indexer-key rows (pre-projected
+//! through the layer's `wk` at append time) and the SWA rings
+//! (retention window + rows, oldest..newest). The format is
 //! self-describing and strictly bounds-checked, so a corrupted or
 //! hostile payload fails closed at decode instead of materializing
 //! garbage caches; `decode_prefix_state` additionally validates the
@@ -42,10 +43,14 @@ pub fn encode_prefix_state(snap: &PrefixState) -> Vec<u8> {
         }
     }
     put_usize(&mut v, snap.indexer_k.len());
-    for rows in &snap.indexer_k {
-        put_usize(&mut v, rows.len());
-        for &x in rows {
-            v.extend_from_slice(&x.to_le_bytes());
+    for parts in &snap.indexer_k {
+        // The four materialized key-state buffers per layer (raw,
+        // normed, quantized-complete, conv features).
+        for blob in [&parts.raw, &parts.normed, &parts.quantized, &parts.cfeat] {
+            put_usize(&mut v, blob.len());
+            for &x in blob {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
         }
     }
     put_usize(&mut v, snap.rings.len());
@@ -114,6 +119,7 @@ pub fn decode_prefix_state(
     n_cross: usize,
     head_dim: usize,
     hidden: usize,
+    index_dim: usize,
     swa_window: usize,
 ) -> Result<PrefixState> {
     let mut r = Rd { b: bytes, p: 0 };
@@ -144,14 +150,36 @@ pub fn decode_prefix_state(
     );
     let mut indexer_k = Vec::with_capacity(n_ix);
     for _ in 0..n_ix {
-        let n = r.usize()?;
+        // Structural checks only (multiples of the index dim, quantized
+        // a prefix); the full semantic validation (rows == len, the
+        // complete-block relation) happens at restore, with the model
+        // configuration in hand.
+        let mut blobs: [Vec<f32>; 4] = Default::default();
+        for blob in &mut blobs {
+            let n = r.usize()?;
+            ensure!(
+                n % index_dim == 0,
+                InvalidArgument,
+                "indexer-key blob {n} is not a multiple of index_dim {index_dim}"
+            );
+            *blob = r.f32s(n)?;
+        }
+        let [raw, normed, quantized, cfeat] = blobs;
         ensure!(
-            n == len * hidden,
+            quantized.len() <= normed.len() && cfeat.len() == normed.len() && raw.len() == normed.len(),
             InvalidArgument,
-            "indexer rows {n} != len*hidden {}",
-            len * hidden
+            "indexer-key blob lengths disagree (raw {}, normed {}, quantized {}, cfeat {})",
+            raw.len(),
+            normed.len(),
+            quantized.len(),
+            cfeat.len()
         );
-        indexer_k.push(r.f32s(n)?);
+        indexer_k.push(deepinfer_dsa::IndexerKeyParts {
+            raw,
+            normed,
+            quantized,
+            cfeat,
+        });
     }
     let n_rings = r.usize()?;
     ensure!(
@@ -219,6 +247,7 @@ mod tests {
             cfg.n_cross_layers,
             cfg.head_dim,
             cfg.hidden_size,
+            cfg.dsa.num_heads * cfg.dsa.head_dim,
             cfg.swa_window,
         )
         .unwrap();
@@ -274,23 +303,33 @@ mod tests {
             cfg.n_cross_layers,
             cfg.head_dim,
             cfg.hidden_size,
+            cfg.dsa.num_heads * cfg.dsa.head_dim,
             cfg.swa_window,
         );
         // Truncations at every boundary.
         for cut in (0..bytes.len()).step_by(3) {
             assert!(
-                decode_prefix_state(&bytes[..cut], args.0, args.1, args.2, args.3, args.4).is_err(),
+                decode_prefix_state(&bytes[..cut], args.0, args.1, args.2, args.3, args.4, args.5)
+                    .is_err(),
                 "cut at {cut} must fail"
             );
         }
         // Trailing bytes refused.
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert!(decode_prefix_state(&trailing, args.0, args.1, args.2, args.3, args.4).is_err());
+        assert!(
+            decode_prefix_state(&trailing, args.0, args.1, args.2, args.3, args.4, args.5).is_err()
+        );
         // Wrong layer counts refused.
-        assert!(decode_prefix_state(&bytes, args.0 + 1, args.1, args.2, args.3, args.4).is_err());
-        assert!(decode_prefix_state(&bytes, args.0, args.1 + 1, args.2, args.3, args.4).is_err());
+        assert!(
+            decode_prefix_state(&bytes, args.0 + 1, args.1, args.2, args.3, args.4, args.5).is_err()
+        );
+        assert!(
+            decode_prefix_state(&bytes, args.0, args.1 + 1, args.2, args.3, args.4, args.5).is_err()
+        );
         // Garbage refused.
-        assert!(decode_prefix_state(&[0xff; 64], args.0, args.1, args.2, args.3, args.4).is_err());
+        assert!(
+            decode_prefix_state(&[0xff; 64], args.0, args.1, args.2, args.3, args.4, args.5).is_err()
+        );
     }
 }

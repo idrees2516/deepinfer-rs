@@ -56,8 +56,9 @@ pub fn mscale(topk_tokens: usize) -> f32 {
 /// selected positions sorted ascending, padded with `-1` to exactly `K`
 /// entries. Scores must be finite or exactly `-inf` (the causal-mask
 /// sentinel; masked entries are never selected). When
-/// `cfg.extrapolation_window == Some(w)`, the candidate keys of query `i`
-/// are restricted to `[max(i+1, w) - w, min(i, s_kv - 1)]`.
+/// `cfg.extrapolation_window == Some(w)`, the candidate keys of the query
+/// at absolute position `p_i = s_kv - s_q + i` are restricted to
+/// `[p_i + 1 - w, p_i]`.
 ///
 /// Determinism: ties are broken by the total order
 /// `(score desc, position asc)` and the output is position-sorted, so the
@@ -101,6 +102,11 @@ pub fn select_top_k(
         );
     }
     ensure!(
+        s_q <= s_kv,
+        DimensionMismatch,
+        "s_q ({s_q}) exceeds s_kv ({s_kv}): queries are the suffix of the KV sequence"
+    );
+    ensure!(
         s_kv <= i32::MAX as usize,
         CapacityExceeded,
         "s_kv ({s_kv}) exceeds i32::MAX; positions are not representable"
@@ -113,10 +119,17 @@ pub fn select_top_k(
         return Ok(out);
     }
     for i in 0..s_q {
-        let (lo, hi) = candidate_window(i, s_kv, cfg.extrapolation_window);
+        let p = s_kv - s_q + i; // the query's absolute position
+        let (lo, hi) = candidate_window(p, s_kv, cfg.extrapolation_window);
         let first_block = lo / cfg.block_size;
         let last_block = hi / cfg.block_size;
+        // Scratch buffers reused across blocks and queries: the bounded
+        // insertion below keeps the SAME selected sets as the historical
+        // collect-sort-truncate (the (score desc, position asc) order is
+        // total, so the top-m set is unique) without the per-block
+        // allocation and full sort.
         let mut survivors: Vec<(f32, u32)> = Vec::new();
+        let mut block_best: Vec<(f32, u32)> = Vec::with_capacity(cfg.preselect_per_block);
         for b in first_block..=last_block {
             let bs = b * cfg.block_size;
             let be = (b + 1).saturating_mul(cfg.block_size).min(s_kv);
@@ -125,30 +138,66 @@ pub fn select_top_k(
             if s >= e {
                 continue;
             }
-            let mut cands: Vec<(f32, u32)> = (s..e)
-                .filter(|&j| scores[i * s_kv + j].is_finite())
-                .map(|j| (scores[i * s_kv + j], j as u32))
-                .collect();
-            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            cands.truncate(cfg.preselect_per_block);
-            survivors.extend(cands);
+            block_best.clear();
+            let row = &scores[i * s_kv..];
+            for j in s..e {
+                let sc = row[j];
+                if sc.is_finite() {
+                    push_bounded(&mut block_best, cfg.preselect_per_block, (sc, j as u32));
+                }
+            }
+            survivors.extend_from_slice(&block_best);
         }
-        survivors.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        survivors.truncate(k_out);
-        let mut pos: Vec<i32> = survivors.iter().map(|&(_, j)| j as i32).collect();
+        // Global top-k over the survivors (bounded again — same set as a
+        // full sort + truncate), then the position-ascending output row.
+        let mut top: Vec<(f32, u32)> = Vec::with_capacity(k_out.min(survivors.len()));
+        for &cand in &survivors {
+            push_bounded(&mut top, k_out, cand);
+        }
+        let mut pos: Vec<i32> = top.iter().map(|&(_, j)| j as i32).collect();
         pos.sort_unstable();
         out[i * k_out..i * k_out + pos.len()].copy_from_slice(&pos);
     }
     Ok(out)
 }
 
-/// Candidate key range `[lo, hi]` (inclusive) for query `i`: the whole key
-/// axis by default, or the last `w` positions ending at `i` (clamped to the
-/// sequence start) under context extrapolation.
-fn candidate_window(i: usize, s_kv: usize, extrapolation: Option<usize>) -> (usize, usize) {
+/// Inserts `cand` into `buf`, kept sorted best-first under the total
+/// order `(score desc, position asc)`, bounded to the top `m` — the set
+/// the historical `sort_by(..).truncate(m)` produced (the order is
+/// total, so the top-m set is unique; this only removes the full sort
+/// and the per-call allocation).
+fn push_bounded(buf: &mut Vec<(f32, u32)>, m: usize, cand: (f32, u32)) {
+    if m == 0 {
+        return;
+    }
+    if buf.len() == m {
+        // The worst kept entry is the last; reject candidates that do
+        // not beat it (strictly better OR equal-with-lower-position is
+        // impossible for an existing pair — positions are unique).
+        let worst = &buf[m - 1];
+        if !(cand.0.total_cmp(&worst.0) == std::cmp::Ordering::Greater
+            || (cand.0 == worst.0 && cand.1 < worst.1))
+        {
+            return;
+        }
+        buf.pop();
+    }
+    // Insertion point: the prefix of entries strictly better than cand.
+    let idx = buf.partition_point(|e| {
+        e.0.total_cmp(&cand.0) == std::cmp::Ordering::Greater
+            || (e.0 == cand.0 && e.1 < cand.1)
+    });
+    buf.insert(idx, cand);
+}
+
+/// Candidate key range `[lo, hi]` (inclusive) for the query at absolute
+/// position `p`: the whole key axis by default, or the last `w`
+/// positions ending at `p` (clamped to the sequence start) under context
+/// extrapolation.
+fn candidate_window(p: usize, s_kv: usize, extrapolation: Option<usize>) -> (usize, usize) {
     let hi = if s_kv == 0 { 0 } else { s_kv - 1 };
     match extrapolation {
-        Some(w) => ((i + 1).saturating_sub(w), i.min(hi)),
+        Some(w) => ((p + 1).saturating_sub(w), p.min(hi)),
         None => (0, hi),
     }
 }
@@ -745,11 +794,12 @@ mod tests {
                 None
             };
             let cfg = small_cfg(block, topk, preselect, extrapolation);
-            let s_kv = rng.uniform_usize(1, 60);
             let s_q = rng.uniform_usize(1, 5);
+            let s_kv = s_q + rng.uniform_usize(0, 55);
             let mut scores = random_vec(rng, s_q * s_kv, 10.0);
             for i in 0..s_q {
-                for j in (i + 1)..s_kv {
+                let p = s_kv - s_q + i; // the query's absolute position
+                for j in (p + 1)..s_kv {
                     scores[i * s_kv + j] = f32::NEG_INFINITY; // causal clip
                 }
             }
@@ -757,6 +807,7 @@ mod tests {
             let k_out = topk.min(s_kv);
             ensure!(sel.len() == s_q * k_out, Internal, "output length");
             for i in 0..s_q {
+                let p_i = s_kv - s_q + i;
                 let row = &sel[i * k_out..(i + 1) * k_out];
                 let split = row.iter().position(|&v| v == -1).unwrap_or(row.len());
                 let (valid, pad) = (&row[..split], &row[split..]);
@@ -769,9 +820,9 @@ mod tests {
                 for &p in valid {
                     let p = p as usize;
                     ensure!(p < s_kv, Internal, "position {p} out of range");
-                    ensure!(p <= i, Internal, "causal violation {p} > {i}");
+                    ensure!(p <= p_i, Internal, "causal violation {p} > {p_i}");
                     if let Some(w) = extrapolation {
-                        ensure!(p + w > i, Internal, "extrapolation violation at {p}");
+                        ensure!(p + w > p_i, Internal, "extrapolation violation at {p}");
                     }
                 }
                 // Determinism: rerun must be identical.

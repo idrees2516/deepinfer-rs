@@ -44,8 +44,10 @@ const E4M3_MAX: f32 = 448.0;
 /// * `k`: `[s_kv, num_heads*head_dim]` projected indexer keys.
 /// * `w`: `[s_q, num_heads]` per-query head weights (`weights_proj @ q_i`).
 /// * `quant_block`: lightning-quant block size in tokens (>= 1).
-/// * `causal`: when `true`, entries with `j > i` are set to `-inf` (the
-///   causal clip; `j == i` is kept — the V3.2 "current token" fix).
+/// * `causal`: when `true`, entries with `j > p_i` are set to `-inf`,
+///   where `p_i = s_kv - s_q + i` is query `i`'s absolute position (the
+///   queries are the SUFFIX of the KV sequence — the runtime convention;
+///   `j == p_i` is kept, the V3.2 "current token" fix).
 ///
 /// Determinism: fixed sequential f32 accumulation (heads in ascending
 /// order, `deepinfer_core::math::dot` over the head slice), so the same
@@ -101,38 +103,152 @@ pub fn thunder_scores(
     ensure_finite(q, "q")?;
     ensure_finite(k, "k")?;
     ensure_finite(w, "w")?;
+    ensure!(
+        s_q <= s_kv,
+        DimensionMismatch,
+        "s_q ({s_q}) exceeds s_kv ({s_kv}): queries are the suffix of the KV sequence"
+    );
 
     // RMSNorm each (token, head) slice, then lightning-quantize per block of
     // tokens along the sequence axis.
     let mut qt = q.to_vec();
     let mut kt = k.to_vec();
-    rmsnorm_per_head(&mut qt, s_q, num_heads, head_dim);
+    prepare_queries_inplace(&mut qt, s_q, num_heads, head_dim, quant_block)?;
     rmsnorm_per_head(&mut kt, s_kv, num_heads, head_dim);
-    lightning_quant(&mut qt, s_q, index_dim, quant_block)?;
     lightning_quant(&mut kt, s_kv, index_dim, quant_block)?;
 
-    let out_len = checked_dim(s_q, s_kv, "score matrix length")?;
-    let mut out = vec![0.0f32; out_len];
-    for i in 0..s_q {
-        for j in 0..s_kv {
-            let mut acc = 0.0f32;
-            for h in 0..num_heads {
-                let qs = &qt[i * index_dim + h * head_dim..i * index_dim + (h + 1) * head_dim];
-                let ks = &kt[j * index_dim + h * head_dim..j * index_dim + (h + 1) * head_dim];
-                let d = dot(qs, ks);
-                acc += (if d > 0.0 { d } else { 0.0 }) * w[i * num_heads + h];
-            }
-            out[i * s_kv + j] = acc;
+    Ok(thunder_scoring_core(
+        &qt,
+        &KeyRows::single(&kt),
+        w,
+        s_q,
+        s_kv,
+        num_heads,
+        head_dim,
+        causal,
+    ))
+}
+
+/// Prepares the QUERY side in place: per-(token, head) RMSNorm then
+/// lightning quantization of every complete block — the same per-call
+/// preparation [`thunder_scores`] applies to its query matrix (the
+/// incremental path reuses it for the `s_q` fresh query rows).
+pub(crate) fn prepare_queries_inplace(
+    q: &mut [f32],
+    s_q: usize,
+    num_heads: usize,
+    head_dim: usize,
+    quant_block: usize,
+) -> Result<()> {
+    rmsnorm_per_head(q, s_q, num_heads, head_dim);
+    let index_dim = num_heads * head_dim;
+    lightning_quant(q, s_q, index_dim, quant_block)
+}
+
+/// A two-segment key-state view: rows `[0, rows_a)` from `a`, the rest
+/// from `b` (the incremental path scores the lightning-quantized complete
+/// blocks from `a` and the RMSNormed trailing block from `b`).
+#[derive(Clone, Copy)]
+pub(crate) struct KeyRows<'a> {
+    a: &'a [f32],
+    b: &'a [f32],
+    rows_a: usize,
+}
+
+impl<'a> KeyRows<'a> {
+    /// A single-segment view over `a`.
+    pub(crate) fn single(a: &'a [f32]) -> Self {
+        KeyRows {
+            a,
+            b: &[],
+            rows_a: usize::MAX,
         }
     }
-    if causal {
-        for i in 0..s_q {
-            for j in (i + 1)..s_kv {
+
+    /// A two-segment view (the first `rows_a` rows from `a`, the rest
+    /// from `b`).
+    pub(crate) fn split(a: &'a [f32], rows_a: usize, b: &'a [f32]) -> Self {
+        KeyRows { a, b, rows_a }
+    }
+
+    /// The `head_dim`-wide head slice `h` of key row `j`.
+    #[inline]
+    fn head_slice(&self, j: usize, h: usize, index_dim: usize, head_dim: usize) -> &'a [f32] {
+        let base: &[f32] = if j < self.rows_a {
+            &self.a[j * index_dim..]
+        } else {
+            &self.b[(j - self.rows_a) * index_dim..]
+        };
+        &base[h * head_dim..(h + 1) * head_dim]
+    }
+}
+
+/// The thunder scoring loop over PREPARED states (`qt`/`kt` per-head
+/// normed and block-quantized). Every cell accumulates `h`-ascending —
+/// bit-identical to the naive (i, j, h) nest.
+pub(crate) fn thunder_scoring_core(
+    qt: &[f32],
+    kt: &KeyRows<'_>,
+    w: &[f32],
+    s_q: usize,
+    s_kv: usize,
+    num_heads: usize,
+    head_dim: usize,
+    causal: bool,
+) -> Vec<f32> {
+    let index_dim = num_heads * head_dim;
+    let mut out = vec![0.0f32; s_q * s_kv];
+    // The (i, h)-outer loop below accumulates each cell over `h` in
+    // ascending order (bit-identical to the naive (i, j, h) nest) and
+    // computes ONLY the causal cells — every `j > p_i` entry would be
+    // overwritten with the `-inf` sentinel anyway, so skipping the
+    // future triangle halves the work (the `s_q == s_kv` prefill arm
+    // collapses to `p_i == i`).
+    for i in 0..s_q {
+        let p = s_kv - s_q + i; // the query's absolute position
+        let jn = if causal { p + 1 } else { s_kv };
+        if causal && jn < s_kv {
+            for j in jn..s_kv {
                 out[i * s_kv + j] = f32::NEG_INFINITY;
             }
         }
+        let row = &mut out[i * s_kv..i * s_kv + jn];
+        for h in 0..num_heads {
+            let qs = &qt[i * index_dim + h * head_dim..i * index_dim + (h + 1) * head_dim];
+            let wh = w[i * num_heads + h];
+            let mut j = 0usize;
+            while j + 4 <= row.len() {
+                // Four key dots in flight: each accumulator keeps its
+                // own u-ascending order, so the sums are bit-identical
+                // to four sequential `dot` calls.
+                let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0, 0.0, 0.0);
+                let (ks0, ks1, ks2, ks3) = (
+                    kt.head_slice(j, h, index_dim, head_dim),
+                    kt.head_slice(j + 1, h, index_dim, head_dim),
+                    kt.head_slice(j + 2, h, index_dim, head_dim),
+                    kt.head_slice(j + 3, h, index_dim, head_dim),
+                );
+                for u in 0..head_dim {
+                    let qv = qs[u];
+                    a0 += ks0[u] * qv;
+                    a1 += ks1[u] * qv;
+                    a2 += ks2[u] * qv;
+                    a3 += ks3[u] * qv;
+                }
+                row[j] += (if a0 > 0.0 { a0 } else { 0.0 }) * wh;
+                row[j + 1] += (if a1 > 0.0 { a1 } else { 0.0 }) * wh;
+                row[j + 2] += (if a2 > 0.0 { a2 } else { 0.0 }) * wh;
+                row[j + 3] += (if a3 > 0.0 { a3 } else { 0.0 }) * wh;
+                j += 4;
+            }
+            for (jj, o) in row.iter_mut().enumerate().skip(j) {
+                let ks = kt.head_slice(jj, h, index_dim, head_dim);
+                let d = dot(qs, ks);
+                *o += (if d > 0.0 { d } else { 0.0 }) * wh;
+            }
+        }
     }
-    Ok(out)
+    out
 }
 
 /// RMSNorms every `(token, head)` slice of `x` (layout `[rows, nh*hd]`).
@@ -216,7 +332,8 @@ mod tests {
         out
     }
 
-    /// Naive double-loop transcription of the thunder semantics.
+    /// Naive double-loop transcription of the thunder semantics (the
+    /// suffix-position causal clip).
     fn naive_thunder(
         q: &[f32],
         k: &[f32],
@@ -262,7 +379,8 @@ mod tests {
         }
         if causal {
             for i in 0..s_q {
-                for j in (i + 1)..s_kv {
+                let p = s_kv - s_q + i;
+                for j in (p + 1)..s_kv {
                     out[i * s_kv + j] = f32::NEG_INFINITY;
                 }
             }
@@ -321,11 +439,12 @@ mod tests {
         let causal = thunder_scores(&q, &k, &w, s_q, s_kv, nh, hd, 64, true).unwrap();
         let full = thunder_scores(&q, &k, &w, s_q, s_kv, nh, hd, 64, false).unwrap();
         for i in 0..s_q {
+            let p = s_kv - s_q + i;
             for j in 0..s_kv {
-                if j > i {
+                if j > p {
                     assert_eq!(causal[i * s_kv + j], f32::NEG_INFINITY, "({i},{j})");
                 } else {
-                    // j == i included (V3.2 "current token" fix).
+                    // j == p included (V3.2 "current token" fix).
                     assert_eq!(causal[i * s_kv + j], full[i * s_kv + j], "({i},{j})");
                 }
             }
@@ -373,7 +492,7 @@ mod tests {
     fn property_matches_naive() {
         prop("dsa_thunder_matches_naive", 0x7A2, 120, |_i, rng| {
             let s_q = rng.uniform_usize(1, 5);
-            let s_kv = rng.uniform_usize(1, 7);
+            let s_kv = s_q + rng.uniform_usize(0, 6);
             let nh = rng.uniform_usize(1, 4);
             let hd = rng.uniform_usize(1, 4);
             let q = random_vec(rng, s_q * nh * hd, 3.0);
@@ -396,7 +515,7 @@ mod tests {
     fn property_causal_clip() {
         prop("dsa_thunder_causal_clip", 0x7A3, 120, |_i, rng| {
             let s_q = rng.uniform_usize(1, 5);
-            let s_kv = rng.uniform_usize(1, 7);
+            let s_kv = s_q + rng.uniform_usize(0, 6);
             let nh = rng.uniform_usize(1, 3);
             let hd = rng.uniform_usize(1, 3);
             let q = random_vec(rng, s_q * nh * hd, 3.0);
@@ -405,9 +524,10 @@ mod tests {
             let causal = thunder_scores(&q, &k, &w, s_q, s_kv, nh, hd, 64, true)?;
             let full = thunder_scores(&q, &k, &w, s_q, s_kv, nh, hd, 64, false)?;
             for i in 0..s_q {
+                let p = s_kv - s_q + i;
                 for j in 0..s_kv {
                     let c = causal[i * s_kv + j];
-                    if j > i {
+                    if j > p {
                         ensure!(c == f32::NEG_INFINITY, Internal, "({i},{j}) not clipped");
                     } else {
                         ensure!(c == full[i * s_kv + j], Internal, "({i},{j}) differs");

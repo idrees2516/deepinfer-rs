@@ -42,8 +42,9 @@ use crate::{checked_dim, ensure_finite, sigmoid, NORM_EPS};
 /// * `kernels`: one tap-weight vector per cascade entry (`kernels[c].len()`
 ///   is that cascade's kernel size); taps are scalars shared across dims.
 /// * `norm_gain`: per-dim gated-RMSNorm gain `[hidden]`.
-/// * `causal`: when `true`, entries with `j > i` are set to `-inf` (`j == i`
-///   is kept).
+/// * `causal`: when `true`, entries with `j > p_i` are set to `-inf`,
+///   where `p_i = s_kv - s_q + i` is query `i`'s absolute position (the
+///   queries are the SUFFIX of the KV sequence; `j == p_i` is kept).
 ///
 /// Determinism: features accumulate cascade-major, then tap, then dim; all
 /// reductions are sequential f32.
@@ -91,6 +92,17 @@ pub fn conv_scores(
     for (c, kw) in kernels.iter().enumerate() {
         ensure_finite(kw, &format!("conv kernel {c}"))?;
     }
+    ensure!(
+        s_q <= s_kv,
+        DimensionMismatch,
+        "s_q ({s_q}) exceeds s_kv ({s_kv}): queries are the suffix of the KV sequence"
+    );
+
+    // Causal read bound: score(i, j) is only read for `j <= p_i` (the rest
+    // is the `-inf` sentinel), so under `causal` the scoring rows only
+    // compute the causal prefix — the decode arm (s_q == 1) still scores
+    // the whole key history (p_0 == s_kv - 1), so the conv features and
+    // the gated RMSNorm always cover every key row.
 
     // Cascade causal depthwise convolutions (zero padding for j - t < 0).
     let feat_len = checked_dim(s_kv, hidden, "conv feature length")?;
@@ -122,20 +134,61 @@ pub fn conv_scores(
 
     let out_len = checked_dim(s_q, s_kv, "score matrix length")?;
     let mut out = vec![0.0f32; out_len];
+    conv_scoring_core(q, &feat, s_q, s_kv, hidden, causal, &mut out);
+    Ok(out)
+}
+
+/// The conv scoring loop over PREPARED feature rows (`cfeat`: the
+/// gated-RMSNorm-ed conv features, `[s_kv, hidden]`). Every cell
+/// accumulates `d`-ascending — bit-identical to the per-call loop.
+pub(crate) fn conv_scoring_core(
+    q: &[f32],
+    cfeat: &[f32],
+    s_q: usize,
+    s_kv: usize,
+    hidden: usize,
+    causal: bool,
+    out: &mut [f32],
+) {
     for i in 0..s_q {
-        let qs = &q[i * hidden..(i + 1) * hidden];
-        for j in 0..s_kv {
-            out[i * s_kv + j] = dot(qs, &feat[j * hidden..(j + 1) * hidden]);
-        }
-    }
-    if causal {
-        for i in 0..s_q {
-            for j in (i + 1)..s_kv {
+        let p = s_kv - s_q + i; // the query's absolute position
+        let jn = if causal { p + 1 } else { s_kv };
+        if causal && jn < s_kv {
+            for j in jn..s_kv {
                 out[i * s_kv + j] = f32::NEG_INFINITY;
             }
         }
+        let qs = &q[i * hidden..(i + 1) * hidden];
+        let row = &mut out[i * s_kv..i * s_kv + jn];
+        let mut j = 0usize;
+        while j + 4 <= row.len() {
+            // Four feature dots in flight; each accumulator keeps its own
+            // d-ascending order, so the sums are bit-identical to four
+            // sequential `dot` calls.
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0, 0.0, 0.0);
+            let (f0, f1, f2, f3) = (
+                &cfeat[j * hidden..(j + 1) * hidden],
+                &cfeat[(j + 1) * hidden..(j + 2) * hidden],
+                &cfeat[(j + 2) * hidden..(j + 3) * hidden],
+                &cfeat[(j + 3) * hidden..(j + 4) * hidden],
+            );
+            for d in 0..hidden {
+                let qv = qs[d];
+                a0 += f0[d] * qv;
+                a1 += f1[d] * qv;
+                a2 += f2[d] * qv;
+                a3 += f3[d] * qv;
+            }
+            row[j] = a0;
+            row[j + 1] = a1;
+            row[j + 2] = a2;
+            row[j + 3] = a3;
+            j += 4;
+        }
+        for (jj, o) in row.iter_mut().enumerate().skip(j) {
+            *o = dot(qs, &cfeat[jj * hidden..(jj + 1) * hidden]);
+        }
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -196,7 +249,8 @@ mod tests {
         }
         if causal {
             for i in 0..s_q {
-                for j in (i + 1)..s_kv {
+                let p = s_kv - s_q + i;
+                for j in (p + 1)..s_kv {
                     out[i * s_kv + j] = f32::NEG_INFINITY;
                 }
             }
@@ -287,8 +341,9 @@ mod tests {
         let causal = conv_scores(&q, &k, s_q, s_kv, hidden, &kernels, &gain, true).unwrap();
         let full = conv_scores(&q, &k, s_q, s_kv, hidden, &kernels, &gain, false).unwrap();
         for i in 0..s_q {
+            let p = s_kv - s_q + i;
             for j in 0..s_kv {
-                if j > i {
+                if j > p {
                     assert_eq!(causal[i * s_kv + j], f32::NEG_INFINITY);
                 } else {
                     assert_eq!(causal[i * s_kv + j], full[i * s_kv + j]);
@@ -315,7 +370,7 @@ mod tests {
     fn property_matches_naive() {
         prop("dsa_conv_matches_naive", 0xC02, 120, |_i, rng| {
             let s_q = rng.uniform_usize(1, 4);
-            let s_kv = rng.uniform_usize(1, 7);
+            let s_kv = s_q + rng.uniform_usize(0, 6);
             let hidden = rng.uniform_usize(1, 5);
             let n_cascade = rng.uniform_usize(0, 3);
             let mut kernels = Vec::new();

@@ -48,8 +48,11 @@ pub enum EngineGeometry {
         n_cross: usize,
         /// MLA latent head dimension (KV shadow row width, f32).
         head_dim: usize,
-        /// Residual stream width (indexer-key row width, f32).
+        /// Residual stream width (SWA-ring row width, f32).
         hidden: usize,
+        /// DSA indexer index dim (pre-projected indexer-key row width,
+        /// f32).
+        index_dim: usize,
         /// SWA ring retention window.
         swa_window: usize,
     },
@@ -82,6 +85,7 @@ impl EngineGeometry {
                 n_cross,
                 head_dim,
                 hidden,
+                index_dim,
                 swa_window,
             } => {
                 e.u8(1);
@@ -89,6 +93,7 @@ impl EngineGeometry {
                 e.usize(*n_cross);
                 e.usize(*head_dim);
                 e.usize(*hidden);
+                e.usize(*index_dim);
                 e.usize(*swa_window);
             }
         }
@@ -149,6 +154,7 @@ impl EngineGeometry {
                 let n_cross = d.usize()?;
                 let head_dim = d.usize()?;
                 let hidden = d.usize()?;
+                let index_dim = d.usize()?;
                 let swa_window = d.usize()?;
                 ensure!(n_self <= 4096, InvalidArgument, "self layers out of range");
                 ensure!(
@@ -162,11 +168,13 @@ impl EngineGeometry {
                     "head dim out of range"
                 );
                 ensure!(hidden <= 1 << 20, InvalidArgument, "hidden out of range");
+                ensure!(index_dim <= 1 << 20, InvalidArgument, "index dim out of range");
                 EngineGeometry::Snapshot {
                     n_self,
                     n_cross,
                     head_dim,
                     hidden,
+                    index_dim,
                     swa_window,
                 }
             }
@@ -213,6 +221,7 @@ mod tests {
             n_cross: 2,
             head_dim: 576,
             hidden: 7168,
+            index_dim: 7168,
             swa_window: 2048,
         };
         assert_eq!(EngineGeometry::decode(&g.encode()).unwrap(), g);
@@ -222,6 +231,7 @@ mod tests {
             n_cross: 2,
             head_dim: 576,
             hidden: 7168,
+            index_dim: 7168,
             swa_window: 2048,
         }));
         // Unknown tag / trailing bytes / truncation refused.

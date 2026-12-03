@@ -1,5 +1,6 @@
 # Workspace scaffolding around the deepinfer-rs repo — never commit.
 /toolchain/
+/target/
 /tool-results/
 /scratch/
 /logs/

@@ -288,6 +288,7 @@ mod tests {
             n_cross: 1,
             head_dim: 4,
             hidden: 8,
+            index_dim: 8,
             swa_window: 4,
         };
         assert!(KvUnit::decode(&raw, &snap_geom).is_err());
@@ -302,6 +303,7 @@ mod tests {
             n_cross: 1,
             head_dim: 4,
             hidden: 8,
+            index_dim: 8,
             swa_window: 4,
         };
         let u = KvUnit::Snapshot {

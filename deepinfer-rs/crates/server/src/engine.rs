@@ -382,6 +382,7 @@ impl TokenEngine for CpuTokenEngine {
             n_cross: cfg.n_cross_layers,
             head_dim: cfg.head_dim,
             hidden: cfg.hidden_size,
+            index_dim: cfg.dsa.num_heads * cfg.dsa.head_dim,
             swa_window: cfg.swa_window,
         })
     }

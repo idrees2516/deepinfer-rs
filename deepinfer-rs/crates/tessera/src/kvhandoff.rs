@@ -697,6 +697,7 @@ mod tests {
                 n_cross: 1,
                 head_dim: 512,
                 hidden: 64,
+                index_dim: 16,
                 swa_window: 128,
             }
         )

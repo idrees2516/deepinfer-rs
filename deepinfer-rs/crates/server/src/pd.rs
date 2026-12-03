@@ -146,6 +146,7 @@ impl PdChain {
                 n_cross,
                 head_dim,
                 hidden,
+                index_dim,
                 swa_window,
             } => {
                 ensure!(
@@ -163,6 +164,7 @@ impl PdChain {
                     *n_cross,
                     *head_dim,
                     *hidden,
+                    *index_dim,
                     *swa_window,
                 )?;
                 ensure!(
@@ -442,6 +444,7 @@ pub fn snapshot_geometry_of(cfg: &deepinfer_runtime::ModelConfig) -> EngineGeome
         n_cross: cfg.n_cross_layers,
         head_dim: cfg.head_dim,
         hidden: cfg.hidden_size,
+        index_dim: cfg.dsa.num_heads * cfg.dsa.head_dim,
         swa_window: cfg.swa_window,
     }
 }

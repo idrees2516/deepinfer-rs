@@ -83,8 +83,10 @@ pub struct PrefixState {
     pub len: usize,
     /// `[n_self][len * head_dim]` — exact f32 KV shadow rows.
     pub kv_shadow: Vec<Vec<f32>>,
-    /// `[n_self][len * hidden]` — DSA indexer key rows (residual).
-    pub indexer_k: Vec<Vec<f32>>,
+    /// `[n_self]` — DSA indexer key states (the per-layer incremental
+    /// forms: raw projected rows, per-head norm, quantized complete
+    /// blocks, conv features).
+    pub indexer_k: Vec<deepinfer_dsa::IndexerKeyParts>,
     /// `[n_cross]` — SWA rings rolled back to `len`.
     pub rings: Vec<deepinfer_swa::SwaRingCache>,
 }
@@ -97,9 +99,12 @@ struct SeqState {
     /// `[n_self][len * head_dim]` — exact f32 KV rows as appended (the
     /// pre-quantization source of truth for cache rebuilds).
     kv_shadow: Vec<Vec<f32>>,
-    /// `[n_self][len * hidden]` — residual-stream rows for the DSA
-    /// indexer's key side.
-    indexer_k: Vec<Vec<f32>>,
+    /// `[n_self]` — DSA indexer key states: every per-row form the
+    /// score stage consumes, materialized once at append time (raw
+    /// projected rows, per-head norm, quantized complete blocks, conv
+    /// features) — the decode path pays an O(index_dim) append per token
+    /// instead of re-deriving the whole history per step.
+    indexer_k: Vec<deepinfer_dsa::IndexerKeyState>,
     /// `[n_cross]` — SWA rings over the normed hidden rows.
     rings: Vec<SwaRingCache>,
 }
@@ -112,12 +117,29 @@ impl SeqState {
             // (pre + K*core + post): each (core layer, pass) pair gets
             // its own KV plane — exactly the unrolled reference's state.
             kv_shadow: vec![Vec::new(); cfg.loop_spec.n_virtual(cfg.n_self_layers)],
-            indexer_k: vec![Vec::new(); cfg.loop_spec.n_virtual(cfg.n_self_layers)],
+            indexer_k: indexer_states(cfg),
             rings: (0..cfg.n_cross_layers)
                 .map(|_| SwaRingCache::new(cfg.swa_window, cfg.hidden_size))
                 .collect(),
         }
     }
+}
+
+/// One empty incremental indexer key state per virtual self layer (the
+/// geometry comes from the config; the weights enter at append time).
+fn indexer_states(cfg: &ModelConfig) -> Vec<deepinfer_dsa::IndexerKeyState> {
+    let max_kernel = cfg.dsa.conv_kernels.iter().copied().max().unwrap_or(1);
+    (0..cfg.loop_spec.n_virtual(cfg.n_self_layers))
+        .map(|_| {
+            deepinfer_dsa::IndexerKeyState::new(
+                cfg.dsa.num_heads,
+                cfg.dsa.head_dim,
+                cfg.dsa.quant_block,
+                max_kernel,
+            )
+            .expect("indexer geometry is validated at construction")
+        })
+        .collect()
 }
 
 /// The DeepSeek-V4.1-Flash model: weights, per-layer caches and
@@ -685,7 +707,6 @@ impl DeepSeekModel {
     pub fn rollback_seq(&mut self, seq: u32, n: usize) -> Result<()> {
         let cfg = &self.config;
         let hd = cfg.head_dim;
-        let hidden = cfg.hidden_size;
         let st = self
             .seqs
             .get_mut(&seq)
@@ -699,7 +720,7 @@ impl DeepSeekModel {
         st.len -= n;
         for l in 0..cfg.loop_spec.n_virtual(cfg.n_self_layers) {
             st.kv_shadow[l].truncate(st.len * hd);
-            st.indexer_k[l].truncate(st.len * hidden);
+            st.indexer_k[l].truncate(st.len);
         }
         for l in 0..cfg.n_cross_layers {
             st.rings[l].rollback(n)?;
@@ -742,17 +763,12 @@ impl DeepSeekModel {
             st.len
         );
         let hd = self.config.head_dim;
-        let hidden = self.config.hidden_size;
         let kv_shadow = st
             .kv_shadow
             .iter()
             .map(|rows| rows[..n * hd].to_vec())
             .collect();
-        let indexer_k = st
-            .indexer_k
-            .iter()
-            .map(|rows| rows[..n * hidden].to_vec())
-            .collect();
+        let indexer_k = st.indexer_k.iter().map(|s| s.parts()).collect();
         // The SWA rings hold the *newest* rows, so a prefix shorter than
         // the live sequence must roll the rings back to length `n` (the
         // same primitive `rollback_seq` uses).
@@ -796,11 +812,10 @@ impl DeepSeekModel {
             "prefix snapshot geometry disagrees with the model config"
         );
         let hd = cfg.head_dim;
-        let hidden = cfg.hidden_size;
         let mut st = SeqState::new(cfg);
         for l in 0..cfg.loop_spec.n_virtual(cfg.n_self_layers) {
             ensure!(
-                snap.kv_shadow[l].len() == n * hd && snap.indexer_k[l].len() == n * hidden,
+                snap.kv_shadow[l].len() == n * hd,
                 InvalidArgument,
                 "prefix snapshot row lengths disagree with the model config"
             );
@@ -810,7 +825,25 @@ impl DeepSeekModel {
                 cache.append(seq, row)?;
             }
             st.kv_shadow[l] = snap.kv_shadow[l].clone();
-            st.indexer_k[l] = snap.indexer_k[l].clone();
+            // Rebuild the incremental indexer key state with the model
+            // geometry in hand (the full semantic validation of the
+            // parts happens inside `from_parts`).
+            let p = &snap.indexer_k[l];
+            st.indexer_k[l] = deepinfer_dsa::IndexerKeyState::from_parts(
+                p.raw.clone(),
+                p.normed.clone(),
+                p.quantized.clone(),
+                p.cfeat.clone(),
+                cfg.dsa.num_heads,
+                cfg.dsa.head_dim,
+                cfg.dsa.quant_block,
+                cfg.dsa.conv_kernels.iter().copied().max().unwrap_or(1),
+            )
+            .map_err(|e| {
+                Error::invalid(format!(
+                    "layer {l}: prefix snapshot indexer state disagrees with the config: {e}"
+                ))
+            })?;
         }
         st.rings = snap.rings.clone();
         st.len = n;
@@ -851,7 +884,7 @@ fn self_layer_forward(
     mode: &LayerMode,
     w: &SelfLayerWeights,
     cache: &mut MlaPagedCache,
-    k_rows: &mut Vec<f32>,
+    k_rows: &mut deepinfer_dsa::IndexerKeyState,
     kv_shadow: &mut Vec<f32>,
     seq: u32,
     h_in: &[f32],
@@ -882,11 +915,27 @@ fn self_layer_forward(
         let row = kv[i * hd..(i + 1) * hd].to_vec();
         cache.append(seq, &row)?;
         kv_shadow.extend_from_slice(&row);
-        // DSA indexer key side: the raw residual rows. A1: only the
-        // selection modes accumulate indexer rows — Full/Swa layers skip
-        // both the indexer cost and the per-layer key-side memory.
-        if mode.is_indexed() {
-            k_rows.extend_from_slice(&h_in[i * hidden..(i + 1) * hidden]);
+    }
+    // DSA indexer key side — the A2-incremental path: only the selection
+    // modes accumulate indexer state (Full/Swa layers skip both the
+    // indexer cost and the per-layer key-side memory). Each new token's
+    // row is projected through the layer's `wk` ONCE and appended in its
+    // materialized forms (per-head norm, quantized complete blocks,
+    // conv features) — bit-identical to re-deriving the whole history
+    // per call, at O(index_dim) per token instead of
+    // O(total x index_dim x hidden) per step.
+    if mode.is_indexed() {
+        let index_dim = cfg.dsa.num_heads * cfg.dsa.head_dim;
+        let mut rows = Vec::with_capacity(s * index_dim);
+        deepinfer_dsa::project_k_rows_append(&w.indexer.wk, h_in, s, hidden, index_dim, &mut rows)?;
+        let gain =
+            deepinfer_dsa::conv_norm_gain_from_wk(&w.indexer.wk, index_dim, hidden);
+        for i in 0..s {
+            k_rows.append(
+                &rows[i * index_dim..(i + 1) * index_dim],
+                &w.indexer.conv_weights,
+                &gain,
+            )?;
         }
     }
 
@@ -900,7 +949,8 @@ fn self_layer_forward(
 
     // 4. CSA2 layer-mode selection (A1). Full/Swa skip the indexer
     //    entirely; the selection modes go through the A2 TopKIndexer
-    //    seam with the layer's blend exponent and select through
+    //    seam's INCREMENTAL twin with the layer's blend exponent (the
+    //    key rows are pre-projected above) and select through
     //    `mode_select`. The mscale rule (a real semantic decision): the
     //    selection modes use `mscale(k_l)` with the LAYER's own k;
     //    Full/Swa use the raw `sm_scale` — never a global mscale across
@@ -916,13 +966,12 @@ fn self_layer_forward(
             deepinfer_dsa::mode_select(mode, &[], s, total, &cfg.dsa)?
         }
         LayerMode::Dsa { .. } | LayerMode::Cascade { .. } | LayerMode::Moba { .. } => {
-            let scores = deepinfer_dsa::TopKIndexer::scores_ex(
+            let scores = deepinfer_dsa::TopKIndexer::scores_ex_prepared(
                 &w.indexer,
                 &cfg.dsa,
                 h_in,
                 k_rows,
                 s,
-                total,
                 mix_exponent,
             )?;
             deepinfer_dsa::mode_select(mode, &scores, s, total, &cfg.dsa)?
@@ -1663,7 +1712,7 @@ mod tests {
         let bad = PrefixState {
             len: 1,
             kv_shadow: vec![vec![0.0; 7]],
-            indexer_k: vec![vec![0.0; 64]; 2],
+            indexer_k: vec![deepinfer_dsa::IndexerKeyParts::default(); 2],
             rings: Vec::new(),
         };
         assert!(m.restore_prefix(4, &bad).is_err());
@@ -1766,7 +1815,7 @@ mod tests {
         // indexer key rows (the O(total x index_dim) CPU indexer cost and
         // the per-layer key-side memory are both gone).
         for l in 0..a.config.n_self_layers {
-            let empty = a.seqs.get(&0).map(|st| st.indexer_k[l].is_empty());
+            let empty = a.seqs.get(&0).map(|st| st.indexer_k[l].rows() == 0);
             assert_eq!(empty, Some(true), "layer {l} must not accumulate indexer rows");
         }
     }
