@@ -527,7 +527,11 @@ impl DeepSeekModel {
             "draft_parallel: k ({k}) exceeds the parallel head count ({})",
             drafter.heads.len()
         );
-        Ok(drafter.propose_k(anchor, hidden)?.into_iter().take(k).collect())
+        Ok(drafter
+            .propose_k(anchor, hidden)?
+            .into_iter()
+            .take(k)
+            .collect())
     }
 
     /// Shared forward path: embeds `tokens`, runs the layer stack and the
@@ -928,8 +932,7 @@ fn self_layer_forward(
         let index_dim = cfg.dsa.num_heads * cfg.dsa.head_dim;
         let mut rows = Vec::with_capacity(s * index_dim);
         deepinfer_dsa::project_k_rows_append(&w.indexer.wk, h_in, s, hidden, index_dim, &mut rows)?;
-        let gain =
-            deepinfer_dsa::conv_norm_gain_from_wk(&w.indexer.wk, index_dim, hidden);
+        let gain = deepinfer_dsa::conv_norm_gain_from_wk(&w.indexer.wk, index_dim, hidden);
         for i in 0..s {
             k_rows.append(
                 &rows[i * index_dim..(i + 1) * index_dim],
@@ -1816,7 +1819,11 @@ mod tests {
         // the per-layer key-side memory are both gone).
         for l in 0..a.config.n_self_layers {
             let empty = a.seqs.get(&0).map(|st| st.indexer_k[l].rows() == 0);
-            assert_eq!(empty, Some(true), "layer {l} must not accumulate indexer rows");
+            assert_eq!(
+                empty,
+                Some(true),
+                "layer {l} must not accumulate indexer rows"
+            );
         }
     }
 
@@ -1954,10 +1961,7 @@ mod tests {
         let mut cfg = ModelConfig::v41_tiny();
         cfg.layer_plan.modes = vec![
             LayerMode::Dsa { topk: 8 },
-            LayerMode::Moba {
-                blocks: 2,
-                keep: 1,
-            },
+            LayerMode::Moba { blocks: 2, keep: 1 },
         ];
         let mut a = DeepSeekModel::random_init(&cfg, 19).unwrap();
         let mut b = DeepSeekModel::random_init(&cfg, 19).unwrap();

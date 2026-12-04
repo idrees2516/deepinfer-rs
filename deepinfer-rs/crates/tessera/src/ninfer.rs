@@ -220,7 +220,13 @@ impl NinferServe {
     /// # Errors
     /// [`Error::Io`] on transport failures or non-2xx answers.
     pub fn chat(&self, body: &str) -> Result<String> {
-        let mut stream = open_request("127.0.0.1", self.port, "/v1/chat/completions", body, "ninfer")?;
+        let mut stream = open_request(
+            "127.0.0.1",
+            self.port,
+            "/v1/chat/completions",
+            body,
+            "ninfer",
+        )?;
         let (status, text) = read_response(&mut stream)?;
         ensure!(
             (200..300).contains(&status),
@@ -239,8 +245,13 @@ impl NinferServe {
     /// # Errors
     /// [`Error::Io`] on transport failures or non-2xx answers.
     pub fn chat_stream(&self, body: &str, mut on_data: impl FnMut(&str)) -> Result<()> {
-        let mut stream =
-            open_request("127.0.0.1", self.port, "/v1/chat/completions", body, "ninfer")?;
+        let mut stream = open_request(
+            "127.0.0.1",
+            self.port,
+            "/v1/chat/completions",
+            body,
+            "ninfer",
+        )?;
         read_stream_response(&mut stream, &mut on_data)
     }
 
@@ -281,9 +292,17 @@ impl OpenAiCompat {
     /// [`Error::InvalidArgument`] on an empty host or model, or port
     /// `0`.
     pub fn new(host: &str, port: u16, model: &str) -> Result<Self> {
-        ensure!(!host.is_empty(), InvalidArgument, "openai-compat: empty host");
+        ensure!(
+            !host.is_empty(),
+            InvalidArgument,
+            "openai-compat: empty host"
+        );
         ensure!(port != 0, InvalidArgument, "openai-compat: port 0");
-        ensure!(!model.is_empty(), InvalidArgument, "openai-compat: empty model");
+        ensure!(
+            !model.is_empty(),
+            InvalidArgument,
+            "openai-compat: empty model"
+        );
         Ok(OpenAiCompat {
             host: host.to_string(),
             port,
@@ -300,10 +319,14 @@ impl OpenAiCompat {
         let (host, port) = text.rsplit_once(':').ok_or_else(|| {
             Error::invalid(format!("openai-compat endpoint {text:?}: wants host:port"))
         })?;
-        ensure!(!host.is_empty(), InvalidArgument, "openai-compat: empty host");
-        let port: u16 = port.parse().map_err(|_| {
-            Error::invalid(format!("openai-compat endpoint {text:?}: bad port"))
-        })?;
+        ensure!(
+            !host.is_empty(),
+            InvalidArgument,
+            "openai-compat: empty host"
+        );
+        let port: u16 = port
+            .parse()
+            .map_err(|_| Error::invalid(format!("openai-compat endpoint {text:?}: bad port")))?;
         ensure!(port != 0, InvalidArgument, "openai-compat: port 0");
         Ok((host.to_string(), port))
     }
@@ -329,7 +352,13 @@ impl OpenAiCompat {
     /// # Errors
     /// [`Error::Io`] on transport failures or non-2xx answers.
     pub fn chat(&self, body: &str) -> Result<String> {
-        let mut stream = open_request(&self.host, self.port, "/v1/chat/completions", body, "openai-compat")?;
+        let mut stream = open_request(
+            &self.host,
+            self.port,
+            "/v1/chat/completions",
+            body,
+            "openai-compat",
+        )?;
         let (status, text) = read_response(&mut stream)?;
         ensure!(
             (200..300).contains(&status),
@@ -348,8 +377,13 @@ impl OpenAiCompat {
     /// # Errors
     /// [`Error::Io`] on transport failures or non-2xx answers.
     pub fn chat_stream(&self, body: &str, mut on_data: impl FnMut(&str)) -> Result<()> {
-        let mut stream =
-            open_request(&self.host, self.port, "/v1/chat/completions", body, "openai-compat")?;
+        let mut stream = open_request(
+            &self.host,
+            self.port,
+            "/v1/chat/completions",
+            body,
+            "openai-compat",
+        )?;
         read_stream_response(&mut stream, &mut on_data)
     }
 }

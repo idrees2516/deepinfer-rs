@@ -298,7 +298,10 @@ pub(crate) fn read_response(stream: &mut TcpStream) -> Result<(u16, String)> {
 /// # Errors
 /// [`Error::Io`] on transport failures, non-2xx statuses and framing
 /// violations; [`Error::CapacityExceeded`] past the body cap.
-pub(crate) fn read_stream_response(stream: &mut TcpStream, on_data: &mut dyn FnMut(&str)) -> Result<()> {
+pub(crate) fn read_stream_response(
+    stream: &mut TcpStream,
+    on_data: &mut dyn FnMut(&str),
+) -> Result<()> {
     let mut buf: Vec<u8> = Vec::new();
     // Phase 1: the response head.
     let head_end = loop {

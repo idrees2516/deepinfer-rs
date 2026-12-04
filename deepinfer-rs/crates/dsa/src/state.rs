@@ -80,7 +80,12 @@ impl IndexerKeyState {
     /// # Errors
     /// [`deepinfer_core::Error::InvalidArgument`] on non-positive
     /// parameters.
-    pub fn new(num_heads: usize, head_dim: usize, quant_block: usize, max_kernel: usize) -> Result<Self> {
+    pub fn new(
+        num_heads: usize,
+        head_dim: usize,
+        quant_block: usize,
+        max_kernel: usize,
+    ) -> Result<Self> {
         ensure!(
             num_heads >= 1,
             InvalidArgument,
@@ -164,8 +169,8 @@ impl IndexerKeyState {
         let normed_start = self.normed.len();
         self.normed.extend_from_slice(k_proj_row);
         for h in 0..self.num_heads {
-            let s = &mut self.normed[normed_start + h * self.head_dim
-                ..normed_start + (h + 1) * self.head_dim];
+            let s = &mut self.normed
+                [normed_start + h * self.head_dim..normed_start + (h + 1) * self.head_dim];
             let inv = 1.0 / (rms_mean_square(s) + NORM_EPS).sqrt();
             for v in s.iter_mut() {
                 *v *= inv;
@@ -188,8 +193,7 @@ impl IndexerKeyState {
                 let src: &[f32] = if t == 0 {
                     k_proj_row
                 } else {
-                    &self.raw[self.raw.len() - t * index_dim
-                        ..self.raw.len() - (t - 1) * index_dim]
+                    &self.raw[self.raw.len() - t * index_dim..self.raw.len() - (t - 1) * index_dim]
                 };
                 for (f, &sv) in feat.iter_mut().zip(src.iter()) {
                     *f += wt * sv;
@@ -218,9 +222,11 @@ impl IndexerKeyState {
             }
             let ratio = amax / E4M3_MAX;
             if ratio > 0.0 {
-                let scale = deepinfer_core::format::e8m0_to_f32(
-                    deepinfer_core::format::f32_to_e8m0(ratio, deepinfer_core::format::E8M0Round::Ceil)?,
-                );
+                let scale =
+                    deepinfer_core::format::e8m0_to_f32(deepinfer_core::format::f32_to_e8m0(
+                        ratio,
+                        deepinfer_core::format::E8M0Round::Ceil,
+                    )?);
                 for &v in blk.iter() {
                     self.quantized.push(
                         deepinfer_core::format::e4m3_to_f32(
@@ -229,7 +235,8 @@ impl IndexerKeyState {
                     );
                 }
             } else {
-                self.quantized.extend(std::iter::repeat(0.0f32).take(blk.len()));
+                self.quantized
+                    .extend(std::iter::repeat_n(0.0f32, blk.len()));
             }
         }
         Ok(())
@@ -355,7 +362,8 @@ mod tests {
         for seed in [0x51A7u64, 0x51A8, 0x51A9] {
             let mut rng = Philox::new(seed, 3);
             let w = LightningIndexerWeights::from_config(&cfg, &mut rng);
-            let gain = crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
+            let gain =
+                crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
             let s_q = 2usize;
             let s_kv = 13usize;
             let qh = random_vec(&mut rng, s_q * cfg.hidden_size, 1.0);
@@ -378,15 +386,9 @@ mod tests {
                     let n = s_q.min(t + 1);
                     let qh_n = &qh[..n * cfg.hidden_size];
                     let kh_n = &kh[..(t + 1) * cfg.hidden_size];
-                    let classic =
-                        indexer_scores(&w, &cfg, qh_n, kh_n, n, t + 1, mix).unwrap();
-                    let fast =
-                        indexer_scores_prepared(&w, &cfg, qh_n, &st, n, mix).unwrap();
-                    assert_eq!(
-                        classic, fast,
-                        "seed {seed:#x}, rows {}, mix {mix}",
-                        t + 1
-                    );
+                    let classic = indexer_scores(&w, &cfg, qh_n, kh_n, n, t + 1, mix).unwrap();
+                    let fast = indexer_scores_prepared(&w, &cfg, qh_n, &st, n, mix).unwrap();
+                    assert_eq!(classic, fast, "seed {seed:#x}, rows {}, mix {mix}", t + 1);
                 }
             }
         }
@@ -400,7 +402,8 @@ mod tests {
         let cfg = cfg();
         let mut rng = Philox::new(0x51AB, 3);
         let w = LightningIndexerWeights::from_config(&cfg, &mut rng);
-        let gain = crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
+        let gain =
+            crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
         let index_dim = cfg.num_heads * cfg.head_dim;
         let mut rows: Vec<Vec<f32>> = Vec::new();
         let mut kh = Vec::new();

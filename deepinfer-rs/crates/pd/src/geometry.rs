@@ -168,7 +168,11 @@ impl EngineGeometry {
                     "head dim out of range"
                 );
                 ensure!(hidden <= 1 << 20, InvalidArgument, "hidden out of range");
-                ensure!(index_dim <= 1 << 20, InvalidArgument, "index dim out of range");
+                ensure!(
+                    index_dim <= 1 << 20,
+                    InvalidArgument,
+                    "index dim out of range"
+                );
                 EngineGeometry::Snapshot {
                     n_self,
                     n_cross,

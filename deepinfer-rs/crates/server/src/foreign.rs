@@ -39,8 +39,13 @@ pub fn try_route(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -
             .as_ref()
             .map(|c| c.route_all)
             .unwrap_or(false);
-        let outcome =
-            try_route_sidecar(ctx, stream, req, serve.as_ref() as &dyn ChatSidecar, route_all);
+        let outcome = try_route_sidecar(
+            ctx,
+            stream,
+            req,
+            serve.as_ref() as &dyn ChatSidecar,
+            route_all,
+        );
         if !matches!(outcome, ProxyOutcome::Native) {
             return outcome;
         }

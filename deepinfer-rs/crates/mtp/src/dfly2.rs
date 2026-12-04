@@ -174,7 +174,10 @@ pub struct Dfly2Conv {
 
 impl Dfly2Conv {
     /// Off (identity — no conv branch).
-    pub const OFF: Dfly2Conv = Dfly2Conv { taps: 0, group_size: 1 };
+    pub const OFF: Dfly2Conv = Dfly2Conv {
+        taps: 0,
+        group_size: 1,
+    };
 
     fn validate(&self, hidden: usize) -> Result<()> {
         ensure!(
@@ -214,7 +217,11 @@ pub struct Dfly2Selector {
 
 impl Dfly2Selector {
     /// Off (no selector branch).
-    pub const OFF: Dfly2Selector = Dfly2Selector { rank: 0, top_k: 0, svd_rank: None };
+    pub const OFF: Dfly2Selector = Dfly2Selector {
+        rank: 0,
+        top_k: 0,
+        svd_rank: None,
+    };
 
     fn validate(&self, candidates: usize) -> Result<()> {
         if *self == Self::OFF {
@@ -262,7 +269,10 @@ pub struct Dfly2TieredHead {
 
 impl Dfly2TieredHead {
     /// Off (plain full head — every DFlash1-style drafter).
-    pub const OFF: Dfly2TieredHead = Dfly2TieredHead { hi_dim: 0, lo_dim: 0 };
+    pub const OFF: Dfly2TieredHead = Dfly2TieredHead {
+        hi_dim: 0,
+        lo_dim: 0,
+    };
 
     fn validate(&self, vocab: usize) -> Result<()> {
         if *self == Self::OFF {
@@ -980,7 +990,13 @@ impl Dfly2Drafter {
 
         // ---- gated context injection (fc + hidden_norm) ----
         let mut ctx_proj: Vec<f32> = Vec::new();
-        matvec_rows(&self.weights.fc, anchor_hidden, h, cfg.target_hidden, &mut ctx_proj)?;
+        matvec_rows(
+            &self.weights.fc,
+            anchor_hidden,
+            h,
+            cfg.target_hidden,
+            &mut ctx_proj,
+        )?;
         rmsnorm(&mut ctx_proj, &self.weights.hidden_norm, DFLY_RMS_EPS);
         for t in 0..b {
             for c in 0..h {
@@ -1307,11 +1323,16 @@ impl Dfly2Drafter {
         }
         // Stage 1: low-rank scores over the whole vocabulary.
         let mut pca_in: Vec<f32> = Vec::new();
-        matvec_rows(&self.weights.pca_basis, row, cfg.head.hi_dim, h, &mut pca_in)?;
+        matvec_rows(
+            &self.weights.pca_basis,
+            row,
+            cfg.head.hi_dim,
+            h,
+            &mut pca_in,
+        )?;
         let mut shortlist: Vec<(usize, f32)> = (0..cfg.vocab)
             .map(|j| {
-                let row_j =
-                    &self.weights.head_pca[j * cfg.head.hi_dim..(j + 1) * cfg.head.hi_dim];
+                let row_j = &self.weights.head_pca[j * cfg.head.hi_dim..(j + 1) * cfg.head.hi_dim];
                 let mut s = 0.0f32;
                 for (a, b) in pca_in.iter().zip(row_j.iter()) {
                     s += a * b;
@@ -1501,9 +1522,19 @@ mod tests {
             draft_layers: 2,
             kv_width: 24,
             target_hidden: 16,
-            conv: Dfly2Conv { taps: 3, group_size: 4 },
-            selector: Dfly2Selector { rank: 4, top_k: 2, svd_rank: None },
-            head: Dfly2TieredHead { hi_dim: 4, lo_dim: 8 },
+            conv: Dfly2Conv {
+                taps: 3,
+                group_size: 4,
+            },
+            selector: Dfly2Selector {
+                rank: 4,
+                top_k: 2,
+                svd_rank: None,
+            },
+            head: Dfly2TieredHead {
+                hi_dim: 4,
+                lo_dim: 8,
+            },
             candidates: 6,
             window: 0,
             rope_base: 10_000.0,
@@ -1532,7 +1563,13 @@ mod tests {
         let selections: Vec<Vec<u32>> = (0..cfg.draft_layers)
             .map(|l| {
                 let n = 40 + l * 5;
-                let mut s = vec![ANCHOR_POS, (n / 2) as u32, 3, (n / 2) as u32, ANCHOR_POS - 1];
+                let mut s = vec![
+                    ANCHOR_POS,
+                    (n / 2) as u32,
+                    3,
+                    (n / 2) as u32,
+                    ANCHOR_POS - 1,
+                ];
                 s.retain(|&p| (p as usize) < n);
                 s
             })
@@ -1653,7 +1690,10 @@ mod tests {
         assert!(draft_with(&future, 3).is_err());
         // An anchor outside the pool is rejected.
         assert!(normalize_selection(
-            &Selection { anchor: 40, positions: &[] },
+            &Selection {
+                anchor: 40,
+                positions: &[]
+            },
             40,
             0
         )
@@ -1682,7 +1722,13 @@ mod tests {
             .map(|p| {
                 p.iter()
                     .enumerate()
-                    .map(|(i, v)| if i < 31 { 0.7 - 1.4 * ((i % 2) as f32) } else { *v })
+                    .map(|(i, v)| {
+                        if i < 31 {
+                            0.7 - 1.4 * ((i % 2) as f32)
+                        } else {
+                            *v
+                        }
+                    })
                     .collect()
             })
             .collect();
@@ -1750,7 +1796,7 @@ mod tests {
             let mut xx = x.clone();
             drafter.conv_branch(&layer, &mut xx, &normed).unwrap();
             y_all = xx;
-        }        // Perturb the last row; prefix conv outputs must be identical.
+        } // Perturb the last row; prefix conv outputs must be identical.
         let last = x.len() - h;
         let mut x2 = x.clone();
         for v in x2[last..].iter_mut() {
@@ -1785,7 +1831,10 @@ mod tests {
             draft_layers: 1,
             kv_width: 2,
             target_hidden: 2,
-            conv: Dfly2Conv { taps: 1, group_size: 2 },
+            conv: Dfly2Conv {
+                taps: 1,
+                group_size: 2,
+            },
             selector: Dfly2Selector::OFF,
             head: Dfly2TieredHead::OFF,
             candidates: 0,
@@ -1816,7 +1865,11 @@ mod tests {
             kv_width: 2,
             target_hidden: 4,
             conv: Dfly2Conv::OFF,
-            selector: Dfly2Selector { rank: 1, top_k: 2, svd_rank: None },
+            selector: Dfly2Selector {
+                rank: 1,
+                top_k: 2,
+                svd_rank: None,
+            },
             head: Dfly2TieredHead::OFF,
             candidates: 6,
             window: 0,
@@ -1852,7 +1905,10 @@ mod tests {
         // pick must equal the plain argmax.
         let mut rng = Philox::new(0x7E, 2);
         let mut cfg = toy_config();
-        cfg.head = Dfly2TieredHead { hi_dim: 16, lo_dim: 32 }; // hi=hidden, lo=vocab
+        cfg.head = Dfly2TieredHead {
+            hi_dim: 16,
+            lo_dim: 32,
+        }; // hi=hidden, lo=vocab
         cfg.selector = Dfly2Selector::OFF;
         let h = cfg.hidden;
         let mut w = Dfly2Weights::random(&cfg, &mut rng);
@@ -1879,7 +1935,10 @@ mod tests {
         // deployed semantic).
         let mut rng = Philox::new(0x7F, 5);
         let mut cfg = toy_config();
-        cfg.head = Dfly2TieredHead { hi_dim: 2, lo_dim: 3 };
+        cfg.head = Dfly2TieredHead {
+            hi_dim: 2,
+            lo_dim: 3,
+        };
         cfg.selector = Dfly2Selector::OFF;
         let h = cfg.hidden;
         let mut w = Dfly2Weights::random(&cfg, &mut rng);
@@ -1991,7 +2050,11 @@ mod tests {
             // The committed FIRST token: the accepted draft itself,
             // or the residual resample on rejection — its marginal
             // is exactly p (the exact-sampling identity).
-            let first = if out.accepted == 1 { tq } else { out.next_token };
+            let first = if out.accepted == 1 {
+                tq
+            } else {
+                out.next_token
+            };
             counts[first as usize] += 1;
         }
         for (v, count) in counts.iter().enumerate() {
@@ -2012,8 +2075,9 @@ mod tests {
         let drafts = draft_with(&t, 3).unwrap();
         assert_eq!(drafts.len(), 3);
         let mut rng = Philox::new(1, 0);
-        let target_logits: Vec<Vec<f32>> =
-            (0..4).map(|_| random_matrix(&mut rng, 32, 1, 0.3)).collect();
+        let target_logits: Vec<Vec<f32>> = (0..4)
+            .map(|_| random_matrix(&mut rng, 32, 1, 0.3))
+            .collect();
         let out = crate::verify::verify_greedy(&drafts, &target_logits).unwrap();
         assert!(out.accepted <= 3);
     }
@@ -2045,95 +2109,113 @@ mod tests {
     #[test]
     fn prop_dfly2_invariants() {
         use deepinfer_core::{Error, Result};
-        prop("dfly2_invariants", 0x000D_F12A, 32, |_i, rng| -> Result<()> {
-            let bad = |what: &str| Err(Error::Internal(format!("dfly2 prop: {what}")));
-            // Random small geometry (validated), random pools and
-            // selections; drafting must be finite, deterministic and
-            // k-bounded.
-            let r = rng.next_u64_from_two();
-            let hidden = (4 * (1 + r % 3)) as usize;
-            let vocab = (8 + rng.next_u64_from_two() % 24) as usize;
-            let layers = (1 + rng.next_u64_from_two() % 2) as usize;
-            let kv_width = (2 * (1 + rng.next_u64_from_two() % 6)) as usize;
-            let conv_taps = (rng.next_u64_from_two() % 4) as usize;
-            let group_size = if hidden % 4 == 0 && rng.next_u64_from_two() % 2 == 0 {
-                4
-            } else {
-                1
-            };
-            let cand = (3 + rng.next_u64_from_two() % 3) as usize;
-            let cfg = Dfly2Config {
-                hidden,
-                vocab,
-                draft_layers: layers,
-                kv_width,
-                target_hidden: hidden,
-                conv: Dfly2Conv { taps: conv_taps, group_size },
-                selector: if rng.next_u64_from_two() % 2 == 0 {
-                    Dfly2Selector {
-                        rank: 2,
-                        top_k: 1 + (rng.next_u64_from_two() % 2) as usize,
-                        svd_rank: if rng.next_u64_from_two() % 2 == 0 { Some(1) } else { None },
+        prop(
+            "dfly2_invariants",
+            0x000D_F12A,
+            32,
+            |_i, rng| -> Result<()> {
+                let bad = |what: &str| Err(Error::Internal(format!("dfly2 prop: {what}")));
+                // Random small geometry (validated), random pools and
+                // selections; drafting must be finite, deterministic and
+                // k-bounded.
+                let r = rng.next_u64_from_two();
+                let hidden = (4 * (1 + r % 3)) as usize;
+                let vocab = (8 + rng.next_u64_from_two() % 24) as usize;
+                let layers = (1 + rng.next_u64_from_two() % 2) as usize;
+                let kv_width = (2 * (1 + rng.next_u64_from_two() % 6)) as usize;
+                let conv_taps = (rng.next_u64_from_two() % 4) as usize;
+                let group_size = if hidden % 4 == 0 && rng.next_u64_from_two() % 2 == 0 {
+                    4
+                } else {
+                    1
+                };
+                let cand = (3 + rng.next_u64_from_two() % 3) as usize;
+                let cfg = Dfly2Config {
+                    hidden,
+                    vocab,
+                    draft_layers: layers,
+                    kv_width,
+                    target_hidden: hidden,
+                    conv: Dfly2Conv {
+                        taps: conv_taps,
+                        group_size,
+                    },
+                    selector: if rng.next_u64_from_two() % 2 == 0 {
+                        Dfly2Selector {
+                            rank: 2,
+                            top_k: 1 + (rng.next_u64_from_two() % 2) as usize,
+                            svd_rank: if rng.next_u64_from_two() % 2 == 0 {
+                                Some(1)
+                            } else {
+                                None
+                            },
+                        }
+                    } else {
+                        Dfly2Selector::OFF
+                    },
+                    head: if rng.next_u64_from_two() % 2 == 0 {
+                        Dfly2TieredHead {
+                            hi_dim: 2,
+                            lo_dim: 3,
+                        }
+                    } else {
+                        Dfly2TieredHead::OFF
+                    },
+                    candidates: cand,
+                    window: 0,
+                    rope_base: 10_000.0,
+                };
+                cfg.validate().unwrap();
+                let drafter = Dfly2Drafter::from_config(cfg, rng)?;
+                let embedding = random_matrix(rng, cfg.vocab, cfg.hidden, 0.1);
+                let anchor_hidden = random_matrix(rng, cfg.target_hidden, 1, 0.1);
+                let rows = 16 + (rng.next_u64_from_two() % 8) as usize;
+                let pools: Vec<Vec<f32>> = (0..cfg.draft_layers)
+                    .map(|_| random_matrix(rng, rows, cfg.kv_width, 0.1))
+                    .collect();
+                let anchor_pos = (rows - 1) as u32;
+                let selections: Vec<Vec<u32>> = (0..cfg.draft_layers)
+                    .map(|_| {
+                        let n = 1 + (rng.next_u64_from_two() % 6) as usize;
+                        (0..n)
+                            .map(|_| (rng.next_u64_from_two() % (anchor_pos as u64 + 1)) as u32)
+                            .collect::<Vec<u32>>()
+                    })
+                    .collect();
+                let anchor_token = (rng.next_u64_from_two() % vocab as u64) as u32;
+                let k = (1 + rng.next_u64_from_two() % 4) as usize;
+                let run = |pools: &[Vec<f32>]| -> Result<Vec<DraftToken>> {
+                    let kvs: Vec<TargetKv<'_>> = pools
+                        .iter()
+                        .map(|p| TargetKv::new(p, cfg.kv_width).unwrap())
+                        .collect();
+                    let sels: Vec<Selection<'_>> = selections
+                        .iter()
+                        .map(|s| Selection {
+                            anchor: anchor_pos,
+                            positions: s,
+                        })
+                        .collect();
+                    drafter.draft_block(&embedding, anchor_token, &anchor_hidden, &kvs, &sels, k)
+                };
+                let a = run(&pools)?;
+                let b = run(&pools)?;
+                if a.len() != k {
+                    return bad("draft length");
+                }
+                for (x, y) in a.iter().zip(b.iter()) {
+                    if x.token != y.token || x.logits != y.logits {
+                        return bad("determinism");
                     }
-                } else {
-                    Dfly2Selector::OFF
-                },
-                head: if rng.next_u64_from_two() % 2 == 0 {
-                    Dfly2TieredHead { hi_dim: 2, lo_dim: 3 }
-                } else {
-                    Dfly2TieredHead::OFF
-                },
-                candidates: cand,
-                window: 0,
-                rope_base: 10_000.0,
-            };
-            cfg.validate().unwrap();
-            let drafter = Dfly2Drafter::from_config(cfg, rng)?;
-            let embedding = random_matrix(rng, cfg.vocab, cfg.hidden, 0.1);
-            let anchor_hidden = random_matrix(rng, cfg.target_hidden, 1, 0.1);
-            let rows = 16 + (rng.next_u64_from_two() % 8) as usize;
-            let pools: Vec<Vec<f32>> = (0..cfg.draft_layers)
-                .map(|_| random_matrix(rng, rows, cfg.kv_width, 0.1))
-                .collect();
-            let anchor_pos = (rows - 1) as u32;
-            let selections: Vec<Vec<u32>> = (0..cfg.draft_layers)
-                .map(|_| {
-                    let n = 1 + (rng.next_u64_from_two() % 6) as usize;
-                    (0..n)
-                        .map(|_| (rng.next_u64_from_two() % (anchor_pos as u64 + 1)) as u32)
-                        .collect::<Vec<u32>>()
-                })
-                .collect();
-            let anchor_token = (rng.next_u64_from_two() % vocab as u64) as u32;
-            let k = (1 + rng.next_u64_from_two() % 4) as usize;
-            let run = |pools: &[Vec<f32>]| -> Result<Vec<DraftToken>> {
-                let kvs: Vec<TargetKv<'_>> = pools
-                    .iter()
-                    .map(|p| TargetKv::new(p, cfg.kv_width).unwrap())
-                    .collect();
-                let sels: Vec<Selection<'_>> = selections
-                    .iter()
-                    .map(|s| Selection { anchor: anchor_pos, positions: s })
-                    .collect();
-                drafter.draft_block(&embedding, anchor_token, &anchor_hidden, &kvs, &sels, k)
-            };
-            let a = run(&pools)?;
-            let b = run(&pools)?;
-            if a.len() != k {
-                return bad("draft length");
-            }
-            for (x, y) in a.iter().zip(b.iter()) {
-                if x.token != y.token || x.logits != y.logits {
-                    return bad("determinism");
+                    if !(x.confidence.is_finite() && x.confidence > 0.0) {
+                        return bad("confidence");
+                    }
+                    if (x.token as usize) >= cfg.vocab {
+                        return bad("token range");
+                    }
                 }
-                if !(x.confidence.is_finite() && x.confidence > 0.0) {
-                    return bad("confidence");
-                }
-                if (x.token as usize) >= cfg.vocab {
-                    return bad("token range");
-                }
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
     }
 }

@@ -508,7 +508,13 @@ pub(crate) fn silu(x: f32) -> f32 {
 /// Row-major matrix–vector product appending into `out` — the same
 /// sequential per-row accumulation as [`matvec`] (bit-identical
 /// results), with zero allocation once `out` is warm.
-pub(crate) fn matvec_rows(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
+pub(crate) fn matvec_rows(
+    w: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut Vec<f32>,
+) -> Result<()> {
     ensure!(
         w.len() == rows * cols,
         DimensionMismatch,
@@ -529,7 +535,13 @@ pub(crate) fn matvec_rows(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &
 }
 
 /// [`matvec_rows`] overwriting `out` (the single-row projections).
-pub(crate) fn matvec_into(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
+pub(crate) fn matvec_into(
+    w: &[f32],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut Vec<f32>,
+) -> Result<()> {
     out.clear();
     matvec_rows(w, x, rows, cols, out)
 }

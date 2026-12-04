@@ -700,7 +700,7 @@ mod tests {
         let mk = |rows: usize| -> super::MlaPagedCache {
             let mut c = super::MlaPagedCache::new(CacheFormat::Bf16, 4, 16);
             for p in 0..rows {
-                c.append(1, &vec![p as f32 + 1.0; 8]).unwrap();
+                c.append(1, &[p as f32 + 1.0; 8]).unwrap();
             }
             c
         };

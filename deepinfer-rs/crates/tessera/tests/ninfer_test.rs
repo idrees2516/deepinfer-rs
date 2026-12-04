@@ -47,13 +47,17 @@ fn model_id_override_is_honored() {
     assert_eq!(serve.model(), "alias");
     let body = r#"{"model":"alias","messages":[{"role":"user","content":"hi"}]}"#;
     let answer = serve.chat(body).unwrap();
-    assert!(answer.contains("mock ninfer completion from alias"), "{answer}");
+    assert!(
+        answer.contains("mock ninfer completion from alias"),
+        "{answer}"
+    );
 }
 
 #[test]
 fn streams_sse_events() {
     let serve = NinferServe::spawn(&options()).unwrap();
-    let body = r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let body =
+        r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let mut events = Vec::new();
     serve
         .chat_stream(body, |payload| events.push(payload.to_string()))

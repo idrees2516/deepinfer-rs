@@ -461,8 +461,7 @@ mod tests {
         cfg.mtp.vocab = 65_536;
         // The oversized config grew the self stack: keep the plan at one
         // mode per (virtual) self layer so validation still passes.
-        cfg.layer_plan.modes =
-            vec![deepinfer_dsa::LayerMode::Dsa { topk: 8 }; cfg.n_self_layers];
+        cfg.layer_plan.modes = vec![deepinfer_dsa::LayerMode::Dsa { topk: 8 }; cfg.n_self_layers];
         cfg.validate().unwrap();
         assert!(matches!(
             random_init(&cfg, 1),

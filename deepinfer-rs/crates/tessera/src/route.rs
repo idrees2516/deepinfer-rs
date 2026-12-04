@@ -201,7 +201,9 @@ impl ModelSpec {
         }
         if let Some(rest) = text.strip_prefix("openai:") {
             let (endpoint, model) = rest.rsplit_once('/').ok_or_else(|| {
-                Error::invalid(format!("model spec {text:?}: openai: wants host:port/model"))
+                Error::invalid(format!(
+                    "model spec {text:?}: openai: wants host:port/model"
+                ))
             })?;
             ensure!(
                 !model.is_empty(),

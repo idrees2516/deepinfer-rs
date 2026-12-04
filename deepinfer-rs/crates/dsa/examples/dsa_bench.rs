@@ -20,8 +20,8 @@
 use deepinfer_core::math::dot;
 use deepinfer_core::rng::Philox;
 use deepinfer_dsa::{
-    conv_scores, gate_and_combine_exponent, indexer_forward, indexer_scores, mscale,
-    select_top_k, LightningIndexerConfig, LightningIndexerWeights,
+    conv_scores, gate_and_combine_exponent, indexer_forward, indexer_scores, mscale, select_top_k,
+    LightningIndexerConfig, LightningIndexerWeights,
 };
 use std::hint::black_box;
 use std::time::Instant;
@@ -75,38 +75,39 @@ fn run_case(name: &str, hidden: usize, index_dim: usize, topk: usize, s_q: usize
 
     // --- stage: projections (replicated exactly from indexer_scores:
     // the 4-row-blocked loops) ---
-    let proj_blocked = |w: &[f32], x: &[f32], n: usize, cols: usize, rows: usize, out: &mut Vec<f32>| {
-        for t in 0..n {
-            let xr = &x[t * cols..t * cols + cols];
-            let or_ = &mut out[t * rows..t * rows + rows];
-            let mut r = 0usize;
-            while r + 4 <= rows {
-                let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0, 0.0, 0.0);
-                let (w0, w1, w2, w3) = (
-                    &w[r * cols..r * cols + cols],
-                    &w[(r + 1) * cols..(r + 2) * cols],
-                    &w[(r + 2) * cols..(r + 3) * cols],
-                    &w[(r + 3) * cols..(r + 4) * cols],
-                );
-                for u in 0..cols {
-                    let xv = xr[u];
-                    a0 += w0[u] * xv;
-                    a1 += w1[u] * xv;
-                    a2 += w2[u] * xv;
-                    a3 += w3[u] * xv;
+    let proj_blocked =
+        |w: &[f32], x: &[f32], n: usize, cols: usize, rows: usize, out: &mut Vec<f32>| {
+            for t in 0..n {
+                let xr = &x[t * cols..t * cols + cols];
+                let or_ = &mut out[t * rows..t * rows + rows];
+                let mut r = 0usize;
+                while r + 4 <= rows {
+                    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0, 0.0, 0.0);
+                    let (w0, w1, w2, w3) = (
+                        &w[r * cols..r * cols + cols],
+                        &w[(r + 1) * cols..(r + 2) * cols],
+                        &w[(r + 2) * cols..(r + 3) * cols],
+                        &w[(r + 3) * cols..(r + 4) * cols],
+                    );
+                    for u in 0..cols {
+                        let xv = xr[u];
+                        a0 += w0[u] * xv;
+                        a1 += w1[u] * xv;
+                        a2 += w2[u] * xv;
+                        a3 += w3[u] * xv;
+                    }
+                    or_[r] = a0;
+                    or_[r + 1] = a1;
+                    or_[r + 2] = a2;
+                    or_[r + 3] = a3;
+                    r += 4;
                 }
-                or_[r] = a0;
-                or_[r + 1] = a1;
-                or_[r + 2] = a2;
-                or_[r + 3] = a3;
-                r += 4;
+                while r < rows {
+                    or_[r] = dot(&w[r * cols..r * cols + cols], xr);
+                    r += 1;
+                }
             }
-            while r < rows {
-                or_[r] = dot(&w[r * cols..r * cols + cols], xr);
-                r += 1;
-            }
-        }
-    };
+        };
     let proj = || {
         let mut q = vec![0.0f32; s_q * index_dim];
         proj_blocked(&w.wq, &qh, s_q, hidden, index_dim, &mut q);
@@ -123,7 +124,12 @@ fn run_case(name: &str, hidden: usize, index_dim: usize, topk: usize, s_q: usize
 
     let t_proj = bench_ns(|| black_box(proj()).0.len(), iters);
     let t_gain = bench_ns(
-        || black_box(deepinfer_dsa::conv_norm_gain_from_wk(&w.wk, index_dim, hidden)).len(),
+        || {
+            black_box(deepinfer_dsa::conv_norm_gain_from_wk(
+                &w.wk, index_dim, hidden,
+            ))
+            .len()
+        },
         iters,
     );
     let t_thunder = bench_ns(
@@ -164,7 +170,15 @@ fn run_case(name: &str, hidden: usize, index_dim: usize, topk: usize, s_q: usize
     // Gate blend in isolation: clone the branch matrices (the clone is
     // memcpy and counted separately), then time only the blend.
     let th0 = deepinfer_dsa::thunder_scores(
-        &q, &k, &hw, s_q, s_kv, cfg.num_heads, cfg.head_dim, cfg.quant_block, true,
+        &q,
+        &k,
+        &hw,
+        s_q,
+        s_kv,
+        cfg.num_heads,
+        cfg.head_dim,
+        cfg.quant_block,
+        true,
     )
     .unwrap();
     let cv0 = conv_scores(&q, &k, s_q, s_kv, index_dim, &w.conv_weights, &gain, true).unwrap();
@@ -179,10 +193,7 @@ fn run_case(name: &str, hidden: usize, index_dim: usize, topk: usize, s_q: usize
         },
         iters,
     );
-    let t_clone = bench_ns(
-        || black_box((th0.clone(), cv0.clone())).0.len(),
-        iters,
-    );
+    let t_clone = bench_ns(|| black_box((th0.clone(), cv0.clone())).0.len(), iters);
     let t_gate = t_gate - t_clone;
     let scores = indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, 1.0).unwrap();
     let t_select = bench_ns(

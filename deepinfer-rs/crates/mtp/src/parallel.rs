@@ -229,8 +229,14 @@ mod tests {
         // One shared-trunk pass, k distinct heads: at least one head
         // disagrees with another (independent heads, random init).
         assert!(
-            a.iter().map(|d| d.token).collect::<std::collections::BTreeSet<_>>().len() > 1
-                || a.iter().zip(a.iter().skip(1)).any(|(x, y)| x.logits != y.logits),
+            a.iter()
+                .map(|d| d.token)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1
+                || a.iter()
+                    .zip(a.iter().skip(1))
+                    .any(|(x, y)| x.logits != y.logits),
             "per-position heads must differ"
         );
         // Validation.

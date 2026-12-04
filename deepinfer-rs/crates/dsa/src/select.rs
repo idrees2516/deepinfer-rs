@@ -184,8 +184,7 @@ fn push_bounded(buf: &mut Vec<(f32, u32)>, m: usize, cand: (f32, u32)) {
     }
     // Insertion point: the prefix of entries strictly better than cand.
     let idx = buf.partition_point(|e| {
-        e.0.total_cmp(&cand.0) == std::cmp::Ordering::Greater
-            || (e.0 == cand.0 && e.1 < cand.1)
+        e.0.total_cmp(&cand.0) == std::cmp::Ordering::Greater || (e.0 == cand.0 && e.1 < cand.1)
     });
     buf.insert(idx, cand);
 }
@@ -240,9 +239,7 @@ pub fn mode_select(
             layer_cfg.topk_tokens = *topk;
             select_top_k(scores, s_q, s_kv, &layer_cfg)
         }
-        LayerMode::Moba { blocks, keep } => {
-            block_gate_indices(scores, s_q, s_kv, *blocks, *keep)
-        }
+        LayerMode::Moba { blocks, keep } => block_gate_indices(scores, s_q, s_kv, *blocks, *keep),
         LayerMode::Full => {
             ensure!(
                 s_kv <= i32::MAX as usize,
@@ -312,7 +309,11 @@ pub fn block_gate_indices(
         "scores has {} elements, expected s_q*s_kv = {total}",
         scores.len()
     );
-    ensure!(blocks >= 1, InvalidArgument, "blocks must be >= 1 (got {blocks})");
+    ensure!(
+        blocks >= 1,
+        InvalidArgument,
+        "blocks must be >= 1 (got {blocks})"
+    );
     ensure!(keep >= 1, InvalidArgument, "keep must be >= 1 (got {keep})");
     ensure!(
         keep <= blocks,
@@ -325,7 +326,7 @@ pub fn block_gate_indices(
         "s_kv ({s_kv}) exceeds i32::MAX; positions are not representable"
     );
     ensure_scores_valid(scores, "scores")?;
-    let block_len = (s_kv + blocks - 1) / blocks;
+    let block_len = s_kv.div_ceil(blocks);
     let k_out = (keep.min(blocks) * block_len).min(s_kv);
     let mut out = vec![-1i32; checked_dim(s_q, k_out, "selection length")?];
     if k_out == 0 {
@@ -437,8 +438,11 @@ mod tests {
         let narrow = mode_select(&LayerMode::Dsa { topk: 4 }, &scores, 3, 6, &cfg).unwrap();
         assert_eq!(narrow.len(), 3 * 4);
         for i in 0..3 {
-            let a: std::collections::BTreeSet<i32> =
-                sel[i * 6..(i + 1) * 6].iter().copied().filter(|v| *v >= 0).collect();
+            let a: std::collections::BTreeSet<i32> = sel[i * 6..(i + 1) * 6]
+                .iter()
+                .copied()
+                .filter(|v| *v >= 0)
+                .collect();
             let b: std::collections::BTreeSet<i32> = narrow[i * 4..(i + 1) * 4]
                 .iter()
                 .copied()
@@ -459,8 +463,8 @@ mod tests {
             row[1] = 4.0;
             row[4] = 9.0 - i as f32; // block 2 hot
             row[6] = 4.5; // block 3 warm, but below block 0
-            // Assign hot values BEFORE the causal mask so masked entries
-            // stay masked (row[6] must be -inf for query 0).
+                          // Assign hot values BEFORE the causal mask so masked entries
+                          // stay masked (row[6] must be -inf for query 0).
             for j in (p + 1)..8 {
                 row[j] = f32::NEG_INFINITY;
             }
@@ -493,17 +497,14 @@ mod tests {
         let mut rng = Philox::new(0x50BA, 3);
         let scores = causal_scores(&mut rng, 4, 12);
         let sel = mode_select(
-            &LayerMode::Moba {
-                blocks: 3,
-                keep: 2,
-            },
+            &LayerMode::Moba { blocks: 3, keep: 2 },
             &scores,
             4,
             12,
             &cfg,
         )
         .unwrap();
-        let k_out = (2 * 4).min(12);
+        let k_out = 2 * 4;
         assert_eq!(sel.len(), 4 * k_out);
         for i in 0..4 {
             let p = 12 - 4 + i;
@@ -556,7 +557,7 @@ mod tests {
                     LayerMode::Swa { window } => (*window).min(s_kv),
                     LayerMode::Dsa { topk } | LayerMode::Cascade { topk } => (*topk).min(s_kv),
                     LayerMode::Moba { blocks, keep } => {
-                        let block_len = (s_kv + blocks - 1) / blocks;
+                        let block_len = s_kv.div_ceil(*blocks);
                         ((*keep).min(*blocks) * block_len).min(s_kv)
                     }
                 };

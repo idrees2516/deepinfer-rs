@@ -31,18 +31,41 @@ def find_lib(patterns):
             return p
     import glob
     for pat in patterns:
-        g = glob.glob(os.path.expanduser(mat) if (mat := pat) else "")
+        g = glob.glob(os.path.expanduser(pat) if (mat := pat) else "")
         if g:
             return sorted(g)[0]
     return None
 
 
-NVRTC = find_lib([
-    "/home/z/.venv/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so.12",
+def site_wheel(*subpath):
+    """Locates a file inside the pip wheels' `nvidia/` tree under the
+    *running* python's site-packages (the runner's checkout python, a
+    --user install, or the sandbox venv — wherever pip landed them)."""
+    roots = []
+    try:
+        import sysconfig
+
+        roots.append(sysconfig.get_paths()["purelib"])
+    except Exception:
+        pass
+    try:
+        import site
+
+        roots.append(site.getusersitepackages())
+    except Exception:
+        pass
+    for root in roots:
+        p = os.path.join(root, "nvidia", *subpath)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+NVRTC = site_wheel("cuda_nvrtc", "lib", "libnvrtc.so.12") or find_lib([
     "/usr/local/cuda/lib64/libnvrtc.so",
+    "/usr/local/cuda/lib64/libnvrtc.so.12",
 ])
-PTXAS = find_lib([
-    "/home/z/.venv/lib/python3.12/site-packages/nvidia/cuda_nvcc/bin/ptxas",
+PTXAS = site_wheel("cuda_nvcc", "bin", "ptxas") or find_lib([
     "/usr/local/cuda/bin/ptxas",
 ])
 

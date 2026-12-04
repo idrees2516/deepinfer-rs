@@ -72,6 +72,8 @@ pub mod weights;
 
 pub use config::LightningIndexerConfig;
 pub use conv::conv_scores;
+use deepinfer_core::math::dot;
+use deepinfer_core::{ensure, Error, Result};
 pub use gate::{gate_and_combine, gate_and_combine_exponent};
 pub use lsa::NeuralMemoryIndexer;
 pub use mode::{
@@ -82,8 +84,6 @@ pub use select::{block_gate_indices, mode_select, mscale, select_top_k};
 pub use state::{IndexerKeyParts, IndexerKeyState};
 pub use thunder::thunder_scores;
 pub use weights::{conv_norm_gain_from_wk, LightningIndexerWeights};
-use deepinfer_core::math::dot;
-use deepinfer_core::{ensure, Error, Result};
 
 /// RMSNorm epsilon shared by the indexer normalizations (the thunder
 /// per-head norm and the conv branch's gated RMSNorm).
@@ -247,16 +247,8 @@ pub fn indexer_scores_prepared(
         q_rows,
         &state.normed()[q_rows * index_dim..],
     );
-    let mut thunder = thunder::thunder_scoring_core(
-        &qt,
-        &kt,
-        &hw,
-        s_q,
-        s_kv,
-        cfg.num_heads,
-        cfg.head_dim,
-        true,
-    );
+    let mut thunder =
+        thunder::thunder_scoring_core(&qt, &kt, &hw, s_q, s_kv, cfg.num_heads, cfg.head_dim, true);
     // Conv over the prepared features, then the coefficient gate blend.
     let mut conv = vec![0.0f32; checked_dim(s_q, s_kv, "conv score length")?];
     conv::conv_scoring_core(&q, state.cfeat(), s_q, s_kv, index_dim, true, &mut conv);
@@ -756,16 +748,7 @@ mod tests {
         let b = TopKIndexer::scores_ex(&w, &cfg, &qh, &kh, s_q, s_kv, 1.0).unwrap();
         assert_eq!(a, b);
         // The cascade exponent (conv-primary prior) changes the blend.
-        let c = indexer_scores(
-            &w,
-            &cfg,
-            &qh,
-            &kh,
-            s_q,
-            s_kv,
-            CASCADE_MIX_EXPONENT,
-        )
-        .unwrap();
+        let c = indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, CASCADE_MIX_EXPONENT).unwrap();
         assert_eq!(c.len(), a.len());
         assert_ne!(c, a, "the cascade blend must differ from the neutral one");
         assert!(c.iter().all(|v| v.is_finite() || *v == f32::NEG_INFINITY));
@@ -819,8 +802,8 @@ mod tests {
                 let classic = indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, mix).unwrap();
                 let fast = indexer_scores_prepared(&w, &cfg, &qh, &st, s_q, mix).unwrap();
                 assert_eq!(classic, fast, "seed {seed:#x}, mix {mix}");
-                let via_trait = TopKIndexer::scores_ex_prepared(&w, &cfg, &qh, &st, s_q, mix)
-                    .unwrap();
+                let via_trait =
+                    TopKIndexer::scores_ex_prepared(&w, &cfg, &qh, &st, s_q, mix).unwrap();
                 assert_eq!(classic, via_trait, "trait twin, seed {seed:#x}");
             }
         }

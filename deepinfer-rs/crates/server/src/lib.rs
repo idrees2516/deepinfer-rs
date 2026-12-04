@@ -163,37 +163,37 @@ impl Server {
         // `--spec`/`--draft-tokens` passed through as CLI extras.
         let ninfer = match &cfg.ninfer {
             Some(ninfer) => {
-                let mut options =
-                    deepinfer_tessera::ninfer::NinferServeOptions::new(&ninfer.binary, &ninfer.artifact);
+                let mut options = deepinfer_tessera::ninfer::NinferServeOptions::new(
+                    &ninfer.binary,
+                    &ninfer.artifact,
+                );
                 options.model_id = ninfer.model_id.clone();
                 options.port = ninfer.port;
-                options.ready_timeout =
-                    std::time::Duration::from_secs(ninfer.ready_timeout_secs);
+                options.ready_timeout = std::time::Duration::from_secs(ninfer.ready_timeout_secs);
                 if let Some(spec) = &ninfer.spec {
-                    options.extra_args.extend(["--spec".to_string(), spec.clone()]);
+                    options
+                        .extra_args
+                        .extend(["--spec".to_string(), spec.clone()]);
                 }
                 if let Some(draft_tokens) = ninfer.draft_tokens {
-                    options.extra_args.extend([
-                        "--draft-tokens".to_string(),
-                        draft_tokens.to_string(),
-                    ]);
+                    options
+                        .extra_args
+                        .extend(["--draft-tokens".to_string(), draft_tokens.to_string()]);
                 }
-                Some(Arc::new(
-                    deepinfer_tessera::ninfer::NinferServe::spawn(&options)?,
-                ))
+                Some(Arc::new(deepinfer_tessera::ninfer::NinferServe::spawn(
+                    &options,
+                )?))
             }
             None => None,
         };
         // The remote OpenAI-compatible endpoint: attach by address,
         // no child managed on this path.
         let compat = match &cfg.compat {
-            Some(compat) => Some(Arc::new(
-                deepinfer_tessera::ninfer::OpenAiCompat::new(
-                    &compat.host,
-                    compat.port,
-                    &compat.model,
-                )?,
-            )),
+            Some(compat) => Some(Arc::new(deepinfer_tessera::ninfer::OpenAiCompat::new(
+                &compat.host,
+                compat.port,
+                &compat.model,
+            )?)),
             None => None,
         };
         let ctx = Arc::new(

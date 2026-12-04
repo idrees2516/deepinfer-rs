@@ -202,8 +202,8 @@ mod tests {
         // below 1 flatten the blend toward the equal-weight average, so a
         // conv-heavier cell moves toward (th+cv)/2 monotonically.
         let q = vec![2.0f32, 2.0]; // mean_q = [2, 2]
-        // row 0 -> raw_t = 2.2 (sigma ~0.9); row 1 -> raw_c = -2.2
-        // (sigma ~0.1): a thunder-dominant gate pair.
+                                   // row 0 -> raw_t = 2.2 (sigma ~0.9); row 1 -> raw_c = -2.2
+                                   // (sigma ~0.1): a thunder-dominant gate pair.
         let gate_proj = [1.1f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.1];
         let mut neutral = [10.0f32, 0.0];
         let conv = [0.0f32, 6.0];
@@ -216,8 +216,18 @@ mod tests {
         gate_and_combine_exponent(&q, 1, 2, &gate_proj, &mut flat, &conv, 0.5).unwrap();
         // Cell 0: thunder-dominant (10 vs 0) — flattening pulls it DOWN
         // toward the 5.0 average; cell 1: conv-dominant — pulled UP.
-        assert!(flat[0] < neutral[0], "flattened {} !< neutral {}", flat[0], neutral[0]);
-        assert!(flat[1] > neutral[1], "flattened {} !> neutral {}", flat[1], neutral[1]);
+        assert!(
+            flat[0] < neutral[0],
+            "flattened {} !< neutral {}",
+            flat[0],
+            neutral[0]
+        );
+        assert!(
+            flat[1] > neutral[1],
+            "flattened {} !> neutral {}",
+            flat[1],
+            neutral[1]
+        );
         assert!(flat[0] > 5.0 - 1e-4 && flat[0] < 10.0);
         assert!(flat[1] > 0.0 && flat[1] < 3.0 + 1e-4);
         // Monotone approach to the average as the exponent drops.

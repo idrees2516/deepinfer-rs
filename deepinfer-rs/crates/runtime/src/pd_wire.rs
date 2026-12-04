@@ -166,7 +166,9 @@ pub fn decode_prefix_state(
         }
         let [raw, normed, quantized, cfeat] = blobs;
         ensure!(
-            quantized.len() <= normed.len() && cfeat.len() == normed.len() && raw.len() == normed.len(),
+            quantized.len() <= normed.len()
+                && cfeat.len() == normed.len()
+                && raw.len() == normed.len(),
             InvalidArgument,
             "indexer-key blob lengths disagree (raw {}, normed {}, quantized {}, cfeat {})",
             raw.len(),
@@ -309,8 +311,16 @@ mod tests {
         // Truncations at every boundary.
         for cut in (0..bytes.len()).step_by(3) {
             assert!(
-                decode_prefix_state(&bytes[..cut], args.0, args.1, args.2, args.3, args.4, args.5)
-                    .is_err(),
+                decode_prefix_state(
+                    &bytes[..cut],
+                    args.0,
+                    args.1,
+                    args.2,
+                    args.3,
+                    args.4,
+                    args.5
+                )
+                .is_err(),
                 "cut at {cut} must fail"
             );
         }
@@ -322,14 +332,17 @@ mod tests {
         );
         // Wrong layer counts refused.
         assert!(
-            decode_prefix_state(&bytes, args.0 + 1, args.1, args.2, args.3, args.4, args.5).is_err()
+            decode_prefix_state(&bytes, args.0 + 1, args.1, args.2, args.3, args.4, args.5)
+                .is_err()
         );
         assert!(
-            decode_prefix_state(&bytes, args.0, args.1 + 1, args.2, args.3, args.4, args.5).is_err()
+            decode_prefix_state(&bytes, args.0, args.1 + 1, args.2, args.3, args.4, args.5)
+                .is_err()
         );
         // Garbage refused.
         assert!(
-            decode_prefix_state(&[0xff; 64], args.0, args.1, args.2, args.3, args.4, args.5).is_err()
+            decode_prefix_state(&[0xff; 64], args.0, args.1, args.2, args.3, args.4, args.5)
+                .is_err()
         );
     }
 }

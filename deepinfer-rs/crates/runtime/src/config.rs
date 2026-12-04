@@ -528,7 +528,9 @@ impl ModelConfig {
         }
         if self.n_cross_layers > 0 {
             let last = n_virtual - 1;
-            if let Some(bound) = self.layer_plan.modes[last].mode_bound(self.dsa.extrapolation_window) {
+            if let Some(bound) =
+                self.layer_plan.modes[last].mode_bound(self.dsa.extrapolation_window)
+            {
                 ensure!(
                     bound >= self.cross_attn_window,
                     InvalidArgument,
@@ -1140,10 +1142,7 @@ mod tests {
                 LayerMode::Dsa { topk: 1024 },
                 LayerMode::Swa { window: 512 },
                 LayerMode::Cascade { topk: 512 },
-                LayerMode::Moba {
-                    blocks: 4,
-                    keep: 2
-                },
+                LayerMode::Moba { blocks: 4, keep: 2 },
             ]
         );
         // hybrid_ratio 3:1 over 48 layers -> 12 full layers, evenly
@@ -1159,10 +1158,9 @@ mod tests {
             .count();
         assert_eq!(fulls, 6, "24-layer stack at 3:1 -> 6 full layers");
         // Widening a layer topk past the checkpoint k: rejected.
-        let json = Json::parse(
-            r#"{"layer_modes": ["full", "dsa:4096"], "dsa": {"topk_tokens": 2048}}"#,
-        )
-        .unwrap();
+        let json =
+            Json::parse(r#"{"layer_modes": ["full", "dsa:4096"], "dsa": {"topk_tokens": 2048}}"#)
+                .unwrap();
         assert!(ModelConfig::from_json(&json).is_err());
         // Wrong plan length: rejected.
         let json = Json::parse(r#"{"layer_modes": ["full"]}"#).unwrap();

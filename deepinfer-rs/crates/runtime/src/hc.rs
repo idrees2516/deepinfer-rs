@@ -77,7 +77,10 @@ impl HcMix {
             self.n * (self.n + 1)
         );
         ensure!(
-            self.pre.iter().chain(self.post.iter()).all(|v| v.is_finite()),
+            self.pre
+                .iter()
+                .chain(self.post.iter())
+                .all(|v| v.is_finite()),
             Numerical,
             "hc mix weights must be finite"
         );
@@ -223,7 +226,9 @@ mod tests {
         // (n_virtual = 1 + 2*2 + 3 = 8); virtual -> stored mix index maps
         // exactly like the weights.
         assert_eq!(ls.n_virtual(6), 8);
-        let mapping: Vec<usize> = (0..ls.n_virtual(6)).map(|v| stored_mix_index(&ls, v)).collect();
+        let mapping: Vec<usize> = (0..ls.n_virtual(6))
+            .map(|v| stored_mix_index(&ls, v))
+            .collect();
         assert_eq!(mapping, vec![0, 1, 2, 1, 2, 3, 4, 5]);
     }
 }

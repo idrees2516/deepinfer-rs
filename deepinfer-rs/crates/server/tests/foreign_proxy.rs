@@ -49,12 +49,7 @@ fn base_config() -> ServerConfig {
     }
 }
 
-fn tiny_engine_parts() -> (
-    Box<CpuTokenEngine>,
-    Box<dyn Tokenizer>,
-    u32,
-    Vec<Vec<u8>>,
-) {
+fn tiny_engine_parts() -> (Box<CpuTokenEngine>, Box<dyn Tokenizer>, u32, Vec<Vec<u8>>) {
     let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
     let tok: Box<dyn Tokenizer> = Box::new(ByteTokenizer::new(0).unwrap());
     let eos = 0u32;
@@ -187,7 +182,10 @@ fn ninfer_model_matched_requests_proxy() {
         r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("mock ninfer completion from qwen3_8_27b"), "{body}");
+    assert!(
+        body.contains("mock ninfer completion from qwen3_8_27b"),
+        "{body}"
+    );
     ts.stop();
 }
 
@@ -237,7 +235,8 @@ fn ninfer_streaming_relay() {
         return;
     };
     let mut stream = ts.connect();
-    let body = r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let body =
+        r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         &mut stream,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -283,7 +282,10 @@ fn compat_endpoint_proxies_by_model() {
         r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("mock ninfer completion from qwen3_8_27b"), "{body}");
+    assert!(
+        body.contains("mock ninfer completion from qwen3_8_27b"),
+        "{body}"
+    );
     // A different model name stays native (the endpoint is not
     // route_all).
     let (status, body) = post(
@@ -357,9 +359,8 @@ fn ninfer_config_validation() {
 
 #[test]
 fn compat_config_validation() {
-    let parse = |text: &str| {
-        CompatConfig::from_json(&deepinfer_core::json::Json::parse(text).unwrap())
-    };
+    let parse =
+        |text: &str| CompatConfig::from_json(&deepinfer_core::json::Json::parse(text).unwrap());
     assert!(parse("{\"host\":\"h\",\"port\":0,\"model\":\"m\"}").is_err());
     assert!(parse("{\"host\":\"\",\"port\":1,\"model\":\"m\"}").is_err());
     assert!(parse("{\"host\":\"h\",\"port\":1,\"model\":\"\"}").is_err());

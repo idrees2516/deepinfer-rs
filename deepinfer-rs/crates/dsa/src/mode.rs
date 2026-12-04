@@ -171,7 +171,9 @@ impl LayerMode {
     pub fn parse_str(raw: &str, defaults: &ModeDefaults) -> Result<LayerMode> {
         fn num(raw: &str, what: &str) -> Result<usize> {
             let v: u64 = raw.parse().map_err(|_| {
-                Error::Checkpoint(format!("layer_modes entry {raw:?}: {what} must be an integer"))
+                Error::Checkpoint(format!(
+                    "layer_modes entry {raw:?}: {what} must be an integer"
+                ))
             })?;
             let v = usize::try_from(v)
                 .map_err(|_| Error::Checkpoint(format!("layer_modes {what} {v} exceeds usize")))?;
@@ -439,7 +441,9 @@ impl LayerPlan {
         if let Some(raw) = json.str_field("hybrid_ratio") {
             let mut it = raw.trim().split(&[':', '/']);
             let a: u64 = it.next().unwrap_or("").trim().parse().map_err(|_| {
-                Error::Checkpoint(format!("hybrid_ratio {raw:?}: sparse count must be an integer"))
+                Error::Checkpoint(format!(
+                    "hybrid_ratio {raw:?}: sparse count must be an integer"
+                ))
             })?;
             let b: u64 = match it.next() {
                 Some(s) => s.trim().parse().map_err(|_| {
@@ -462,12 +466,12 @@ impl LayerPlan {
                     "hybrid_ratio array must be [sparse, dense]".into(),
                 ));
             }
-            let a = arr[0].as_u64().ok_or_else(|| {
-                Error::Checkpoint("hybrid_ratio[0] must be an integer".into())
-            })?;
-            let b = arr[1].as_u64().ok_or_else(|| {
-                Error::Checkpoint("hybrid_ratio[1] must be an integer".into())
-            })?;
+            let a = arr[0]
+                .as_u64()
+                .ok_or_else(|| Error::Checkpoint("hybrid_ratio[0] must be an integer".into()))?;
+            let b = arr[1]
+                .as_u64()
+                .ok_or_else(|| Error::Checkpoint("hybrid_ratio[1] must be an integer".into()))?;
             return Ok(Some(parse_pair(a, b)?));
         }
         if let Some(v) = json.u64_field("hybrid_ratio") {
@@ -493,8 +497,7 @@ impl LayerPlan {
             "hybrid_ratio counts must be >= 1 (got {sparse}:{dense})"
         );
         let mut modes = Vec::with_capacity(n_layers);
-        let mut p = 0usize;
-        for _ in 0..n_layers {
+        for p in 0..n_layers {
             if p < full_first {
                 modes.push(LayerMode::Full);
             } else if (p - full_first) % (sparse + dense) < sparse {
@@ -504,7 +507,6 @@ impl LayerPlan {
             } else {
                 modes.push(LayerMode::Full);
             }
-            p += 1;
         }
         let plan = LayerPlan { modes };
         plan.validate()?;
@@ -583,7 +585,7 @@ impl LayerPlan {
 /// `a.div_ceil(b)` for `b >= 1`.
 fn cdiv(a: usize, b: usize) -> usize {
     assert!(b >= 1);
-    (a + b - 1) / b
+    a.div_ceil(b)
 }
 
 #[cfg(test)]
@@ -602,7 +604,10 @@ mod tests {
     fn parse_str_modes_and_params() {
         let d = defaults();
         assert_eq!(LayerMode::parse_str("full", &d).unwrap(), LayerMode::Full);
-        assert_eq!(LayerMode::parse_str(" dense ", &d).unwrap(), LayerMode::Full);
+        assert_eq!(
+            LayerMode::parse_str(" dense ", &d).unwrap(),
+            LayerMode::Full
+        );
         assert_eq!(
             LayerMode::parse_str("dsa", &d).unwrap(),
             LayerMode::Dsa { topk: 2048 }
@@ -632,10 +637,7 @@ mod tests {
         );
         assert_eq!(
             LayerMode::parse_str("moba:8:2", &d).unwrap(),
-            LayerMode::Moba {
-                blocks: 8,
-                keep: 2
-            }
+            LayerMode::Moba { blocks: 8, keep: 2 }
         );
         assert!(LayerMode::parse_str("nsa", &d).is_err());
         assert!(LayerMode::parse_str("dsa:0", &d).is_err());
@@ -658,10 +660,7 @@ mod tests {
                 LayerMode::Dsa { topk: 4 },
                 LayerMode::Swa { window: 16 },
                 LayerMode::Cascade { topk: 4 },
-                LayerMode::Moba {
-                    blocks: 4,
-                    keep: 2
-                },
+                LayerMode::Moba { blocks: 4, keep: 2 },
             ]
         );
         // Length mismatch with the layer count is the runtime's check;
@@ -688,12 +687,8 @@ mod tests {
             ]
         );
         // full_first = 1: the first layer full, the pattern shifted.
-        let plan = LayerPlan::parse(
-            &json(r#"{"hybrid_ratio": "3:1", "full_first": 1}"#),
-            8,
-            &d,
-        )
-        .unwrap();
+        let plan =
+            LayerPlan::parse(&json(r#"{"hybrid_ratio": "3:1", "full_first": 1}"#), 8, &d).unwrap();
         assert_eq!(plan.modes[0], LayerMode::Full);
         assert_eq!(plan.modes[1..4], plan.modes[1..4]); // dsa run
         assert!(plan.modes[1..4]
@@ -747,16 +742,14 @@ mod tests {
         assert_eq!(LayerMode::Cascade { topk: 512 }.mscale_k(100), Some(512));
         // moba: keep <= blocks blocks of ceil(total/blocks) tokens.
         assert_eq!(
-            LayerMode::Moba {
-                blocks: 4,
-                keep: 2
-            }
-            .mscale_k(100),
+            LayerMode::Moba { blocks: 4, keep: 2 }.mscale_k(100),
             Some(2 * cdiv(100, 4))
         );
         // mscale follows the mode's k analytically (the narrowing
         // contract).
-        let narrowed = LayerMode::Dsa { topk: 2048 }.narrow(Some(512), 2048).unwrap();
+        let narrowed = LayerMode::Dsa { topk: 2048 }
+            .narrow(Some(512), 2048)
+            .unwrap();
         assert_eq!(
             crate::select::mscale(narrowed.mscale_k(9999).unwrap()),
             crate::select::mscale(512)
@@ -766,7 +759,10 @@ mod tests {
     #[test]
     fn mode_bounds() {
         assert_eq!(LayerMode::Full.mode_bound(Some(8)), None);
-        assert_eq!(LayerMode::Moba { blocks: 4, keep: 2 }.mode_bound(Some(8)), None);
+        assert_eq!(
+            LayerMode::Moba { blocks: 4, keep: 2 }.mode_bound(Some(8)),
+            None
+        );
         assert_eq!(LayerMode::Dsa { topk: 8 }.mode_bound(Some(8)), Some(8));
         assert_eq!(LayerMode::Dsa { topk: 8 }.mode_bound(None), None);
         assert_eq!(LayerMode::Cascade { topk: 8 }.mode_bound(Some(4)), Some(4));
@@ -807,10 +803,7 @@ mod tests {
         let plan = LayerPlan {
             modes: vec![LayerMode::Swa { window: 1024 }],
         };
-        assert_eq!(
-            plan.retention_bounds(None, 512, true, 7),
-            vec![Some(1024)]
-        );
+        assert_eq!(plan.retention_bounds(None, 512, true, 7), vec![Some(1024)]);
     }
 
     #[test]
@@ -840,10 +833,7 @@ mod tests {
         // allowed, widening past a checkpoint window is rejected.
         assert_eq!(narrow_extrapolation(None, Some(1024)).unwrap(), Some(1024));
         assert_eq!(narrow_extrapolation(None, None).unwrap(), None);
-        assert_eq!(
-            narrow_extrapolation(Some(2048), None).unwrap(),
-            Some(2048)
-        );
+        assert_eq!(narrow_extrapolation(Some(2048), None).unwrap(), Some(2048));
         assert_eq!(
             narrow_extrapolation(Some(2048), Some(512)).unwrap(),
             Some(512)

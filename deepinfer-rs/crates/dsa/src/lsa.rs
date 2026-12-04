@@ -5,7 +5,7 @@
 //! for ultra-long context — the indexer scores a learned memory state and
 //! returns positions **before** they are paged in. The paper is out; the
 //! FlashMLA kernels are not (the 2026.09.30 release carries V4.1 formats
-//! + a Blackwell retarget only), so per the `NEXT-UPGRADES.md` P2-12 gate
+//! and a Blackwell retarget only), so per the `NEXT-UPGRADES.md` P2-12 gate
 //! this module is the **shape**, not the port:
 //!
 //! * the runtime's step-4 call site goes through
