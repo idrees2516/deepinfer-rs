@@ -716,7 +716,7 @@ mod tests {
         assert!(indexer_forward(&w, &cfg, &qh, &kh, 2, 3).is_err()); // k_hidden len
         let mut bad = LightningIndexerWeights::from_config(&cfg, &mut rng);
         bad.wq.pop();
-        assert!(indexer_forward(&w, &cfg, &qh, &kh, 2, 2).is_err());
+        assert!(indexer_forward(&bad, &cfg, &qh, &kh, 2, 2).is_err());
         let mut bad_cfg = cfg.clone();
         bad_cfg.quant_block = 0;
         assert!(indexer_forward(&w, &bad_cfg, &qh, &kh, 2, 2).is_err());
