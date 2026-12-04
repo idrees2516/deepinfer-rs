@@ -1,0 +1,9119 @@
+ 
+ 
+ 
+ Breaking the KV Cache Bottleneck in Looped Transformers with Shared Token Latents 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Skip to main content 
+ 
+ 
+ 
+ 
+
+##### Report GitHub Issue
+
+ × 
+ 
+
+ 
+ Title: 
+ 
+
+ Content selection saved. Describe the issue below:
+
+ Description: 
+ 
+ 
+
+ 
+ Submit without GitHub 
+ Submit in GitHub 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Why HTML? 
+ 
+ Report Issue 
+ 
+ Back to Abstract 
+ 
+ 
+ Download PDF 
+ 
+ Contents 
+ 
+ 
+ Reading mode 
+ 
+ 
+ Colour theme 
+ 
+ 
+ 
+ 
+ 
+ Abstract 
+ 1 Introduction 
+ 2 Preliminaries 
+ 
+ 2.1 Looped Transformers 
+ 2.2 Multi-head Latent Attention 
+ 
+ 3 Shared Memory Across Recurrence and Depth 
+ 
+ 3.1 Discovering Causal Memory Reuse 
+ 
+ Learning cross-recursion memory reuse. 
+ Simulating memory pressure. 
+ Observations and implications. 
+ 
+ 3.2 Token-Anchored Latent Attention 
+ 
+ Sharing across recursions. 
+ Sharing across physical layers. 
+ Token-anchored latent attention. 
+ Full-history memory. 
+ Global–local memory. 
+ 
+ 3.3 Reader-Specific Retrieval and Contextual Refinement 
+ 
+ Stage keys refine retrieval. 
+ Stage values refine retrieved content. 
+ 
+ 
+ 4 Experiments 
+ 
+ 4.1 Experimental Setup 
+ 
+ Training settings. 
+ Baselines. 
+ Evaluation. 
+ Resource accounting. 
+ 
+ 4.2 Main Results 
+ 
+ Compute-optimal scaling. 
+ Scaling results. 
+ 
+ Fixed-depth pretraining. 
+ Training dynamics. 
+ Compatibility with global–local memory sharing. 
+ 
+ 
+ 4.3 Scaling Recursion and KV Compression 
+ 
+ Increasing recursion depth. 
+ Increasing KV compression. 
+ 
+ 4.4 KV Compression in Non-Loop Transformers 
+ 
+ Comparison with existing architectures. 
+ Higher KV compression. 
+ Comparison with learned token tables. 
+ Longer pretraining. 
+ 
+ 4.5 Functional Specialization in Attention Matching 
+ 
+ Measuring token-dependent matching. 
+ Functional specialization across recursions. 
+ Functional specialization across layers. 
+ 
+ 4.6 Architectural Ablations 
+ 
+ Stage allocation. 
+ Sharing projection parameters. 
+ 
+ 
+ 5 Related Work 
+ 
+ Looped Transformers and recurrent computation. 
+ KV-cache efficiency in looped Transformers. 
+ KV compression and cross-layer sharing. 
+ Token-indexed memory and functional specialization. 
+ 
+ 6 Conclusion 
+ References 
+ A Architecture and Memory Organization 
+ 
+ A.1 Causal Writers, Readouts, and Cache Accounting 
+ 
+ Causal writers and readouts. 
+ Persistent KV storage. 
+ Global–local retention. 
+ Parameters and compute. 
+ Stage-key score rank. 
+ Attention identities. 
+ Shared linear readouts. 
+ 
+ A.2 Memory-Reuse Diagnostic 
+ A.3 Sharing Span 
+ 
+ B Training and Looped-Transformer Experiments 
+ 
+ B.1 Training and Evaluation Details 
+ 
+ Training. 
+ Evaluation. 
+ Fixed-depth looped Transformers. 
+ 
+ B.2 IsoFLOPs Model Configurations 
+ 
+ Model configurations. 
+ Loss-surface fitting. 
+ Compute-optimal frontier. 
+ 
+ 
+ C Additional Non-Loop Transformer Experiments 
+ 
+ C.1 Architecture Variants and Complete 10B Results 
+ 
+ Standard attention and cross-layer sharing. 
+ Compression tiers. 
+ Base/stage capacity allocation. 
+ Token tables and direct token readouts. 
+ Base factorization. 
+ Context-augmented base writers. 
+ 
+ C.2 Training Trajectories 
+ C.3 20B-token Pretraining 
+ C.4 Evaluation-Time Attention Truncation in Frozen Non-Loop Transformers 
+ 
+ D Functional Specialization Analysis 
+ 
+ Token-prototype protocol. 
+ Layer-wise matching. 
+ Head-wise variation and absolute variance. 
+ 
+ 
+ 
+ 
+ 
+ 
+ License: arXiv.org perpetual non-exclusive license
+ 
+ 
+arXiv:2611.39694v1 [cs.CL] 29 Nov 2026 
+ 
+ 
+
+# Breaking the KV Cache Bottleneck in Looped Transformers with Shared Token Latents
+
+ 
+ 
+ Dehong Zheng 1,2 ,
+ Tong Zhu 2* ,
+ Yunkai Chai 2,3 ,
+ Xiaoyang Chen 2,4 ,
+ Zefeng He 2,3 ,
+ Zhe Xu 2 ,
+ Xuyang Hu 2 ,
+ Xinyu Zhang 2,1 ,
+ Zongliang Wu 2 ,
+ Zhongzhi Zhang 1 ,
+ Yafu Li 2,5 ,
+ Yu Cheng 6* 1 Fudan University,
+ 2 Shanghai AI Laboratory,
+ 3 Shanghai Jiao Tong University,
+ 4 University of Science and Technology of China,
+ 5 The Chinese University of Hong Kong,
+ 6 Nanyang Technological University 23307130129@m.fudan.edu.cn ,
+ zhutong@pjlab.org.cn ,
+ yu.cheng@ntu.edu.sg 
+ 
+
+ 
+
+###### Abstract
+
+ 
+ Looped Transformers offer a promising way to scale computational depth at a fixed parameter count, yet their key–value (KV) cache grows linearly with recursion depth under standard attention. Since different recursions process the same sequence, their KV representations may encode much of the same information, alongside information specific to each recursion. To investigate this possibility, we learn memory-sharing policies during pretraining and find that under simulated storage pressure, early KV representations are broadly reused while intermediate representations remain useful. This observation motivates separating KV representations into a shared base and compact stage-specific latents. Interestingly, we further find that extending base sharing across physical layers improves model quality while reducing KV storage. Based on these findings, we propose Token-Anchored Latent Attention (TALA) , which derives a single base latent from each token’s initial representation, shares it across all layers and recursions, and complements it with compact stage latents. Each physical layer decodes the base and its current stage into keys and values, adding their contributions before attention. Compared with vanilla looped Transformers in equal-token pretraining, TALA achieves approximately 12\times KV cache compression and uses 28.4% fewer training FLOPs, while attaining lower validation NLL and higher mean scores on commonsense and RULER-NIAH benchmarks. Our IsoFLOPs scaling experiments demonstrate consistent superiority over all three baselines across compute budgets, with no predicted crossover in the fitted compute-optimal frontiers. Training trajectories further show that TALA achieves 1.92\times the training compute efficiency of vanilla looped Transformers at a matched training NLL. Its advantages grow under aggressive KV compression and extend to conventional Transformers. Our mechanistic analyses further suggest that shared token latents absorb reusable token-specific matching functions, reducing representational redundancy and freeing stage latent capacity for contextual information.
+
+ 
+ 0 0 footnotetext: This work was conducted during Dehong Zheng’s internship at Shanghai AI Laboratory. *  Corresponding authors.Code: https://github.com/ddshif/TALA 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Figure 1 : Token-anchored latent attention. A token-derived base is shared across layers and recursions (left). Each layer execution adds its decoded base and stage keys and values before attention (right). Projection weights are shared across recursions. The figure shows the content pathway. 
+ 
+ 
+ 
+ 
+ 
+ 
+
+## 1  Introduction
+
+ 
+ Looped Transformers (LT) offer a promising way to improve language model quality through additional computation at a fixed parameter count  ( Dehghani et al., 2019 ; Geiping et al., 2025 ; Zhu et al., 2025 ) . By repeatedly applying a shared stack of layers, they increase the effective depth of the network without increasing the memory required to store model weights. However, the hidden states evolve across recursions, and standard attention maintains a separate key–value (KV) cache at each layer in each recursion. For example, a 12-layer Transformer with four recursions stores the weights of only 12 layers but maintains KV caches for 48 layer executions. Consequently, KV storage grows linearly with recursion depth, diminishing the memory advantage of looped architectures, particularly at long context lengths and large decoding batch sizes.
+
+ 
+ 
+ Recent studies have explored various approaches to reducing KV storage in looped Transformers. Methods operating on pretrained models exploit redundancy across recursions through KV quantization, sparse updates, and cache reuse  ( Yang & Liu, 2026 ; Zhou et al., 2026 ; Cheong & Yoo, 2026 ) . Other approaches employ additional training to adapt models to shared KV caches  ( Conchello Vendrell et al., 2026 ; Prairie et al., 2026 ) . Cross-recursion memory sharing has also been incorporated directly into model architectures. PLT  ( Wu et al., 2025 ) and LPT  ( Monea et al., 2026 ) share the first-recursion KV history across subsequent recursions and supplement it with local attention. LPT demonstrates that such memory sharing can improve language modeling quality while substantially reducing KV storage. A similar global–local memory organization has recently been adopted in GLM-5.4  ( Z.ai, 2026 ) through continued training. The effectiveness of cross-recursion memory sharing suggests that different recursions can benefit from common information about historical tokens. Meanwhile, the global–local design restricts direct access to KV representations produced by later recursions to a local window. These observations motivate us to examine the organization of KV memory at a finer granularity: what information in a token’s KV representations should be shared across computation stages, and what should be stored separately? 
+
+ 
+ 
+ To investigate this question, we train looped Transformers to learn how to reuse KV representations across recursions. We allow each recursion to combine causally available KV histories and introduce a differentiable storage penalty to encourage memory reuse during pretraining. Under simulated storage pressure, later recursions increasingly rely on the first-recursion KV history while continuing to draw substantial contributions from intermediate recursions (Figure  2 ). This observation suggests that early representations contain features useful across multiple recursions, while subsequent computation provides additional information that complements these features. It motivates a simple design in which each physical layer maintains a relatively wide base latent shared across recursions, together with compact stage latents derived from the hidden states at individual recursions. Both components adopt the latent KV parameterization of multi-head latent attention (MLA; DeepSeek-AI, 2024 ).
+
+ 
+ 
+ The utility of a shared base across recursions further motivates us to explore sharing across physical layers. Interestingly, progressively extending the sharing scope of the base consistently improves validation quality while reducing KV storage (Figure  3 ). The best-performing configuration shares a single base across the entire network, constructed directly from the initial token representation before any contextual attention. Although the contextual representation of a token evolves throughout the network, its identity remains unchanged. Providing token-dependent features through a shared representation may therefore reduce the need to encode them repeatedly at different computation stages.
+
+ 
+ 
+ Based on these observations, we propose Token-Anchored Latent Attention (TALA) , an attention architecture that shares a single token-derived base latent across all physical layers and recursions (Figure  1 ). At each recursion, every physical layer constructs a compact stage latent from its current hidden state. The base and stage latents are decoded into keys and values using layer-specific projections, and their contributions are added before attention. All projection parameters are shared across recursions, preserving the parameter-sharing principle of looped Transformers. Different physical layers can extract distinct features from the same shared base, while evolving queries and stage latents enable recursion-specific attention. In particular, stage keys refine the retrieval of historical tokens, and stage values complement the content provided by the base. By amortizing the storage of a relatively wide base across all layers and recursions, TALA substantially reduces the KV capacity required at each layer execution.
+
+ 
+ 
+ Our IsoFLOPs scaling experiments show that TALA achieves the lowest validation NLL at all four compute budgets, with its fitted compute-optimal frontier consistently outperforming all three baselines and exhibiting no predicted crossover as training compute increases. At a validation NLL of 2.65, the fitted frontiers estimate training compute savings of 23.7%, 32.2%, and 57.2% relative to LT-MLA, LPT-MLA, and vanilla-LT, respectively. For approximately 450M-parameter models with four recursions trained on 20B tokens, TALA reduces validation NLL by up to 0.041, improves mean scores on nine commonsense benchmarks by up to 2.01 points and on RULER-NIAH by up to 17.11 points relative to the baselines. Compared with vanilla-LT, TALA achieves approximately 12\times KV cache compression and uses 28.4% fewer training FLOPs, while attaining lower validation NLL and higher mean scores on commonsense and RULER-NIAH benchmarks. Its advantages persist across recursion depths and become more pronounced under aggressive KV compression, with TALA at 36\times compression achieving lower NLL than LT-MLA at 6\times compression. We further apply TALA to conventional Transformers, where it outperforms eight standard attention baselines, reducing validation NLL by up to 0.045 and improving mean scores on nine commonsense benchmarks by up to 2.06 points and on RULER-NIAH by up to 49.91 points. Our attention matching analysis suggests that the shared base takes on reusable token-specific matching functions, reducing redundant encoding across computation stages and freeing representational capacity in compact stage latents for contextual information.
+
+ 
+ 
+ 
+
+## 2  Preliminaries
+
+ 
+
+### 2.1  Looped Transformers
+
+ 
+ A looped Transformer repeatedly applies a shared stack of L physical layers for R recursions, achieving an effective depth of LR while retaining the parameters of an L -layer network. Let \mathcal{F}_{\theta} denote one traversal of the shared stack, including its recurrent-state update, and \mathbf{H}^{(0)} the initial token representations. The recurrent computation is
+
+ 
+
+ 
+ | 
+ \mathbf{H}^{(r)}=\mathcal{F}_{\theta}(\mathbf{H}^{(r-1)}),\qquad r=1,\ldots,R. | 
+ | 
+ (1) | 
+ 
+ 
+ We index physical layers by \ell , recursions by r , and query and source positions by i and j , respectively. Let \mathbf{h}_{\ell,j}^{(r)} denote the input to attention at layer \ell in recursion r . Although the attention parameters are shared across recursions, the hidden states evolve with computation, and each recursion constructs its own keys and values. Under causal self-attention  ( Vaswani et al., 2017 ) , a query at position i accesses
+
+ 
+
+ 
+ | 
+ \mathcal{C}_{\ell}^{(r)}(i)=\{(\mathbf{k}_{\ell,j}^{(r)},\mathbf{v}_{\ell,j}^{(r)}):j\leq i\}. | 
+ | 
+ (2) | 
+ 
+ 
+ During autoregressive decoding, a conventional looped Transformer therefore maintains R separate KV histories per physical layer, with total KV storage growing linearly with recursion depth.
+
+ 
+ 
+ 
+
+### 2.2  Multi-head Latent Attention
+
+ 
+ Multi-head latent attention (MLA) compresses the keys and values of all attention heads into a shared low-dimensional latent to reduce the KV cache  ( DeepSeek-AI, 2024 ) . At a given layer execution, we omit the layer and recursion indices and denote the attention input at position j by \mathbf{h}_{j}\in\mathbb{R}^{d} . MLA parameterizes the content keys and values as
+
+ 
+
+ 
+ | 
+ \mathbf{c}_{j}^{KV}=W^{DKV}\mathbf{h}_{j},\quad\mathbf{k}_{j}^{C}=W^{UK}\mathbf{c}_{j}^{KV},\quad\mathbf{v}_{j}^{C}=W^{UV}\mathbf{c}_{j}^{KV}. | 
+ | 
+ (3) | 
+ 
+ 
+ Here, \mathbf{c}_{j}^{KV}\in\mathbb{R}^{d_{c}} is the shared latent, W^{DKV}\in\mathbb{R}^{d_{c}\times d} is the down-projection, and W^{UK},W^{UV}\in\mathbb{R}^{n_{h}d_{h}\times d_{c}} are the key and value up-projections, where n_{h} is the number of attention heads and d_{h} is the content dimension per head. With d_{c}\ll n_{h}d_{h} , caching the latent reduces content KV storage per token from 2n_{h}d_{h} to d_{c} elements. We omit the decoupled positional key for clarity. In a conventional looped Transformer, each layer execution still produces and caches its own latent.
+
+ 
+ 
+ 
+ 
+
+## 3  Shared Memory Across Recurrence and Depth
+
+ 
+
+### 3.1  Discovering Causal Memory Reuse
+
+ 
+ To understand how KV memory should be shared across recursions, we jointly learn the model and its memory-sharing policy during pretraining. Under standard token-parallel training, each recursion processes all token positions in parallel, layer by layer, before the next recursion begins. At a given physical layer, recursion r can therefore access only KV histories produced at recursions s\leq r , since the corresponding states of later recursions have not yet been computed (Figure  2 a).
+
+ 
+ 
+ Figure 2 : Causal memory access and learned reuse. (a) Recursion r can read KV banks from recursions s\leq r . (b,c) Mean key-mixture weights with \lambda=0 and 0.04 , respectively. Rows denote readers and columns denote writers. Both models retain all four banks. 
+ 
+ 
+
+#### Learning cross-recursion memory reuse.
+
+ 
+ We train a looped Transformer from scratch, allowing each recursion to construct its own KV history, referred to as a memory bank. At a fixed physical layer and attention head, let \mathbf{k}_{j}^{(s)} and \mathbf{v}_{j}^{(s)} denote the key and value at source position j produced by recursion s . Each recursion r learns to combine the available banks:
+
+ 
+
+ 
+ | 
+ \widetilde{\mathbf{k}}_{j}^{(r)}=\sum_{s=1}^{r}\alpha_{r,s}^{K}\mathbf{k}_{j}^{(s)},\qquad\widetilde{\mathbf{v}}_{j}^{(r)}=\sum_{s=1}^{r}\alpha_{r,s}^{V}\mathbf{v}_{j}^{(s)}. | 
+ | 
+ (4) | 
+ 
+ 
+ The mixture weights \alpha_{r,s}^{K} and \alpha_{r,s}^{V} represent the contributions of bank s to recursion r . They are parameterized by learnable logits and normalized over causally available banks:
+
+ 
+
+ 
+ | 
+ \alpha_{r,s}^{X}=\frac{\exp(\theta_{r,s}^{X}/\tau)}{\sum_{t=1}^{r}\exp(\theta_{r,t}^{X}/\tau)},\qquad X\in\{K,V\}. | 
+ | 
+ (5) | 
+ 
+ 
+ We fix the softmax temperature to \tau=1 and initialize all logits to zero, yielding uniform weights over available banks. The weights are learned independently for each layer and head and shared across token positions. The mixed keys and values are used in a single causal attention operation.
+
+ 
+ 
+ 
+
+#### Simulating memory pressure.
+
+ 
+ Without a storage constraint, each recursion can freely retain and use its own KV bank, and the training objective provides no explicit incentive for memory reuse. To investigate which histories are preferentially retained under limited storage, we introduce a differentiable storage penalty. The underlying principle is that a bank shared by multiple readers needs to be stored only once.
+
+ 
+ 
+ Since mixture weights alone may be confounded by the magnitude of their associated representations, we first compute scale-adjusted usage coefficients:
+
+ 
+
+ 
+ | 
+ \rho_{r,s}^{X}=\frac{\alpha_{r,s}^{X}\operatorname{sg}(m_{s}^{X}+\epsilon)}{\sum_{t=1}^{r}\alpha_{r,t}^{X}\operatorname{sg}(m_{t}^{X}+\epsilon)+\epsilon}, | 
+ | 
+ (6) | 
+ 
+ 
+ where m_{s}^{X} is an exponential moving average of the RMS magnitude of bank s , \operatorname{sg}(\cdot) denotes the stop-gradient operator, and \epsilon is a small constant for numerical stability. These coefficients account for both mixture weights and representation magnitudes when estimating bank usage.
+
+ 
+ 
+ We then approximate the collective usage of bank s across all eligible readers through a soft union:
+
+ 
+
+ 
+ | 
+ u_{s}=1-\prod_{r=s}^{R}\bigl[(1-\rho_{r,s}^{K})(1-\rho_{r,s}^{V})\bigr]. | 
+ | 
+ (7) | 
+ 
+ 
+ This expression is a differentiable relaxation of the logical OR. In the binary case, a bank is needed if at least one reader uses its keys or values. Each factor (1-\rho_{r,s}^{K})(1-\rho_{r,s}^{V}) approaches one when reader r makes little use of either component. The product across eligible readers captures collective non-usage, so subtracting it from one gives a soft retention cost bounded by one, regardless of the number of readers.
+
+ 
+ 
+ Restoring the layer and head indices, we sum the retention costs over banks and average across layers and heads:
+
+ 
+
+ 
+ | 
+ \widehat{B}_{\mathrm{soft}}=\frac{1}{Ln_{h}}\sum_{\ell=1}^{L}\sum_{a=1}^{n_{h}}\sum_{s=1}^{R}u_{\ell,a,s}. | 
+ | 
+ (8) | 
+ 
+ 
+ Here, \widehat{B}_{\mathrm{soft}} measures the effective number of retained banks through a continuous proxy. We incorporate the normalized storage penalty into the training objective:
+
+ 
+
+ 
+ | 
+ \mathcal{L}=\mathcal{L}_{\mathrm{NTP}}+\lambda\frac{\widehat{B}_{\mathrm{soft}}-1}{R-1}, | 
+ | 
+ (9) | 
+ 
+ 
+ where \mathcal{L}_{\mathrm{NTP}} is the next-token prediction loss and \lambda controls the storage pressure. All KV banks remain physically stored during training, allowing the model to explore memory-sharing patterns without imposing a predetermined retention policy.
+
+ 
+ 
+ 
+
+#### Observations and implications.
+
+ 
+ We train two approximately 150M-parameter, four-recursion models on 10B tokens, with \lambda=0 and \lambda=0.04 , respectively. Without storage pressure, each recursion assigns the largest mean key-mixture weight to its own bank (Figure  2 b). Introducing the storage penalty reduces the effective bank count from 3.412 to 2.512 while maintaining comparable validation quality. The first-recursion bank receives substantially higher mixture weights, while intermediate-recursion banks retain considerable mixture weights (Figure  2 c). Appendix  A.2 reports the validation metrics.
+
+ 
+ 
+ We interpret these observations through the interplay between reuse opportunity and representation utility : earlier histories can serve more readers, while later histories may contain valuable information formed through additional computation. This motivates a finer-grained approach to memory reuse, in which a common component of historical KV representations is shared across recursions and compact stage-specific components preserve additional information.
+
+ 
+ 
+ 
+ 
+
+### 3.2  Token-Anchored Latent Attention
+
+ 
+
+#### Sharing across recursions.
+
+ 
+ The observations in Section  3.1 motivate an asymmetric allocation of KV capacity across recursions. We construct a relatively wide latent in the first recursion as a shared base, complemented by a compact stage latent at each recursion to capture information specific to its computation. Following the MLA formulation, we fix a source token and omit its position index. At physical layer \ell , the base and stage latents are
+
+ 
+
+ 
+ | 
+ \mathbf{b}_{\ell}=W_{\ell,B}^{DKV}\mathbf{h}_{\ell}^{(1)},\qquad\mathbf{s}_{\ell}^{(r)}=W_{\ell,S}^{DKV}\mathbf{h}_{\ell}^{(r)},\quad 1\leq r\leq R. | 
+ | 
+ (10) | 
+ 
+ 
+ Here, \mathbf{b}_{\ell}\in\mathbb{R}^{d_{B}} and \mathbf{s}_{\ell}^{(r)}\in\mathbb{R}^{d_{S}} are the base and stage latents, respectively, with d_{S} 
+
+ 
+ | 
+ \mathbf{k}_{\ell}^{C,(r)}=W_{\ell,B}^{UK}\mathbf{b}_{\ell}+W_{\ell,S}^{UK}\mathbf{s}_{\ell}^{(r)},\qquad\mathbf{v}_{\ell}^{C,(r)}=W_{\ell,B}^{UV}\mathbf{b}_{\ell}+W_{\ell,S}^{UV}\mathbf{s}_{\ell}^{(r)}. | 
+ | 
+ (11) | 
+ 
+ 
+ At a fixed physical layer, the decoded base keys and values remain identical across recursions, while each recursion adds its own stage contribution at every historical position. This allows the model to reuse a common representation while preserving compact, recursion-specific information throughout the full context.
+
+ 
+ 
+ 
+
+#### Sharing across physical layers.
+
+ 
+ Since the base is intended to encode information that remains useful across successive computations, we extend its sharing scope to multiple physical layers. To accommodate their different representational requirements, each layer retains its own key and value up-projections. We partition the L physical layers into L/G groups of G consecutive layers, where G divides L . Let \mathcal{G}_{g} denote the g -th group and \ell_{g} its first physical layer. A single base is constructed for each group during the first recursion:
+
+ 
+ 
+ 
+ | 
+ \displaystyle\mathbf{b}_{g} | 
+ \displaystyle=W_{g,B}^{DKV}\mathbf{h}_{\ell_{g}}^{(1)}, | 
+ | 
+ (12) | 
+
+ 
+ | 
+ \displaystyle\mathbf{k}_{B,\ell} | 
+ \displaystyle=W_{\ell,B}^{UK}\mathbf{b}_{g},\qquad\mathbf{v}_{B,\ell}=W_{\ell,B}^{UV}\mathbf{b}_{g},\quad\ell\in\mathcal{G}_{g}. | 
+ | 
+ 
+ 
+ Each base latent is thus shared across GR layer executions, with layer-specific decoding projections that are reused across recursions. The stage remains specific to each layer execution, as in Equations ( 10 )–( 11 ).
+
+ 
+ 
+ To examine how broadly a base can be shared, we vary the sharing span G\in\{1,2,4,6,12\} in a twelve-layer, four-recursion model, keeping the base and stage widths and training-token budget fixed. Interestingly, increasing the sharing span consistently improves validation quality across the tested configurations while reducing persistent KV storage. Extending the sharing span from one physical layer to the entire stack reduces validation NLL from 2.982 to 2.941 and persistent KV storage by approximately 44% (Figure  3 ). These results motivate full-stack sharing ( G=L ), where a single base is constructed directly from the initial token representation, before any contextual attention. Appendix  A.3 reports the detailed resource and quality measurements.
+
+ 
+ 
+ Figure 3 : Effect of base-sharing span ( L=12 , R=4 , base/stage widths 448/112). (a) Validation NLL. (b) Whole-model persistent BF16 KV storage per token, decomposed into base, stage, and positional states. 
+ 
+ 
+ 
+
+#### Token-anchored latent attention.
+
+ 
+ With full-stack sharing, the base provides a stable, token-specific representation throughout the network, complemented by a compact stage derived from the current hidden state at each layer execution. We refer to this architecture as Token-Anchored Latent Attention (TALA). Let \mathbf{h}^{(0)} denote the initial representation of the source token. The base and stage latents are
+
+ 
+
+ 
+ | 
+ {\color[rgb]{0.6055,0.3672,0.207}\mathbf{b}}=W_{B}^{DKV}\mathbf{h}^{(0)},\qquad{\color[rgb]{0.2148,0.418,0.5781}\mathbf{s}_{\ell}^{(r)}}=W_{\ell,S}^{DKV}\mathbf{h}_{\ell}^{(r)},\quad 1\leq r\leq R, | 
+ | 
+ (13) | 
+ 
+ 
+ and the corresponding content keys and values are
+
+ 
+
+ 
+ | 
+ \mathbf{k}_{\ell}^{C,(r)}=\underbrace{W_{\ell,B}^{UK}{\color[rgb]{0.6055,0.3672,0.207}\mathbf{b}}}_{\text{shared base}}+\underbrace{W_{\ell,S}^{UK}{\color[rgb]{0.2148,0.418,0.5781}\mathbf{s}_{\ell}^{(r)}}}_{\text{current stage}},\qquad\mathbf{v}_{\ell}^{C,(r)}=\underbrace{W_{\ell,B}^{UV}{\color[rgb]{0.6055,0.3672,0.207}\mathbf{b}}}_{\text{shared base}}+\underbrace{W_{\ell,S}^{UV}{\color[rgb]{0.2148,0.418,0.5781}\mathbf{s}_{\ell}^{(r)}}}_{\text{current stage}}. | 
+ | 
+ (14) | 
+ 
+ 
+ The base is derived from the existing token representation without introducing an additional learned token table. The base down-projection is global, while each physical layer has its own base up-projections and stage down/up-projections. All projection parameters are shared across recursions. Consequently, different physical layers can extract distinct features from the same base, while the decoded base keys and values at a fixed physical layer remain unchanged across recursions. Equations ( 13 )–( 14 ) define a shared KV representation that can be combined with different memory-retention policies.
+
+ 
+ 
+ 
+
+#### Full-history memory.
+
+ 
+ Our default architecture retains the stage latents of every layer execution. Each reader combines the shared base with its own stage at each historical position before a single causal softmax (Figure  1 ). Previous stages are not accumulated. Unless otherwise specified, we use d_{B}=4d_{S} . Let T be the context length, \eta the number of bytes per stored scalar, and d_{p} the width of the positional state shared across recursions at each physical layer. The persistent KV storage under grouped and full-stack sharing is
+
+ 
+
+ 
+ | 
+ M_{G}(T)=\eta T\left(\frac{L}{G}d_{B}+LRd_{S}+Ld_{p}\right),\qquad M_{\mathrm{all}}(T)=\eta T\left(d_{B}+LRd_{S}+Ld_{p}\right). | 
+ | 
+ (15) | 
+ 
+ 
+ Full-stack sharing amortizes the base storage over all LR layer executions, permitting a relatively wide base at a small amortized cache cost. The stage storage remains proportional to the number of layer executions. These expressions account for logical persistent cache storage, excluding reconstructed content tensors and temporary computation buffers.
+
+ 
+ 
+ 
+
+#### Global–local memory.
+
+ 
+ The additive KV representation also permits more aggressive memory retention. We retain the full-history stage latents of the first recursion and restrict subsequent recursions to their own local windows of decoded keys and values. Each later recursion jointly attends to the first-recursion global history and its current local window through a single softmax. Recent token positions may appear in both sets as distinct attention candidates. This variant, TALA+SWA, follows the memory-access pattern of LPT-MLA+SWA while using token-anchored KV representations. In our main comparison, we use a 64-token local window. Appendix  A provides the corresponding cache accounting.
+
+ 
+ 
+ 
+ 
+
+### 3.3  Reader-Specific Retrieval and Contextual Refinement
+
+ 
+ Although the base latent is shared across the entire network, different physical layers can extract distinct features through their own decoding projections, and queries evolve across recursions. The stage further refines both the retrieval of historical tokens and the content recovered from them. We illustrate these two roles in the full-history architecture.
+
+ 
+ 
+
+#### Stage keys refine retrieval.
+
+ 
+ Consider a fixed physical layer, recursion, attention head, and query at position i . Let p_{B}(j) denote the attention distribution obtained using only the base keys and positional scores. With the query, positional scores, and causal mask fixed, adding the stage key introduces a score correction
+
+ 
+
+ 
+ | 
+ \delta_{j}=\frac{(\mathbf{q}_{i}^{C})^{\top}\Delta\mathbf{k}_{j}}{\sqrt{d_{a}}}, | 
+ | 
+ 
+ 
+ where \Delta\mathbf{k}_{j} is the decoded stage key for the corresponding head and d_{a} is the attention-score scaling dimension. The resulting attention distribution is
+
+ 
+
+ 
+ | 
+ p_{F}(j)=\frac{p_{B}(j)\exp(\delta_{j})}{\mathbb{E}_{t\sim p_{B}}[\exp(\delta_{t})]}. | 
+ | 
+ (16) | 
+ 
+ 
+ The stage key thus performs a query-dependent exponential reweighting of the base retrieval distribution. By modifying the relative attention scores of historical tokens, each stage can adapt retrieval to its current computation while reusing the matching features provided by the base.
+
+ 
+ 
+ 
+
+#### Stage values refine retrieved content.
+
+ 
+ Let A_{B} and A_{F} denote the base-only and full attention weight matrices under the same queries, positional scores, and causal mask. Given the decoded base values V_{B} and stage values \Delta V , the corresponding attention outputs before the output projection are O_{B}=A_{B}V_{B} and O_{F}=A_{F}(V_{B}+\Delta V) . Their difference can be decomposed as
+
+ 
+
+ 
+ | 
+ O_{F}-O_{B}=\underbrace{(A_{F}-A_{B})V_{B}}_{\text{retrieval refinement}}+\underbrace{A_{F}\Delta V}_{\text{content refinement}}. | 
+ | 
+ (17) | 
+ 
+ 
+ The first term captures how stage keys change the retrieval of base values, while the second captures the additional content supplied by stage values under the resulting attention distribution.
+
+ 
+ 
+ These properties suggest a functional specialization in which the shared base supports reusable token-specific matching and content, while compact stages adapt retrieval and retrieved content to successive computations. Section  4.5 examines whether this specialization emerges in trained models.
+
+ 
+ 
+ 
+ 
+ 
+
+## 4  Experiments
+
+ 
+
+### 4.1  Experimental Setup
+
+ 
+
+#### Training settings.
+
+ 
+ We pretrain decoder-only Transformers on FineWeb-Edu  ( Penedo et al., 2024 ) with a context length of 4,096, using AdamW  ( Loshchilov & Hutter, 2019 ) and a warmup–stable–decay (WSD) learning rate schedule  ( Hu et al., 2024 ) . Unless otherwise specified, looped models use four recursions, adopt update normalization  ( Monea et al., 2026 ) , and compute the next-token prediction loss only at the final recursion.
+
+ 
+ 
+ For compute-optimal scaling, we vary physical depth and training duration across four compute budgets: 3\times 10^{18} , 10^{19} , 3\times 10^{19} , and 10^{20} FLOPs. In a separate fixed-depth comparison, we train models with approximately 450M parameters and four recursions on 20B tokens. Experiments on sharing span, recursion depth, and KV compression use approximately 150M-parameter models trained on 3B tokens. We also train non-loop Transformers on 10B tokens. Detailed training configurations are provided in Appendices  B and  C .
+
+ 
+ 
+ 
+
+#### Baselines.
+
+ 
+ Our primary scaling comparison consists of four full-history architectures: vanilla-LT, which uses standard multi-head attention (MHA) and maintains independent KV histories at every layer execution; LT-MLA, which independently caches an MLA latent at every layer execution; LPT-MLA, which shares the first-recursion latent of each physical layer across subsequent recursions, following the early-memory sharing principle of LPT  ( Monea et al., 2026 ) ; and TALA, which shares a global base complemented by compact stage-specific latents. The three latent attention architectures target approximately 12-fold compression relative to dense content KV at each matched physical depth. We additionally compare LT-MLA (wide), which uses four times the cache capacity of LT-MLA at the same physical depth.
+
+ 
+ 
+ To examine compatibility with global–local memory sharing, we include LPT-MLA+SWA, which combines the first-recursion MLA history with a 64-token sliding window of full keys and values at each subsequent recursion through a joint softmax. This baseline adapts the global–local memory organization used in LPT and GLM-5.4  ( Monea et al., 2026 ; Z.ai, 2026 ) to dense attention with MLA. TALA+SWA adopts the same memory-access policy with our token-anchored KV representations.
+
+ 
+ 
+ 
+
+#### Evaluation.
+
+ 
+ We measure language modeling quality using validation negative log-likelihood (NLL). We evaluate zero-shot performance using the LM Evaluation Harness  ( Gao et al., 2024 ; Biderman et al., 2024 ) on nine language benchmarks: LAMBADA OpenAI and Standard  ( Paperno et al., 2016 ) , HellaSwag  ( Zellers et al., 2019 ) , PIQA  ( Bisk et al., 2020 ) , WinoGrande  ( Sakaguchi et al., 2020 ) , ARC-Easy and ARC-Challenge  ( Clark et al., 2018 ) , SciQ  ( Welbl et al., 2017 ) , and MMLU-continuation  ( Hendrycks et al., 2021 ) . We further evaluate six needle-in-a-haystack (NIAH) tasks from RULER  ( Hsieh et al., 2024 ) at a context length of 4,096: three single-needle variants (S1, S2, S3), multi-key retrieval (MK1), multi-value retrieval (MV), and multi-query retrieval (MQ). We report the unweighted average within each benchmark group.
+
+ 
+ 
+ 
+
+#### Resource accounting.
+
+ 
+ We report total training FLOPs and persistent BF16 KV storage. KV compression is measured relative to the corresponding dense-attention baseline at a context length of 4,096. Appendix  A provides detailed resource accounting.
+
+ 
+ 
+ 
+ 
+
+### 4.2  Main Results
+
+ 
+
+#### Compute-optimal scaling.
+
+ 
+ We investigate the compute efficiency of four full-history architectures: vanilla-LT, LT-MLA, LPT-MLA, and TALA. At each compute budget, we vary the model size and number of training tokens, using six model sizes at each of the first three budgets and five at the largest budget, yielding a total of 92 model–data allocations. The three latent attention architectures target approximately 12-fold KV compression relative to vanilla-LT at each matched physical depth.
+
+ 
+ 
+ Following the parametric scaling approach of Hoffmann et al. (2022) and recent work on recurrent-model scaling  ( He et al., 2026b ; Wang et al., 2026 ) , we fit a separate loss surface for each architecture:
+
+ 
+
+ 
+ | 
+ \widehat{\mathcal{L}}(F,D)=E+A\left(\frac{F}{10^{9}}\right)^{-\alpha}+K\left(\frac{D}{10^{10}}\right)^{-\beta},\qquad C=FD. | 
+ | 
+ (18) | 
+ 
+ 
+ 
+ 
+ Here, F denotes training FLOPs per token, D denotes the number of training tokens, and C is the total training compute. We fit the five parameters using Huber loss on log-NLL residuals with a threshold of 10^{-3} , employing bounded nonlinear least squares with 48 initializations. For a given compute budget C , we minimize the fitted loss subject to FD=C to obtain the compute-optimal frontier. Appendix  B.2 provides the detailed configurations and fitting procedure.
+
+ 
+ 
+ 
+
+#### Scaling results.
+
+ 
+ TALA achieves the lowest observed validation NLL at all four compute budgets. Its advantage holds across all 23 matched budget–depth configurations against each of the three baselines. As shown in Figure  4 , the fitted compute-optimal frontier of TALA remains below those of all three baselines, with no predicted crossover as training compute increases. At a validation NLL of 2.65, the fitted frontiers estimate training-compute savings of 57.2%, 23.7%, and 32.2% relative to vanilla-LT, LT-MLA, and LPT-MLA, respectively.
+
+ 
+ 
+ Table 1 : Checkpoints selected by validation NLL at each compute budget. L is physical depth and Params is in millions. L-O/L-S denote LAMBADA OpenAI/Standard, HS HellaSwag, WG WinoGrande, and A-E/A-C ARC-Easy/Challenge. MMLU uses continuation scoring. Avg. and NIAH are the unweighted means (%) of nine language benchmarks and six 4K RULER retrieval tasks. Bold marks the best unrounded value per budget. \dagger At the two largest budgets, LPT-MLA scores come from separate evaluation runs with unverified sample equivalence to TALA. 
+ 
+ 
+ 
+ Model | 
+ L | 
+ Params | 
+ NLL \downarrow | 
+ 
+ 
+ L-O 
+ | 
+ 
+ 
+ L-S 
+ | 
+ 
+ 
+ HS 
+ | 
+ 
+ 
+ PIQA 
+ | 
+ 
+ 
+ WG 
+ | 
+ 
+ 
+ A-E 
+ | 
+ 
+ 
+ A-C 
+ | 
+ 
+ 
+ SciQ 
+ | 
+ 
+ 
+ MMLU 
+ | 
+ 
+ 
+ Avg. \scriptstyle\uparrow 
+ | 
+ 
+ 
+ NIAH \scriptstyle\uparrow 
+ | 
+
+ 
+ 3\times 10^{18} FLOPs | 
+
+ 
+ vanilla-LT | 
+ 8 | 
+ 60 | 
+ 3.394 | 
+ 
+ 
+ 17.48 
+ | 
+ 
+ 
+ 14.21 
+ | 
+ 
+ 
+ 27.77 
+ | 
+ 
+ 
+ 58.98 
+ | 
+ 
+ 
+ 50.28 
+ | 
+ 
+ 
+ 41.62 
+ | 
+ 
+ 
+ 23.63 
+ | 
+ 
+ 
+ 61.90 
+ | 
+ 
+ 
+ 24.93 
+ | 
+ 
+ 
+ 35.65 
+ | 
+ 
+ 
+ 23.37 
+ | 
+
+ 
+ LT-MLA | 
+ 8 | 
+ 57 | 
+ 3.324 | 
+ 
+ 
+ 17.66 
+ | 
+ 
+ 
+ 15.20 
+ | 
+ 
+ 
+ 28.62 
+ | 
+ 
+ 
+ 58.38 
+ | 
+ 
+ 
+ 51.78 
+ | 
+ 
+ 
+ 42.68 
+ | 
+ 
+ 
+ 25.00 
+ | 
+ 
+ 
+ 61.50 
+ | 
+ 
+ 
+ 25.45 
+ | 
+ 
+ 
+ 36.25 
+ | 
+ 
+ 
+ 5.06 
+ | 
+
+ 
+ LPT-MLA | 
+ 8 | 
+ 60 | 
+ 3.257 | 
+ 
+ 
+ 20.69 
+ | 
+ 
+ 
+ 15.89 
+ | 
+ 
+ 
+ 29.30 
+ | 
+ 
+ 
+ 59.58 
+ | 
+ 
+ 
+ 50.99 
+ | 
+ 
+ 
+ 45.37 
+ | 
+ 
+ 
+ 24.83 
+ | 
+ 
+ 
+ 67.10 
+ | 
+ 
+ 
+ 25.77 
+ | 
+ 
+ 
+ 37.72 
+ | 
+ 
+ 
+ 24.38 
+ | 
+
+ 
+ TALA | 
+ 10 | 
+ 98 | 
+ 3.210 | 
+ 
+ 
+ 24.14 
+ | 
+ 
+ 
+ 19.66 
+ | 
+ 
+ 
+ 29.41 
+ | 
+ 
+ 
+ 58.27 
+ | 
+ 
+ 
+ 53.75 
+ | 
+ 
+ 
+ 44.40 
+ | 
+ 
+ 
+ 25.00 
+ | 
+ 
+ 
+ 69.30 
+ | 
+ 
+ 
+ 25.76 
+ | 
+ 
+ 
+ 38.85 
+ | 
+ 
+ 
+ 34.26 
+ | 
+
+ 
+ 10^{19} FLOPs | 
+
+ 
+ vanilla-LT | 
+ 10 | 
+ 100 | 
+ 3.085 | 
+ 
+ 
+ 24.68 
+ | 
+ 
+ 
+ 19.19 
+ | 
+ 
+ 
+ 31.26 
+ | 
+ 
+ 
+ 60.94 
+ | 
+ 
+ 
+ 50.04 
+ | 
+ 
+ 
+ 44.95 
+ | 
+ 
+ 
+ 25.85 
+ | 
+ 
+ 
+ 66.90 
+ | 
+ 
+ 
+ 25.84 
+ | 
+ 
+ 
+ 38.85 
+ | 
+ 
+ 
+ 40.52 
+ | 
+
+ 
+ LT-MLA | 
+ 12 | 
+ 144 | 
+ 3.014 | 
+ 
+ 
+ 25.83 
+ | 
+ 
+ 
+ 19.25 
+ | 
+ 
+ 
+ 32.17 
+ | 
+ 
+ 
+ 61.92 
+ | 
+ 
+ 
+ 50.28 
+ | 
+ 
+ 
+ 47.52 
+ | 
+ 
+ 
+ 25.17 
+ | 
+ 
+ 
+ 67.70 
+ | 
+ 
+ 
+ 26.31 
+ | 
+ 
+ 
+ 39.57 
+ | 
+ 
+ 
+ 55.23 
+ | 
+
+ 
+ LPT-MLA | 
+ 10 | 
+ 99 | 
+ 3.016 | 
+ 
+ 
+ 25.98 
+ | 
+ 
+ 
+ 19.54 
+ | 
+ 
+ 
+ 31.86 
+ | 
+ 
+ 
+ 62.19 
+ | 
+ 
+ 
+ 52.09 
+ | 
+ 
+ 
+ 46.84 
+ | 
+ 
+ 
+ 25.09 
+ | 
+ 
+ 
+ 70.00 
+ | 
+ 
+ 
+ 26.21 
+ | 
+ 
+ 
+ 39.98 
+ | 
+ 
+ 
+ 37.68 
+ | 
+
+ 
+ TALA | 
+ 12 | 
+ 153 | 
+ 2.946 | 
+ 
+ 
+ 28.74 
+ | 
+ 
+ 
+ 22.74 
+ | 
+ 
+ 
+ 34.00 
+ | 
+ 
+ 
+ 63.55 
+ | 
+ 
+ 
+ 49.88 
+ | 
+ 
+ 
+ 46.97 
+ | 
+ 
+ 
+ 25.94 
+ | 
+ 
+ 
+ 70.70 
+ | 
+ 
+ 
+ 26.78 
+ | 
+ 
+ 
+ 41.03 
+ | 
+ 
+ 
+ 52.51 
+ | 
+
+ 
+ 3\times 10^{19} FLOPs | 
+
+ 
+ vanilla-LT | 
+ 14 | 
+ 231 | 
+ 2.886 | 
+ 
+ 
+ 27.36 
+ | 
+ 
+ 
+ 23.29 
+ | 
+ 
+ 
+ 35.54 
+ | 
+ 
+ 
+ 64.64 
+ | 
+ 
+ 
+ 50.51 
+ | 
+ 
+ 
+ 48.48 
+ | 
+ 
+ 
+ 26.11 
+ | 
+ 
+ 
+ 74.50 
+ | 
+ 
+ 
+ 26.92 
+ | 
+ 
+ 
+ 41.93 
+ | 
+ 
+ 
+ 50.13 
+ | 
+
+ 
+ LT-MLA | 
+ 14 | 
+ 213 | 
+ 2.814 | 
+ 
+ 
+ 30.74 
+ | 
+ 
+ 
+ 24.67 
+ | 
+ 
+ 
+ 37.87 
+ | 
+ 
+ 
+ 65.72 
+ | 
+ 
+ 
+ 52.72 
+ | 
+ 
+ 
+ 51.68 
+ | 
+ 
+ 
+ 28.24 
+ | 
+ 
+ 
+ 74.00 
+ | 
+ 
+ 
+ 27.55 
+ | 
+ 
+ 
+ 43.69 
+ | 
+ 
+ 
+ 59.92 
+ | 
+
+ 
+ LPT-MLA † | 
+ 14 | 
+ 230 | 
+ 2.822 | 
+ 
+ 
+ 31.96 
+ | 
+ 
+ 
+ 23.97 
+ | 
+ 
+ 
+ 36.82 
+ | 
+ 
+ 
+ 64.53 
+ | 
+ 
+ 
+ 51.14 
+ | 
+ 
+ 
+ 49.79 
+ | 
+ 
+ 
+ 27.73 
+ | 
+ 
+ 
+ 72.50 
+ | 
+ 
+ 
+ 27.35 
+ | 
+ 
+ 
+ 42.87 
+ | 
+ 
+ 
+ 53.73 
+ | 
+
+ 
+ TALA | 
+ 14 | 
+ 228 | 
+ 2.760 | 
+ 
+ 
+ 33.28 
+ | 
+ 
+ 
+ 27.60 
+ | 
+ 
+ 
+ 39.48 
+ | 
+ 
+ 
+ 66.16 
+ | 
+ 
+ 
+ 51.38 
+ | 
+ 
+ 
+ 51.26 
+ | 
+ 
+ 
+ 26.54 
+ | 
+ 
+ 
+ 75.90 
+ | 
+ 
+ 
+ 27.96 
+ | 
+ 
+ 
+ 44.40 
+ | 
+ 
+ 
+ 63.36 
+ | 
+
+ 
+ 10^{20} FLOPs | 
+
+ 
+ vanilla-LT | 
+ 20 | 
+ 606 | 
+ 2.674 | 
+ 
+ 
+ 35.69 
+ | 
+ 
+ 
+ 29.44 
+ | 
+ 
+ 
+ 42.66 
+ | 
+ 
+ 
+ 66.59 
+ | 
+ 
+ 
+ 51.70 
+ | 
+ 
+ 
+ 54.12 
+ | 
+ 
+ 
+ 28.07 
+ | 
+ 
+ 
+ 76.60 
+ | 
+ 
+ 
+ 28.74 
+ | 
+ 
+ 
+ 45.96 
+ | 
+ 
+ 
+ 48.18 
+ | 
+
+ 
+ LT-MLA | 
+ 20 | 
+ 554 | 
+ 2.624 | 
+ 
+ 
+ 37.51 
+ | 
+ 
+ 
+ 31.15 
+ | 
+ 
+ 
+ 45.41 
+ | 
+ 
+ 
+ 68.34 
+ | 
+ 
+ 
+ 53.28 
+ | 
+ 
+ 
+ 55.30 
+ | 
+ 
+ 
+ 30.38 
+ | 
+ 
+ 
+ 79.30 
+ | 
+ 
+ 
+ 28.95 
+ | 
+ 
+ 
+ 47.73 
+ | 
+ 
+ 
+ 65.25 
+ | 
+
+ 
+ LPT-MLA † | 
+ 20 | 
+ 604 | 
+ 2.632 | 
+ 
+ 
+ 37.09 
+ | 
+ 
+ 
+ 28.35 
+ | 
+ 
+ 
+ 44.14 
+ | 
+ 
+ 
+ 67.63 
+ | 
+ 
+ 
+ 51.93 
+ | 
+ 
+ 
+ 54.67 
+ | 
+ 
+ 
+ 28.84 
+ | 
+ 
+ 
+ 77.30 
+ | 
+ 
+ 
+ 29.20 
+ | 
+ 
+ 
+ 46.57 
+ | 
+ 
+ 
+ 68.14 
+ | 
+
+ 
+ TALA | 
+ 20 | 
+ 598 | 
+ 2.591 | 
+ 
+ 
+ 39.30 
+ | 
+ 
+ 
+ 32.52 
+ | 
+ 
+ 
+ 47.19 
+ | 
+ 
+ 
+ 68.28 
+ | 
+ 
+ 
+ 55.17 
+ | 
+ 
+ 
+ 55.72 
+ | 
+ 
+ 
+ 30.03 
+ | 
+ 
+ 
+ 80.40 
+ | 
+ 
+ 
+ 29.80 
+ | 
+ 
+ 
+ 48.71 
+ | 
+ 
+ 
+ 74.81 
+ | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Figure 4 : Compute-optimal scaling. Solid and dashed curves denote fitted optima within and beyond the observed allocation hull, respectively. The inset compares estimated compute requirements at NLL 2.65, including the extrapolated vanilla-LT estimate (dashed arrow). 
+ 
+ 
+ 
+ For each architecture and compute budget, we evaluate the checkpoint with the lowest validation NLL on the downstream benchmarks. As shown in Table  1 , TALA achieves the highest average score on the nine language benchmarks at all four budgets and the highest NIAH score at three of them. Relative to vanilla-LT, LT-MLA, and LPT-MLA, the gains in average language-benchmark scores range from 2.18 to 3.21, 0.71 to 2.60, and 1.06 to 2.14 percentage points, respectively. At the largest compute budget, TALA achieves a mean NIAH score of 74.81%, exceeding the three reported baseline means by 26.63, 9.56, and 6.67 percentage points, respectively. These results demonstrate that the improvements in validation NLL also translate into stronger downstream performance.
+
+ 
+ 
+ 
+
+#### Fixed-depth pretraining.
+
+ 
+ We further compare the architectures at a fixed physical and recurrent depth, using approximately 450M-parameter models trained on 20B tokens (Table  2 ). Compared with vanilla-LT, TALA achieves approximately 12\times KV cache compression and uses 28.4% fewer training FLOPs, while reducing validation NLL by 0.027 and improving the mean language-benchmark and NIAH scores by 1.20 and 6.93 points, respectively. Among the five full-history architectures, TALA achieves the lowest validation NLL and the highest average scores on both benchmark groups. At nearly identical KV capacity, TALA improves both averages over LT-MLA by 1.94 and 5.88 points, respectively. It also outperforms LT-MLA (wide) while using approximately one quarter of its KV cache, improving the mean NIAH score from 63.63% to 80.74%.
+
+ 
+ 
+ 
+ 
+ 
+ 
+ Table 2 : Fixed-depth pretraining of approximately 450M-parameter looped Transformers ( L=18 , R=4 , 20B tokens). KV comp. is persistent BF16 KV compression relative to vanilla-LT at 4K, including positional states. Task abbreviations follow Table  1 . Bold and underlining mark the best and second-best quality values within each group, respectively, where applicable. 
+ 
+ 
+ 
+ Model | 
+ FLOPs | 
+ KV comp. | 
+ NLL \downarrow | 
+ 
+ 
+ L-O 
+ | 
+ 
+ 
+ L-S 
+ | 
+ 
+ 
+ HS 
+ | 
+ 
+ 
+ PIQA 
+ | 
+ 
+ 
+ WG 
+ | 
+ 
+ 
+ A-E 
+ | 
+ 
+ 
+ A-C 
+ | 
+ 
+ 
+ SciQ 
+ | 
+ 
+ 
+ MMLU 
+ | 
+ 
+ 
+ Avg. \scriptstyle\uparrow 
+ | 
+ 
+ 
+ NIAH \scriptstyle\uparrow 
+ | 
+
+ 
+ Without local window | 
+
+ 
+ vanilla-LT | 
+ 2.98{\times}10^{20} | 
+ 1.00\times | 
+ 2.538 | 
+ 
+ 
+ 40.42 
+ | 
+ 
+ 
+ 32.66 
+ | 
+ 
+ 
+ 49.12 
+ | 
+ 
+ 
+ 70.02 
+ | 
+ 
+ 
+ 56.04 
+ | 
+ 
+ 
+ 57.66 
+ | 
+ 
+ 
+ 33.11 
+ | 
+ 
+ 
+ 82.10 
+ | 
+ 
+ 
+ 29.82 
+ | 
+ 
+ 
+ 50.11 
+ | 
+ 
+ 
+ 73.81 
+ | 
+
+ 
+ LT-MLA | 
+ 1.99{\times}10^{20} | 
+ 12.04\times | 
+ 2.552 | 
+ 
+ 
+ 39.57 
+ | 
+ 
+ 
+ 32.99 
+ | 
+ 
+ 
+ 48.50 
+ | 
+ 
+ 
+ 69.04 
+ | 
+ 
+ 
+ 55.25 
+ | 
+ 
+ 
+ 56.48 
+ | 
+ 
+ 
+ 30.20 
+ | 
+ 
+ 
+ 81.80 
+ | 
+ 
+ 
+ 30.52 
+ | 
+ 
+ 
+ 49.37 
+ | 
+ 
+ 
+ 74.87 
+ | 
+
+ 
+ LT-MLA (wide) | 
+ 2.16{\times}10^{20} | 
+ 3.01\times | 
+ 2.541 | 
+ 
+ 
+ 38.83 
+ | 
+ 
+ 
+ 31.83 
+ | 
+ 
+ 
+ 49.03 
+ | 
+ 
+ 
+ 69.21 
+ | 
+ 
+ 
+ 57.85 
+ | 
+ 
+ 
+ 59.47 
+ | 
+ 
+ 
+ 31.57 
+ | 
+ 
+ 
+ 81.10 
+ | 
+ 
+ 
+ 30.47 
+ | 
+ 
+ 
+ 49.93 
+ | 
+ 
+ 
+ 63.63 
+ | 
+
+ 
+ LPT-MLA | 
+ 2.11{\times}10^{20} | 
+ 12.04\times | 
+ 2.552 | 
+ 
+ 
+ 40.54 
+ | 
+ 
+ 
+ 31.96 
+ | 
+ 
+ 
+ 48.10 
+ | 
+ 
+ 
+ 68.77 
+ | 
+ 
+ 
+ 54.38 
+ | 
+ 
+ 
+ 57.95 
+ | 
+ 
+ 
+ 31.91 
+ | 
+ 
+ 
+ 79.70 
+ | 
+ 
+ 
+ 30.35 
+ | 
+ 
+ 
+ 49.30 
+ | 
+ 
+ 
+ 70.18 
+ | 
+
+ 
+ TALA | 
+ 2.14{\times}10^{20} | 
+ 11.93\times | 
+ 2.511 | 
+ 
+ 
+ 41.74 
+ | 
+ 
+ 
+ 34.87 
+ | 
+ 
+ 
+ 50.48 
+ | 
+ 
+ 
+ 68.66 
+ | 
+ 
+ 
+ 57.14 
+ | 
+ 
+ 
+ 60.44 
+ | 
+ 
+ 
+ 34.30 
+ | 
+ 
+ 
+ 83.70 
+ | 
+ 
+ 
+ 30.49 
+ | 
+ 
+ 
+ 51.31 
+ | 
+ 
+ 
+ 80.74 
+ | 
+
+ 
+ With local window (64 tokens) | 
+
+ 
+ LPT-MLA+SWA | 
+ 2.24{\times}10^{20} | 
+ 11.96\times | 
+ 2.524 | 
+ 
+ 
+ 41.43 
+ | 
+ 
+ 
+ 35.44 
+ | 
+ 
+ 
+ 50.66 
+ | 
+ 
+ 
+ 69.75 
+ | 
+ 
+ 
+ 55.80 
+ | 
+ 
+ 
+ 61.62 
+ | 
+ 
+ 
+ 34.56 
+ | 
+ 
+ 
+ 82.80 
+ | 
+ 
+ 
+ 30.73 
+ | 
+ 
+ 
+ 51.42 
+ | 
+ 
+ 
+ 54.25 
+ | 
+
+ 
+ TALA+SWA | 
+ 2.19{\times}10^{20} | 
+ 19.51\times | 
+ 2.505 | 
+ 
+ 
+ 42.32 
+ | 
+ 
+ 
+ 34.76 
+ | 
+ 
+ 
+ 51.38 
+ | 
+ 
+ 
+ 70.29 
+ | 
+ 
+ 
+ 57.06 
+ | 
+ 
+ 
+ 61.53 
+ | 
+ 
+ 
+ 34.39 
+ | 
+ 
+ 
+ 84.30 
+ | 
+ 
+ 
+ 31.16 
+ | 
+ 
+ 
+ 51.91 
+ | 
+ 
+ 
+ 78.01 
+ | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+
+#### Training dynamics.
+
+ 
+ Figure  5 compares the training trajectories of the four architectures at fixed depth.
+TALA achieves lower training NLL than the baselines across the later stages of training at matched training compute. At a matched smoothed training NLL within the shared stable phase, TALA achieves 1.92\times the training compute efficiency of vanilla-LT. These training trajectories complement our compute-optimal scaling results and further demonstrate the computational efficiency of token-anchored latent attention.
+
+ 
+ 
+ 
+ 
+
+#### Compatibility with global–local memory sharing.
+
+ 
+ TALA can also be combined with first-recursion history sharing and sliding-window attention. Under the same global–local memory-access policy, TALA+SWA achieves lower validation NLL and improves both downstream averages compared with LPT-MLA+SWA. In particular, it increases the NIAH score from 54.25% to 78.01%, while reducing KV storage by 38.7% and training FLOPs by 2.3% (Table  2 ).
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Figure 5 : Training trajectories of looped Transformers ( L=18 , R=4 , 20B tokens). Final-recursion training NLL is exponentially smoothed ( \beta=0.98 per logged observation). Solid and dashed segments denote the stable and decay phases. Horizontal and vertical arrows compare TALA with vanilla-LT at matched NLL and matched FLOPs , respectively, within their shared stable phase. 
+ 
+ 
+ 
+ 
+ 
+ 
+
+### 4.3  Scaling Recursion and KV Compression
+
+ 
+
+#### Increasing recursion depth.
+
+ 
+ We investigate the effect of recursion depth by comparing TALA and LT-MLA with two, four, and eight recursions, keeping both architectures at approximately 12-fold KV compression relative to the corresponding dense model and nearly matching their KV capacities at each depth. Both architectures benefit from additional recursions, while TALA consistently achieves lower validation NLL across all three settings. Its advantage remains substantial and is slightly larger at eight recursions than at two (Figure  6 a). Notably, TALA with only two recursions achieves a lower validation NLL than LT-MLA with eight recursions (2.985 vs. 3.012), using approximately 71% less training compute and one quarter of the KV cache at the same training-token budget.
+
+ 
+ 
+ Figure 6 : Recursion depth and KV compression. (a) Validation NLL by recursion depth (truncated y-axis). (b) Validation NLL versus KV storage. (c) Paired NLL differences with 95% bootstrap intervals. 
+ 
+ 
+ Table 3 : KV compression in non-loop Transformers trained on 10B tokens. Standard models use approximately 450M parameters. GQA-3 and GQA-6 use three and six KV heads, respectively. MLA matches the KV capacity of TALA, while MLA (wide) uses four times this capacity. CLA-2 and CLLA-2 share KV representations and KV latents across pairs of layers, respectively. YOCO-SWA uses sliding-window attention. MemAtten and MHA+KV tables use 1.47B and 2.54B parameters, respectively. KV comp. denotes persistent BF16 KV compression relative to MHA at 4K. Task abbreviations follow Table  1 . Bold and underlining mark the best and second-best quality values within each group, respectively. 
+ 
+ 
+ 
+ Model | 
+ FLOPs | 
+ KV comp. | 
+ NLL \downarrow | 
+ 
+ 
+ L-O 
+ | 
+ 
+ 
+ L-S 
+ | 
+ 
+ 
+ HS 
+ | 
+ 
+ 
+ PIQA 
+ | 
+ 
+ 
+ WG 
+ | 
+ 
+ 
+ A-E 
+ | 
+ 
+ 
+ A-C 
+ | 
+ 
+ 
+ SciQ 
+ | 
+ 
+ 
+ MMLU 
+ | 
+ 
+ 
+ Avg. \scriptstyle\uparrow 
+ | 
+ 
+ 
+ NIAH \scriptstyle\uparrow 
+ | 
+
+ 
+ Standard attention | 
+
+ 
+ MHA | 
+ 2.98{\times}10^{19} | 
+ 1.00\times | 
+ 2.672 | 
+ 
+ 
+ 33.63 
+ | 
+ 
+ 
+ 26.63 
+ | 
+ 
+ 
+ 41.82 
+ | 
+ 
+ 
+ 67.19 
+ | 
+ 
+ 
+ 52.49 
+ | 
+ 
+ 
+ 53.83 
+ | 
+ 
+ 
+ 28.33 
+ | 
+ 
+ 
+ 74.30 
+ | 
+ 
+ 
+ 29.15 
+ | 
+ 
+ 
+ 45.26 
+ | 
+ 
+ 
+ 58.97 
+ | 
+
+ 
+ GQA-3 | 
+ 2.74{\times}10^{19} | 
+ 5.62\times | 
+ 2.699 | 
+ 
+ 
+ 32.91 
+ | 
+ 
+ 
+ 26.04 
+ | 
+ 
+ 
+ 40.69 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 52.80 
+ | 
+ 
+ 
+ 52.57 
+ | 
+ 
+ 
+ 27.99 
+ | 
+ 
+ 
+ 75.60 
+ | 
+ 
+ 
+ 28.46 
+ | 
+ 
+ 
+ 44.81 
+ | 
+ 
+ 
+ 42.94 
+ | 
+
+ 
+ GQA-6 | 
+ 2.79{\times}10^{19} | 
+ 2.92\times | 
+ 2.691 | 
+ 
+ 
+ 33.15 
+ | 
+ 
+ 
+ 26.28 
+ | 
+ 
+ 
+ 41.15 
+ | 
+ 
+ 
+ 66.54 
+ | 
+ 
+ 
+ 53.59 
+ | 
+ 
+ 
+ 52.74 
+ | 
+ 
+ 
+ 29.10 
+ | 
+ 
+ 
+ 73.70 
+ | 
+ 
+ 
+ 28.96 
+ | 
+ 
+ 
+ 45.02 
+ | 
+ 
+ 
+ 53.81 
+ | 
+
+ 
+ MLA | 
+ 2.79{\times}10^{19} | 
+ 7.89\times | 
+ 2.699 | 
+ 
+ 
+ 34.00 
+ | 
+ 
+ 
+ 27.52 
+ | 
+ 
+ 
+ 40.67 
+ | 
+ 
+ 
+ 67.03 
+ | 
+ 
+ 
+ 52.72 
+ | 
+ 
+ 
+ 53.70 
+ | 
+ 
+ 
+ 28.33 
+ | 
+ 
+ 
+ 74.40 
+ | 
+ 
+ 
+ 28.54 
+ | 
+ 
+ 
+ 45.21 
+ | 
+ 
+ 
+ 56.94 
+ | 
+
+ 
+ MLA (wide) | 
+ 3.12{\times}10^{19} | 
+ 1.97\times | 
+ 2.684 | 
+ 
+ 
+ 35.07 
+ | 
+ 
+ 
+ 28.51 
+ | 
+ 
+ 
+ 41.54 
+ | 
+ 
+ 
+ 66.16 
+ | 
+ 
+ 
+ 52.96 
+ | 
+ 
+ 
+ 54.34 
+ | 
+ 
+ 
+ 29.10 
+ | 
+ 
+ 
+ 77.20 
+ | 
+ 
+ 
+ 28.55 
+ | 
+ 
+ 
+ 45.93 
+ | 
+ 
+ 
+ 59.60 
+ | 
+
+ 
+ CLA-2 | 
+ 2.83{\times}10^{19} | 
+ 1.97\times | 
+ 2.683 | 
+ 
+ 
+ 33.09 
+ | 
+ 
+ 
+ 25.42 
+ | 
+ 
+ 
+ 41.52 
+ | 
+ 
+ 
+ 67.79 
+ | 
+ 
+ 
+ 51.14 
+ | 
+ 
+ 
+ 53.41 
+ | 
+ 
+ 
+ 29.86 
+ | 
+ 
+ 
+ 76.20 
+ | 
+ 
+ 
+ 28.71 
+ | 
+ 
+ 
+ 45.24 
+ | 
+ 
+ 
+ 43.18 
+ | 
+
+ 
+ CLLA-2 | 
+ 2.86{\times}10^{19} | 
+ 7.89\times | 
+ 2.678 | 
+ 
+ 
+ 34.54 
+ | 
+ 
+ 
+ 27.48 
+ | 
+ 
+ 
+ 41.86 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 51.38 
+ | 
+ 
+ 
+ 54.67 
+ | 
+ 
+ 
+ 29.44 
+ | 
+ 
+ 
+ 75.10 
+ | 
+ 
+ 
+ 28.50 
+ | 
+ 
+ 
+ 45.47 
+ | 
+ 
+ 
+ 58.80 
+ | 
+
+ 
+ YOCO-SWA | 
+ 2.72{\times}10^{19} | 
+ 5.62\times | 
+ 2.681 | 
+ 
+ 
+ 33.67 
+ | 
+ 
+ 
+ 26.49 
+ | 
+ 
+ 
+ 42.12 
+ | 
+ 
+ 
+ 67.03 
+ | 
+ 
+ 
+ 54.14 
+ | 
+ 
+ 
+ 54.80 
+ | 
+ 
+ 
+ 29.52 
+ | 
+ 
+ 
+ 75.90 
+ | 
+ 
+ 
+ 28.64 
+ | 
+ 
+ 
+ 45.81 
+ | 
+ 
+ 
+ 21.79 
+ | 
+
+ 
+ TALA | 
+ 2.99{\times}10^{19} | 
+ 7.89\times | 
+ 2.654 | 
+ 
+ 
+ 35.80 
+ | 
+ 
+ 
+ 30.16 
+ | 
+ 
+ 
+ 42.59 
+ | 
+ 
+ 
+ 67.30 
+ | 
+ 
+ 
+ 52.72 
+ | 
+ 
+ 
+ 55.18 
+ | 
+ 
+ 
+ 29.95 
+ | 
+ 
+ 
+ 79.00 
+ | 
+ 
+ 
+ 29.09 
+ | 
+ 
+ 
+ 46.87 
+ | 
+ 
+ 
+ 71.70 
+ | 
+
+ 
+ TALA (realloc.) | 
+ 3.01{\times}10^{19} | 
+ 7.89\times | 
+ 2.650 | 
+ 
+ 
+ 37.03 
+ | 
+ 
+ 
+ 31.50 
+ | 
+ 
+ 
+ 43.09 
+ | 
+ 
+ 
+ 67.52 
+ | 
+ 
+ 
+ 55.41 
+ | 
+ 
+ 
+ 53.37 
+ | 
+ 
+ 
+ 29.10 
+ | 
+ 
+ 
+ 76.80 
+ | 
+ 
+ 
+ 29.28 
+ | 
+ 
+ 
+ 47.01 
+ | 
+ 
+ 
+ 70.71 
+ | 
+
+ 
+ Nominal 16\times | 
+
+ 
+ MLA-16 | 
+ 2.73{\times}10^{19} | 
+ 15.64\times | 
+ 2.709 | 
+ 
+ 
+ 32.10 
+ | 
+ 
+ 
+ 27.09 
+ | 
+ 
+ 
+ 40.45 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 50.83 
+ | 
+ 
+ 
+ 52.36 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 73.50 
+ | 
+ 
+ 
+ 28.46 
+ | 
+ 
+ 
+ 44.45 
+ | 
+ 
+ 
+ 60.65 
+ | 
+
+ 
+ TALA-16 | 
+ 2.83{\times}10^{19} | 
+ 15.64\times | 
+ 2.673 | 
+ 
+ 
+ 36.29 
+ | 
+ 
+ 
+ 27.67 
+ | 
+ 
+ 
+ 42.38 
+ | 
+ 
+ 
+ 67.19 
+ | 
+ 
+ 
+ 53.20 
+ | 
+ 
+ 
+ 53.24 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 76.30 
+ | 
+ 
+ 
+ 28.97 
+ | 
+ 
+ 
+ 46.03 
+ | 
+ 
+ 
+ 71.38 
+ | 
+
+ 
+ Nominal 32\times | 
+
+ 
+ MLA-32 | 
+ 2.71{\times}10^{19} | 
+ 32.85\times | 
+ 2.749 | 
+ 
+ 
+ 30.35 
+ | 
+ 
+ 
+ 22.41 
+ | 
+ 
+ 
+ 39.06 
+ | 
+ 
+ 
+ 66.32 
+ | 
+ 
+ 
+ 48.93 
+ | 
+ 
+ 
+ 52.86 
+ | 
+ 
+ 
+ 27.65 
+ | 
+ 
+ 
+ 69.50 
+ | 
+ 
+ 
+ 28.08 
+ | 
+ 
+ 
+ 42.80 
+ | 
+ 
+ 
+ 36.77 
+ | 
+
+ 
+ TALA-32 | 
+ 2.74{\times}10^{19} | 
+ 32.85\times | 
+ 2.709 | 
+ 
+ 
+ 33.15 
+ | 
+ 
+ 
+ 27.42 
+ | 
+ 
+ 
+ 40.50 
+ | 
+ 
+ 
+ 66.59 
+ | 
+ 
+ 
+ 52.64 
+ | 
+ 
+ 
+ 51.14 
+ | 
+ 
+ 
+ 27.82 
+ | 
+ 
+ 
+ 72.50 
+ | 
+ 
+ 
+ 27.80 
+ | 
+ 
+ 
+ 44.40 
+ | 
+ 
+ 
+ 52.00 
+ | 
+
+ 
+ Token-table baselines | 
+
+ 
+ MemAtten | 
+ 2.83{\times}10^{19} | 
+ 1.00\times | 
+ 2.623 | 
+ 
+ 
+ 34.93 
+ | 
+ 
+ 
+ 29.48 
+ | 
+ 
+ 
+ 43.91 
+ | 
+ 
+ 
+ 68.17 
+ | 
+ 
+ 
+ 53.04 
+ | 
+ 
+ 
+ 54.84 
+ | 
+ 
+ 
+ 30.29 
+ | 
+ 
+ 
+ 74.70 
+ | 
+ 
+ 
+ 29.68 
+ | 
+ 
+ 
+ 46.56 
+ | 
+ 
+ 
+ 48.81 
+ | 
+
+ 
+ MHA+KV tables | 
+ 2.98{\times}10^{19} | 
+ 1.00\times | 
+ 2.606 | 
+ 
+ 
+ 35.77 
+ | 
+ 
+ 
+ 29.42 
+ | 
+ 
+ 
+ 44.36 
+ | 
+ 
+ 
+ 68.72 
+ | 
+ 
+ 
+ 50.91 
+ | 
+ 
+ 
+ 54.34 
+ | 
+ 
+ 
+ 29.18 
+ | 
+ 
+ 
+ 76.60 
+ | 
+ 
+ 
+ 29.42 
+ | 
+ 
+ 
+ 46.52 
+ | 
+ 
+ 
+ 63.68 
+ | 
+
+ 
+ 
+ 
+ 
+ 
+
+#### Increasing KV compression.
+
+ 
+ With the number of recursions fixed at four, we further evaluate TALA and LT-MLA across six nominal KV compression ratios, ranging from 6\times to 36\times . As shown in Figure  6 b,c, TALA consistently outperforms LT-MLA at nearly identical cache capacities, with its advantage becoming more pronounced under tighter cache budgets. Remarkably, TALA at 36\times compression achieves slightly lower validation NLL than LT-MLA at 6\times compression, demonstrating that comparable language modeling quality can be achieved with approximately one sixth of the KV cache required by LT-MLA. These results highlight the effectiveness of shared token latents under increasingly restrictive memory budgets.
+
+ 
+ 
+ 
+ 
+
+### 4.4  KV Compression in Non-Loop Transformers
+
+ 
+ To investigate whether the benefits of token-anchored latent attention extend beyond recurrent computation, we apply TALA to non-loop Transformers ( R=1 ), where a single base is shared across all physical layers. We compare approximately 450M-parameter models trained on 10B tokens against eight standard attention baselines, including dense MHA, GQA  ( Ainslie et al., 2023 ) , independent MLA, CLA and CLLA  ( Brandon et al., 2024 ; Yang et al., 2024 ) , and YOCO-SWA  ( Sun et al., 2024 ) . The specific baseline configurations are summarized in Table  3 . Since the first physical layer receives a token-level input, we additionally evaluate TALA (realloc.), which removes the stage of the first layer and redistributes its capacity to the base and remaining stages while maintaining the same total KV capacity.
+
+ 
+ 
+
+#### Comparison with existing architectures.
+
+ 
+ As shown in Table  3 , TALA achieves lower validation NLL and higher downstream averages than all eight standard attention baselines. At identical KV capacity, TALA improves the average language-benchmark score over MLA and CLLA-2 by 1.66 and 1.40 percentage points, respectively, with corresponding NIAH gains of 14.76 and 12.90 percentage points. Compared with dense MHA, TALA improves both downstream averages by 1.61 and 12.73 percentage points while using approximately one eighth of its KV cache and nearly identical training compute. It also outperforms MLA (wide) with one quarter of its KV cache. Reallocating the first-layer stage further improves validation NLL and the average language-benchmark score, while the default TALA achieves the highest NIAH score among the standard comparisons.
+
+ 
+ 
+ 
+
+#### Higher KV compression.
+
+ 
+ The advantage of TALA over independent MLA persists under more restrictive cache budgets. At nominal 16\times and 32\times compression, TALA improves the average language-benchmark scores by 1.58 and 1.60 percentage points, and the NIAH scores by 10.73 and 15.23 percentage points, respectively. These results extend our observations in Section  4.3 to non-loop architectures, highlighting the effectiveness of shared token representations under tight KV budgets.
+
+ 
+ 
+ Figure 7 : Functional specialization in attention matching. (a) Token-prototype R^{2} for LT-MLA native keys and TALA full and stage keys. (b) Layer-wise difference R^{2}_{\mathrm{native}}-R^{2}_{\mathrm{stage}} . (c) Non-loop stage-key predictability at fixed KV capacity. (d) Corresponding prototype and residual score variances. Error bars in (a,c) denote 95% document-bootstrap intervals. 
+ 
+ 
+ 
+
+#### Comparison with learned token tables.
+
+ 
+ We further compare TALA with our implementation of Memory Attention  ( Kang, 2026 ) , denoted MemAtten in Table  3 , which constructs values by adding learned token-indexed representations to contextual keys. To examine the benefits of explicitly incorporating token-specific features in both keys and values, we also construct an MHA variant, denoted MHA+KV tables, that adds independently learned token-indexed key and value vectors to the ordinary contextual keys and values at each physical layer. Each layer has its own two lookup tables. This variant improves validation NLL over dense MHA from 2.672 to 2.606, indicating the potential value of providing token-specific features directly to attention. Both table-based models attain lower validation NLL than TALA, but require 1.47B and 2.54B parameters, respectively, and approximately eight times its KV capacity. TALA nevertheless achieves higher downstream averages than both, with a mean NIAH score of 71.70% compared with 48.81% and 63.68%, respectively. These comparisons illustrate the quality–resource trade-off of sharing a compact representation derived from existing token embeddings without introducing additional learned token tables.
+
+ 
+ 
+ 
+
+#### Longer pretraining.
+
+ 
+ We extend four representative architectures to 20B training tokens. TALA maintains its advantage over MLA at identical KV capacity, improving the average language-benchmark score by 1.34 percentage points and the NIAH score from 60.82% to 75.81%. It also outperforms dense MHA and MHA with direct token-dependent KV projections on validation NLL and both downstream averages. Detailed 20B results are provided in Appendix  C.3 .
+
+ 
+ 
+ 
+ 
+
+### 4.5  Functional Specialization in Attention Matching
+
+ 
+ The shared base in TALA provides token-specific features to all layer executions. We hypothesize that access to these features reduces the need for stage-specific representations to repeatedly encode token-dependent information, allowing their capacity to be used for contextual refinement. To investigate this hypothesis, we examine the matching functions learned by the base and stage keys.
+
+ 
+ 
+
+#### Measuring token-dependent matching.
+
+ 
+ For a fixed physical layer, recursion, and attention head, let x_{j} denote the identity of source token j , and \mathbf{k}_{j}^{S} its decoded stage key. We partition the analysis documents into disjoint calibration and test sets and construct a token prototype \boldsymbol{\mu}^{S}(x) by averaging the stage keys of occurrences of token x in the calibration documents. We evaluate on held-out test documents using source tokens with available prototypes. Keeping the realized query and legal source positions fixed, we compare the actual content attention score with the score obtained by replacing the stage key with its corresponding token prototype:
+
+ 
+
+ 
+ | 
+ a_{ij}^{S}=\frac{(\mathbf{q}_{i}^{C})^{\top}\mathbf{k}_{j}^{S}}{\sqrt{d_{a}}},\qquad\widehat{a}_{ij}^{S}=\frac{(\mathbf{q}_{i}^{C})^{\top}\boldsymbol{\mu}^{S}(x_{j})}{\sqrt{d_{a}}}. | 
+ | 
+ (19) | 
+ 
+ 
+ Here, d_{a} is the attention-score scaling dimension. Both scores exclude positional contributions. We center the actual and prototype-based scores separately over the legal source positions of each query, obtaining \widetilde{a}_{ij}^{S} and \widetilde{\widehat{a}}_{ij}^{S} , respectively. We quantify token-dependent matching using the out-of-sample coefficient of determination:
+
+ 
+
+ 
+ | 
+ R_{\mathrm{tok}}^{2}=1-\frac{\sum_{i,j}(\widetilde{a}_{ij}^{S}-\widetilde{\widehat{a}}_{ij}^{S})^{2}}{\sum_{i,j}(\widetilde{a}_{ij}^{S})^{2}}. | 
+ | 
+ (20) | 
+ 
+ 
+ A higher R_{\mathrm{tok}}^{2} indicates that attention scores are more predictable from source token identity, conditional on the realized queries; negative values are possible. We apply the same procedure to the native content keys of LT-MLA and the full content keys of TALA. The base keys are fully predictable from token identity by construction. All measurements use frozen checkpoints and a frequency-matched shuffled-token control. In the non-loop analysis, the calibration/test partition contains 215/843 documents, and requiring at least 32 calibration occurrences yields 685 eligible token identities. We evaluate 1,955 fixed queries, each with up to 256 legal source positions (Appendix  D ).
+
+ 
+ 
+ 
+
+#### Functional specialization across recursions.
+
+ 
+ We analyze TALA and LT-MLA models trained on 20B tokens with nearly identical KV capacities. As shown in Figure  7 a, the stage keys of TALA exhibit consistently lower token-prototype predictability across all four recursions. For example, R_{\mathrm{tok}}^{2} decreases from 0.758 to 0.280 in the first recursion and from 0.386 to 0.278 in the fourth. Meanwhile, the full keys of TALA exhibit higher predictability than LT-MLA in all three subsequent recursions. The layer-wise analysis in Figure  7 b reveals a similar pattern across most layer executions. These observations suggest that the shared base reduces the need for stage keys to reproduce token-dependent matching while preserving such matching in the combined representation.
+
+ 
+ 
+ 
+
+#### Functional specialization across layers.
+
+ 
+ To further investigate the role of the shared base independently of recurrence, we train approximately 450M-parameter non-loop Transformers on 10B tokens, varying the base and stage widths while keeping the total KV capacity fixed. As the base width increases from 0 to 864, the overall stage-key R_{\mathrm{tok}}^{2} decreases from 0.423 to 0.190, with the same trend observed across early, middle, and late layers (Figure  7 c).
+
+ 
+ 
+ Moreover, the absolute variance of token-prototype scores decreases by approximately 54%, from 0.352 to 0.162, while the residual score variance increases from 0.468 to 0.602 (Figure  7 d). This reduction in token-predictable matching occurs alongside improved validation NLL, despite the decreasing stage width.
+
+ 
+ 
+ Together, these observations support a functional specialization in which the shared base provides reusable token-dependent matching features, while the compact stage is less reliant on reproducing these features. The residual may also contain unexplained token interactions and noise. Detailed measurement protocols and additional layer-wise and head-wise analyses are provided in Appendix  D .
+
+ 
+ 
+ 
+ 
+ 
+ Table 4 : Stage allocation and projection sharing at 20B tokens. Nonuniform and uniform variants use stage-width ratios of approximately 0\!:\!2\!:\!1\!:\!1 and 1\!:\!1\!:\!1\!:\!1 , respectively. Task abbreviations follow Table  1 . Bold marks the best quality value within each model family. 
+ 
+ 
+ 
+ 
+ 
+ 
+ Model 
+ FLOPs 
+ NLL \downarrow | 
+ 
+ 
+ L-O 
+ | 
+ 
+ 
+ L-S 
+ | 
+ 
+ 
+ HS 
+ | 
+ 
+ 
+ PIQA 
+ | 
+ 
+ 
+ WG 
+ | 
+ 
+ 
+ A-E 
+ | 
+ 
+ 
+ A-C 
+ | 
+ 
+ 
+ SciQ 
+ | 
+ 
+ 
+ MMLU 
+ | 
+ 
+ 
+ Avg. \scriptstyle\uparrow 
+ | 
+ 
+ 
+ NIAH \scriptstyle\uparrow 
+ | 
+
+ 
+ TALA variants 
+
+ 
+ TALA (nonuniform, untied) 
+ 2.13{\times}10^{20} 
+ 2.512 | 
+ 
+ 
+ 41.24 
+ | 
+ 
+ 
+ 36.50 
+ | 
+ 
+ 
+ 50.35 
+ | 
+ 
+ 
+ 69.31 
+ | 
+ 
+ 
+ 55.17 
+ | 
+ 
+ 
+ 58.96 
+ | 
+ 
+ 
+ 33.87 
+ | 
+ 
+ 
+ 83.60 
+ | 
+ 
+ 
+ 30.32 
+ | 
+ 
+ 
+ 51.04 
+ | 
+ 
+ 
+ 75.17 
+ | 
+
+ 
+ TALA (untied) 
+ 2.14{\times}10^{20} 
+ 2.504 | 
+ 
+ 
+ 42.69 
+ | 
+ 
+ 
+ 37.47 
+ | 
+ 
+ 
+ 50.80 
+ | 
+ 
+ 
+ 69.31 
+ | 
+ 
+ 
+ 55.88 
+ | 
+ 
+ 
+ 58.59 
+ | 
+ 
+ 
+ 31.23 
+ | 
+ 
+ 
+ 83.60 
+ | 
+ 
+ 
+ 30.59 
+ | 
+ 
+ 
+ 51.13 
+ | 
+ 
+ 
+ 73.73 
+ | 
+
+ 
+ TALA 
+ 2.14{\times}10^{20} 
+ 2.511 | 
+ 
+ 
+ 41.74 
+ | 
+ 
+ 
+ 34.87 
+ | 
+ 
+ 
+ 50.48 
+ | 
+ 
+ 
+ 68.66 
+ | 
+ 
+ 
+ 57.14 
+ | 
+ 
+ 
+ 60.44 
+ | 
+ 
+ 
+ 34.30 
+ | 
+ 
+ 
+ 83.70 
+ | 
+ 
+ 
+ 30.49 
+ | 
+ 
+ 
+ 51.31 
+ | 
+ 
+ 
+ 80.74 
+ | 
+
+ 
+ LT-MLA variants 
+
+ 
+ LT-MLA 
+ 1.99{\times}10^{20} 
+ 2.552 | 
+ 
+ 
+ 39.57 
+ | 
+ 
+ 
+ 32.99 
+ | 
+ 
+ 
+ 48.50 
+ | 
+ 
+ 
+ 69.04 
+ | 
+ 
+ 
+ 55.25 
+ | 
+ 
+ 
+ 56.48 
+ | 
+ 
+ 
+ 30.20 
+ | 
+ 
+ 
+ 81.80 
+ | 
+ 
+ 
+ 30.52 
+ | 
+ 
+ 
+ 49.37 
+ | 
+ 
+ 
+ 74.87 
+ | 
+
+ 
+ LT-MLA (untied) 
+ 1.99{\times}10^{20} 
+ 2.547 | 
+ 
+ 
+ 40.00 
+ | 
+ 
+ 
+ 34.19 
+ | 
+ 
+ 
+ 48.55 
+ | 
+ 
+ 
+ 69.37 
+ | 
+ 
+ 
+ 54.62 
+ | 
+ 
+ 
+ 57.74 
+ | 
+ 
+ 
+ 30.80 
+ | 
+ 
+ 
+ 80.70 
+ | 
+ 
+ 
+ 30.10 
+ | 
+ 
+ 
+ 49.56 
+ | 
+ 
+ 
+ 68.12 
+ | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+### 4.6  Architectural Ablations
+
+ 
+
+#### Stage allocation.
+
+ 
+ We investigate how stage capacity should be distributed across recursions by comparing our earlier nonuniform allocation, with stage widths in an approximate ratio of 0:2:1:1 , with the uniform allocation of 1:1:1:1 used in TALA. The former omits the first-recursion stage and allocates more capacity to the second recursion; the latter assigns an equally sized stage to every recursion. Both variants use independent stage projections across recursions and have comparable KV capacities. As shown in Table  4 , the uniform allocation reduces validation NLL from 2.512 to 2.504, with broadly comparable downstream performance. We adopt uniform stage widths in our final architecture, allowing every layer execution to complement the shared base with its own stage representation.
+
+ 
+ 
+ 
+
+#### Sharing projection parameters.
+
+ 
+ We further examine whether stage projections need to be specialized across recursions. Sharing these parameters preserves the dimensions and number of stored stage latents while reducing the model’s parameter count. We compare shared and independent projections at identical latent widths for both TALA and LT-MLA.
+
+ 
+ 
+ Although independent projections achieve slightly lower validation NLL in both architectures, parameter sharing reduces the parameter count of TALA from approximately 479M to 446M and improves its NIAH score from 73.73% to 80.74%. It also achieves the highest average language-benchmark score among the TALA variants. We therefore share projection parameters across recursions in our main architecture, preserving the parameter-sharing principle of looped Transformers.
+
+ 
+ 
+ 
+ 
+ 
+
+## 5  Related Work
+
+ 
+
+#### Looped Transformers and recurrent computation.
+
+ 
+ Reusing parameters across depth enables neural networks to perform additional computation without increasing the number of unique weights, an idea explored in Universal Transformers and ALBERT  ( Dehghani et al., 2019 ; Lan et al., 2020 ) . Recent works, such as Huginn and Ouro, revisit recurrent depth in language modeling  ( Geiping et al., 2025 ; Zhu et al., 2025 ) , with subsequent studies investigating recurrence topology, recurrent-state updates, and execution schedules  ( Huang et al., 2026 ; Wu et al., 2025 ; Liang et al., 2026 ) . The recent adoption of recurrent computation in models such as Inkling 2 Mini and GLM-5.4 further highlights the importance of efficient looped architectures  ( Thinking Machines Lab, 2026 ; Z.ai, 2026 ) .
+
+ 
+ 
+ 
+
+#### KV-cache efficiency in looped Transformers.
+
+ 
+ Existing approaches explore KV efficiency at different stages of model development. Inference-time methods exploit redundancy in pretrained models: FlashLoop combines sparse updates with quantized KV residuals, LoopKV allocates precision and reuse policies according to loop–layer sensitivity, and LoopVQ jointly quantizes KV representations across recursions  ( Yang & Liu, 2026 ; Zhou et al., 2026 ; Cheong & Yoo, 2026 ) .
+
+ 
+ 
+ Adaptation-based approaches further improve the compressibility or shareability of KV representations. Looped Latent Attention (LLA) compresses low-rank KV trajectories across recursions, while Hybrid Latent Attention (HLA) combines compressed historical representations with exact recent KV  ( O’Neill & Reid, 2026 ; Chen et al., 2026 ) . MELT adapts recurrent attention to a gated shared cache through interpolation and distillation  ( Conchello Vendrell et al., 2026 ) . BeNice! combines stochastic-depth pretraining with a post-training objective to enable final-recursion KV sharing  ( Prairie et al., 2026 ) .
+
+ 
+ 
+ Architectural approaches incorporate memory sharing directly into recurrent computation. PLT and LPT share first-recursion global memory and complement it with local attention  ( Wu et al., 2025 ; Monea et al., 2026 ) . AsymLoop separates single-pass contextual encoding from recurrent refinement, allowing the decoder to jointly attend to fixed global KV and evolving local KV  ( Liang et al., 2026 ) . GLM-5.4 adopts a global–local memory organization with cross-recursion reuse of sparse KV and attention indices  ( Z.ai, 2026 ) . TALA explores component-level sharing within each historical KV representation: shared and stage-specific contributions are combined at the same token position, allowing compact contextual refinements throughout the full history. This representation is also compatible with global–local memory sharing.
+
+ 
+ 
+ 
+
+#### KV compression and cross-layer sharing.
+
+ 
+ Grouped-query attention (GQA) reduces KV storage by sharing keys and values across groups of query heads  ( Ainslie et al., 2023 ) , while multi-head latent attention (MLA) compresses KV into low-dimensional latents  ( DeepSeek-AI, 2024 ) . Cross-Layer Attention (CLA) shares KV across neighboring layers, and Cross-Layer Latent Attention (CLLA) extends this principle to latent representations with layer-specific projections  ( Brandon et al., 2024 ; Yang et al., 2024 ) . YOCO separates KV construction from its reuse through a decoder–decoder architecture  ( Sun et al., 2024 ) . TALA builds on latent compression and cross-layer sharing by constructing a global latent before contextual computation and complementing it with a compact, independent latent at each layer execution.
+
+ 
+ 
+ 
+
+#### Token-indexed memory and functional specialization.
+
+ 
+ Recent studies investigate how explicit access to token-dependent information can improve contextual computation. Per-Layer Embeddings (PLE) in Gemma models supply token-indexed features to individual layers  ( Sanseviero & Ballantyne, 2025 ; Gemma Team, 2026 ) . STEM replaces the FFN up-projection with token-indexed lookup, while Engram introduces conditional n-gram memory to alleviate repeated reconstruction of lexical information  ( Sadhukhan et al., 2026 ; Cheng et al., 2026 ) . Chorus further explores sharing n-gram embedding tables across layers through layer-specific adaptation  ( Chung & Du, 2026 ) . In attention, Bank of Values (BoV) introduces context-free, token-indexed values in deeper layers, while Memory Attention combines contextual keys with learned token memory to construct values  ( He et al., 2026a ; Kang, 2026 ) . TALA derives a shared latent directly from existing token embeddings, without introducing additional token memory tables, and uses it to construct both keys and values across layers and recursions. Our work further investigates how reusable token-specific matching functions can be absorbed by shared representations, freeing stage-specific latent capacity for contextual information.
+
+ 
+ 
+ 
+ 
+
+## 6  Conclusion
+
+ 
+ In this work, we investigate how KV memory can be efficiently organized across successive computations in looped Transformers. Our findings motivate Token-Anchored Latent Attention (TALA), which shares a single token-derived base latent across all layers and recursions, complemented by compact stage-specific latents. Compared with vanilla looped Transformers in equal-token pretraining, TALA achieves approximately 12\times KV cache compression and uses 28.4% fewer training FLOPs, while attaining lower validation NLL and higher downstream benchmark scores. TALA also achieves 1.92\times the training compute efficiency of vanilla looped Transformers at a matched training NLL, with consistent advantages in compute-optimal scaling, across recursion depths, and under aggressive KV compression. The benefits further extend to conventional Transformers. Our mechanistic analyses suggest that shared token latents facilitate functional specialization by absorbing reusable token-specific matching functions and freeing stage-specific representational capacity for contextual information. This perspective opens up broader opportunities for architectural design, including adaptive memory allocation across computational depth, more memory-efficient scaling of recurrent computation, and shared latent memory in multimodal architectures. We believe that exploiting the distinction between reusable and computation-specific information offers a promising direction for improving the efficiency and expressivity of future neural architectures.
+
+ 
+ 
+ 
+
+## References
+
+ 
+ 
+ Ainslie et al. (2023) 
+ 
+Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebron, and Sumit Sanghai.
+
+ 
+ GQA: Training generalized multi-query transformer models from multi-head checkpoints.
+
+ 
+ In Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing , pp. 4895–4901. Association for Computational Linguistics, 2023.
+
+ 
+ doi: 10.18653/v1/2023.emnlp-main.298 .
+
+ 
+ URL https://aclanthology.org/2023.emnlp-main.298/ .
+
+ 
+ 
+ Biderman et al. (2024) 
+ 
+Stella Biderman, Hailey Schoelkopf, Lintang Sutawika, Leo Gao, Jonathan Tow, Baber Abbasi, Alham Fikri Aji, Pawan Sasanka Ammanamanchi, Sidney Black, Jordan Clive, Anthony DiPofi, Julen Etxaniz, Benjamin Fattori, Jessica Zosa Forde, Charles Foster, Jeffrey Hsu, Mimansa Jaiswal, Wilson Y. Lee, Haonan Li, Charles Lovering, Niklas Muennighoff, Ellie Pavlick, Jason Phang, Aviya Skowron, Samson Tan, Xiangru Tang, Kevin A. Wang, Genta Indra Winata, François Yvon, and Andy Zou.
+
+ 
+ Lessons from the trenches on reproducible evaluation of language models.
+
+ 
+ arXiv preprint arXiv:2405.14782 , 2024.
+
+ 
+ URL https://arxiv.org/abs/2405.14782 .
+
+ 
+ 
+ Bisk et al. (2020) 
+ 
+Yonatan Bisk, Rowan Zellers, Ronan Le Bras, Jianfeng Gao, and Yejin Choi.
+
+ 
+ PIQA: Reasoning about physical commonsense in natural language.
+
+ 
+ Proceedings of the AAAI Conference on Artificial Intelligence , 34(05):7432–7439, 2020.
+
+ 
+ doi: 10.1609/aaai.v34i05.6239 .
+
+ 
+ URL https://doi.org/10.1609/aaai.v34i05.6239 .
+
+ 
+ 
+ Brandon et al. (2024) 
+ 
+William Brandon, Mayank Mishra, Aniruddha Nrusimha, Rameswar Panda, and Jonathan Ragan-Kelley.
+
+ 
+ Reducing transformer key-value cache size with Cross-Layer Attention.
+
+ 
+ In Advances in Neural Information Processing Systems , volume 37, 2024.
+
+ 
+ doi: 10.52202/079017-2758 .
+
+ 
+ URL https://proceedings.neurips.cc/paper_files/paper/2024/hash/9e23d020c18e4c40d81c6a0fc7a46f68-Abstract-Conference.html .
+
+ 
+ 
+ Chen et al. (2026) 
+ 
+Yuhan Chen, Siyuan Zhang, Nan Wang, Feiyang Kang, and Ruoxi Jia.
+
+ 
+ Hybrid latent attention for looped language models.
+
+ 
+ arXiv preprint arXiv:2610.07940 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2610.07940 .
+
+ 
+ 
+ Cheng et al. (2026) 
+ 
+Xin Cheng, Rui Tian, Wangding Zeng, Damai Dai, Qinyu Chen, Bingxuan Wang, Zhenda Xie, Kezhao Huang, Xingkai Yu, Chengqi Deng, Shangyan Zhou, Chenggang Zhao, Zhewen Hao, Yukun Li, Han Zhang, Zhengyan Zhang, Yixu Wei, M. Y. Xu, Huishuai Zhang, Dongyan Zhao, and Wenfeng Liang.
+
+ 
+ Conditional memory via scalable lookup: A new axis of sparsity for large language models.
+
+ 
+ arXiv preprint arXiv:2601.07372 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2601.07372 .
+
+ 
+ 
+ Cheong & Yoo (2026) 
+ 
+Minsoo Cheong and Sungjoo Yoo.
+
+ 
+ LoopVQ: Sub 1-bit KV cache quantization for looped transformers.
+
+ 
+ arXiv preprint arXiv:2611.05304 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2611.05304 .
+
+ 
+ 
+ Chung & Du (2026) 
+ 
+Stephen Chung and Wenyu Du.
+
+ 
+ Chorus: Shared N-gram embeddings with layer-wise adaptation.
+
+ 
+ arXiv preprint arXiv:2611.23386 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2611.23386 .
+
+ 
+ 
+ Clark et al. (2018) 
+ 
+Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and Oyvind Tafjord.
+
+ 
+ Think you have solved question answering? try ARC, the AI2 reasoning challenge.
+
+ 
+ arXiv preprint arXiv:1803.05457 , 2018.
+
+ 
+ URL https://arxiv.org/abs/1803.05457 .
+
+ 
+ 
+ Conchello Vendrell et al. (2026) 
+ 
+Victor Conchello Vendrell, Arnau Padres Masdemont, Niccolò Grillo, Jordi Ros-Giralt, Arash Behboodi, and Fabio Valerio Massoli.
+
+ 
+ Memory-efficient looped transformer: Decoupling compute from memory in looped language models.
+
+ 
+ arXiv preprint arXiv:2605.07721 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2605.07721 .
+
+ 
+ 
+ DeepSeek-AI (2024) 
+ 
+DeepSeek-AI.
+
+ 
+ DeepSeek-V2: A strong, economical, and efficient mixture-of-experts language model.
+
+ 
+ arXiv preprint arXiv:2405.04434 , 2024.
+
+ 
+ URL https://arxiv.org/abs/2405.04434 .
+
+ 
+ 
+ Dehghani et al. (2019) 
+ 
+Mostafa Dehghani, Stephan Gouws, Oriol Vinyals, Jakob Uszkoreit, and Łukasz Kaiser.
+
+ 
+ Universal transformers.
+
+ 
+ In International Conference on Learning Representations , 2019.
+
+ 
+ URL https://openreview.net/pdf?id=HyzdRiR9Y7 .
+
+ 
+ 
+ Gao et al. (2024) 
+ 
+Leo Gao, Jonathan Tow, Baber Abbasi, Stella Biderman, Sid Black, Anthony DiPofi, Charles Foster, Laurence Golding, Jeffrey Hsu, Alain Le Noac’h, Haonan Li, Kyle McDonell, Niklas Muennighoff, Chris Ociepa, Jason Phang, Laria Reynolds, Hailey Schoelkopf, Aviya Skowron, Lintang Sutawika, Eric Tang, Anish Thite, Ben Wang, Kevin Wang, and Andy Zou.
+
+ 
+ The language model evaluation harness.
+
+ 
+ Software project, 2024.
+
+ 
+ URL https://github.com/EleutherAI/lm-evaluation-harness .
+
+ 
+ 
+ Geiping et al. (2025) 
+ 
+Jonas Geiping, Sean McLeish, Neel Jain, John Kirchenbauer, Siddharth Singh, Brian R. Bartoldson, Bhavya Kailkhura, Abhinav Bhatele, and Tom Goldstein.
+
+ 
+ Scaling up test-time compute with latent reasoning: A recurrent depth approach.
+
+ 
+ arXiv preprint arXiv:2502.05171 , 2025.
+
+ 
+ URL https://arxiv.org/abs/2502.05171 .
+
+ 
+ 
+ Gemma Team (2026) 
+ 
+Gemma Team.
+
+ 
+ Gemma 4 technical report.
+
+ 
+ arXiv preprint arXiv:2607.02770 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2607.02770v2 .
+
+ 
+ 
+ He et al. (2026a) 
+ 
+Muyu He, Yuchen Liu, Qingya Huang, and Li Zhang.
+
+ 
+ Do value vectors in deep layers need context from the residual stream?
+
+ 
+ In Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing , pp. 40637–40650, 2026a.
+
+ 
+ doi: 10.18653/2026.emnlp-main.1784 .
+
+ 
+ URL https://aclanthology.org/2026.emnlp-main.1784/ .
+
+ 
+ 
+ He et al. (2026b) 
+ 
+Zefeng He, Yunkai Chai, Xiaoyang Chen, Tong Zhu, Zongliang Wu, Yun Luo, Yafu Li, and Yu Cheng.
+
+ 
+ LatentLoop: Scaling looped MoE models with asymmetric compute allocation.
+
+ 
+ arXiv preprint arXiv:2610.19975 , 2026b.
+
+ 
+ URL https://arxiv.org/abs/2610.19975 .
+
+ 
+ 
+ Hendrycks et al. (2021) 
+ 
+Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Steinhardt.
+
+ 
+ Measuring massive multitask language understanding.
+
+ 
+ In International Conference on Learning Representations , 2021.
+
+ 
+ URL https://openreview.net/pdf?id=d7KBjmI3GmQ .
+
+ 
+ 
+ Hoffmann et al. (2022) 
+ 
+Jordan Hoffmann, Sebastian Borgeaud, Arthur Mensch, Elena Buchatskaya, Trevor Cai, Eliza Rutherford, Diego de Las Casas, Lisa Anne Hendricks, Johannes Welbl, Aidan Clark, Thomas Hennigan, Eric Noland, Katherine Millican, George van den Driessche, Bogdan Damoc, Aurelia Guy, Simon Osindero, Karén Simonyan, Erich Elsen, Oriol Vinyals, Jack Rae, and Laurent Sifre.
+
+ 
+ An empirical analysis of compute-optimal large language model training.
+
+ 
+ In Advances in Neural Information Processing Systems , volume 35, pp. 30016–30030, 2022.
+
+ 
+ doi: 10.52202/068431-2176 .
+
+ 
+ URL https://proceedings.neurips.cc/paper_files/paper/2022/hash/c1e2faff6f588870935f114ebe04a3e5-Abstract-Conference.html .
+
+ 
+ 
+ Hsieh et al. (2024) 
+ 
+Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shantanu Acharya, Dima Rekesh, Fei Jia, Yang Zhang, and Boris Ginsburg.
+
+ 
+ RULER: What’s the real context size of your long-context language models?
+
+ 
+ In Conference on Language Modeling , 2024.
+
+ 
+ URL https://openreview.net/pdf?id=kIoBbc76Sy .
+
+ 
+ 
+ Hu et al. (2024) 
+ 
+Shengding Hu, Yuge Tu, Xu Han, Chaoqun He, Ganqu Cui, Xiang Long, Zhi Zheng, Yewei Fang, Yuxiang Huang, Weilin Zhao, Xinrong Zhang, Zheng Leng Thai, Kaihuo Zhang, Chongyi Wang, Yuan Yao, Chenyang Zhao, Jie Zhou, Jie Cai, Zhongwu Zhai, Ning Ding, Chao Jia, Guoyang Zeng, Dahai Li, Zhiyuan Liu, and Maosong Sun.
+
+ 
+ MiniCPM: Unveiling the potential of small language models with scalable training strategies.
+
+ 
+ arXiv preprint arXiv:2404.06395 , 2024.
+
+ 
+ URL https://arxiv.org/abs/2404.06395 .
+
+ 
+ 
+ Huang et al. (2026) 
+ 
+Benhao Huang, Chufan Shi, Junlin Chen, Shicheng Wen, Zhengzhong Liu, Eric Xing, and Xuezhe Ma.
+
+ 
+ Towards looped models done right, part i: Topology, input injection, recurrent-state design.
+
+ 
+ arXiv preprint arXiv:2610.23036 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2610.23036 .
+
+ 
+ 
+ Kang (2026) 
+ 
+Jiale Kang.
+
+ 
+ Memory attention.
+
+ 
+ arXiv preprint arXiv:2609.28399 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2609.28399 .
+
+ 
+ 
+ Lan et al. (2020) 
+ 
+Zhenzhong Lan, Mingda Chen, Sebastian Goodman, Kevin Gimpel, Piyush Sharma, and Radu Soricut.
+
+ 
+ ALBERT: A lite BERT for self-supervised learning of language representations.
+
+ 
+ In International Conference on Learning Representations , 2020.
+
+ 
+ URL https://openreview.net/pdf?id=H1eA7AEtvS .
+
+ 
+ 
+ Liang et al. (2026) 
+ 
+Cheng Liang, Tengfei Zhang, Wenjie Du, Jianyu Wu, Changlian Ma, Shuchen Pu, Ya Zhang, Yanfeng Wang, and Zhouhan Lin.
+
+ 
+ Asymmetric looped transformers: Fixed global representations for an iterative decoder.
+
+ 
+ arXiv preprint arXiv:2610.28489 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2610.28489 .
+
+ 
+ 
+ Loshchilov & Hutter (2019) 
+ 
+Ilya Loshchilov and Frank Hutter.
+
+ 
+ Decoupled weight decay regularization.
+
+ 
+ In International Conference on Learning Representations , 2019.
+
+ 
+ URL https://openreview.net/forum?id=Bkg6RiCqY7 .
+
+ 
+ 
+ Monea et al. (2026) 
+ 
+Giovanni Monea, Keshav Ramji, Yousef El-Kurdi, Luis A. Lastras, Yoav Artzi, Nathan Godey, and Ramón Fernandez Astudillo.
+
+ 
+ The surprising effectiveness of shared memory in looped transformers.
+
+ 
+ arXiv preprint arXiv:2610.02383 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2610.02383 .
+
+ 
+ 
+ O’Neill & Reid (2026) 
+ 
+James O’Neill and Fergal Reid.
+
+ 
+ Looped latent attention: Cross-loop KV compression for looped transformers.
+
+ 
+ arXiv preprint arXiv:2607.15456 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2607.15456 .
+
+ 
+ 
+ Paperno et al. (2016) 
+ 
+Denis Paperno, Germán Kruszewski, Angeliki Lazaridou, Quan Ngoc Pham, Raffaella Bernardi, Sandro Pezzelle, Marco Baroni, Gemma Boleda, and Raquel Fernández.
+
+ 
+ The LAMBADA dataset: Word prediction requiring a broad discourse context.
+
+ 
+ In Proceedings of the 54th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pp. 1525–1534, 2016.
+
+ 
+ doi: 10.18653/v1/P16-1144 .
+
+ 
+ URL https://aclanthology.org/P16-1144/ .
+
+ 
+ 
+ Penedo et al. (2024) 
+ 
+Guilherme Penedo, Hynek Kydlíček, Loubna Ben allal, Anton Lozhkov, Margaret Mitchell, Colin Raffel, Leandro Von Werra, and Thomas Wolf.
+
+ 
+ The FineWeb datasets: Decanting the web for the finest text data at scale.
+
+ 
+ In Advances in Neural Information Processing Systems , volume 37, 2024.
+
+ 
+ doi: 10.52202/079017-0970 .
+
+ 
+ URL https://proceedings.neurips.cc/paper_files/paper/2024/hash/370df50ccfdf8bde18f8f9c2d9151bda-Abstract-Datasets_and_Benchmarks_Track.html .
+
+ 
+ 
+ Prairie et al. (2026) 
+ 
+Hayden Prairie, Jacob M. Ryan, Taylor Berg-Kirkpatrick, and Daniel Y. Fu.
+
+ 
+ BeNice! closing looping’s inference-memory gap via KV-sharing.
+
+ 
+ arXiv preprint arXiv:2610.31633 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2610.31633 .
+
+ 
+ 
+ Sadhukhan et al. (2026) 
+ 
+Ranajoy Sadhukhan, Sheng Cao, Harry Dong, Changsheng Zhao, Attiano Purpura-Pontoniere, Yuandong Tian, Zechun Liu, and Beidi Chen.
+
+ 
+ STEM: Scaling transformers with embedding modules.
+
+ 
+ In International Conference on Learning Representations , 2026.
+
+ 
+ URL https://openreview.net/pdf?id=gufRimweSQ .
+
+ 
+ 
+ Sakaguchi et al. (2020) 
+ 
+Keisuke Sakaguchi, Ronan Le Bras, Chandra Bhagavatula, and Yejin Choi.
+
+ 
+ WinoGrande: An adversarial winograd schema challenge at scale.
+
+ 
+ Proceedings of the AAAI Conference on Artificial Intelligence , 34(05):8732–8740, 2020.
+
+ 
+ doi: 10.1609/aaai.v34i05.6399 .
+
+ 
+ URL https://doi.org/10.1609/aaai.v34i05.6399 .
+
+ 
+ 
+ Sanseviero & Ballantyne (2025) 
+ 
+Omar Sanseviero and Ian Ballantyne.
+
+ 
+ Introducing Gemma 3n: The developer guide.
+
+ 
+ Google Developers Blog, June 2025.
+
+ 
+ URL https://developers.googleblog.com/en/introducing-gemma-3n-developer-guide/ .
+
+ 
+ 
+ Sun et al. (2024) 
+ 
+Yutao Sun, Li Dong, Yi Zhu, Shaohan Huang, Wenhui Wang, Shuming Ma, Quanlu Zhang, Jianyong Wang, and Furu Wei.
+
+ 
+ You only cache once: Decoder-decoder architectures for language models.
+
+ 
+ In Advances in Neural Information Processing Systems , volume 37, 2024.
+
+ 
+ doi: 10.52202/079017-0235 .
+
+ 
+ URL https://proceedings.neurips.cc/paper_files/paper/2024/hash/0df38cd13520747e1e64e5b123a78ef8-Abstract-Conference.html .
+
+ 
+ 
+ Thinking Machines Lab (2026) 
+ 
+Thinking Machines Lab.
+
+ 
+ Introducing Inkling 2 Mini.
+
+ 
+ Technical blog, November 2026.
+
+ 
+ URL https://thinkingmachines.ai/news/inkling-2-mini/ .
+
+ 
+ 
+ Vaswani et al. (2017) 
+ 
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, and Illia Polosukhin.
+
+ 
+ Attention is all you need.
+
+ 
+ In Advances in Neural Information Processing Systems , volume 30, 2017.
+
+ 
+ URL https://proceedings.neurips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html .
+
+ 
+ 
+ Wang et al. (2026) 
+ 
+Shaowen Wang, Ge Zhang, Kairong Luo, Yuhao Wu, Shaofan Liu, Jiaheng Liu, Wenhao Huang, Shen Yan, and Jian Li.
+
+ 
+ SMELT: Scaling laws for compute-matched MoE looped transformers.
+
+ 
+ arXiv preprint arXiv:2609.01343 , 2026.
+
+ 
+ doi: 10.48550/arXiv.2609.01343 .
+
+ 
+ URL https://arxiv.org/abs/2609.01343 .
+
+ 
+ 
+ Welbl et al. (2017) 
+ 
+Johannes Welbl, Nelson F. Liu, and Matt Gardner.
+
+ 
+ Crowdsourcing multiple choice science questions.
+
+ 
+ In Proceedings of the 3rd Workshop on Noisy User-generated Text , pp. 94–106, 2017.
+
+ 
+ doi: 10.18653/v1/W17-4413 .
+
+ 
+ URL https://aclanthology.org/W17-4413/ .
+
+ 
+ 
+ Wu et al. (2025) 
+ 
+Bohong Wu, Mengzhao Chen, Xiang Luo, Shen Yan, Qifan Yu, Fan Xia, Tianqi Zhang, Hongrui Zhan, Zheng Zhong, Xun Zhou, Siyuan Qiao, and Xingyan Bin.
+
+ 
+ Parallel loop transformer for efficient test-time computation scaling.
+
+ 
+ arXiv preprint arXiv:2510.24824 , 2025.
+
+ 
+ URL https://arxiv.org/abs/2510.24824 .
+
+ 
+ 
+ Yang & Liu (2026) 
+ 
+Wanqi Yang and Shiwei Liu.
+
+ 
+ FlashLoop: Fast and memory-efficient looped transformers via lazy updates.
+
+ 
+ arXiv preprint arXiv:2609.29812 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2609.29812 .
+
+ 
+ 
+ Yang et al. (2024) 
+ 
+Zhen Yang, J. N. Han, Kan Wu, Ruobing Xie, An Wang, Xingwu Sun, and Zhanhui Kang.
+
+ 
+ Lossless KV cache compression to 2%.
+
+ 
+ arXiv preprint arXiv:2410.15252 , 2024.
+
+ 
+ URL https://arxiv.org/abs/2410.15252 .
+
+ 
+ 
+ Z.ai (2026) 
+ 
+Z.ai.
+
+ 
+ GLM-5.4: Toward generalized coding with our first loop transformer.
+
+ 
+ Technical blog, November 2026.
+
+ 
+ URL https://z.ai/blog/glm-5.4 .
+
+ 
+ 
+ Zellers et al. (2019) 
+ 
+Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin Choi.
+
+ 
+ HellaSwag: Can a machine really finish your sentence?
+
+ 
+ In Proceedings of the 57th Annual Meeting of the Association for Computational Linguistics , pp. 4791–4800, 2019.
+
+ 
+ doi: 10.18653/v1/P19-1472 .
+
+ 
+ URL https://aclanthology.org/P19-1472/ .
+
+ 
+ 
+ Zhou et al. (2026) 
+ 
+Tianle Zhou, Yang Zhang, Tianyu Wu, Zhuohan Wang, William Nixon, and Juncheng Yang.
+
+ 
+ LoopKV: Loop-aware KV cache compression for serving looped transformers.
+
+ 
+ arXiv preprint arXiv:2611.04137 , 2026.
+
+ 
+ URL https://arxiv.org/abs/2611.04137 .
+
+ 
+ 
+ Zhu et al. (2025) 
+ 
+Rui-Jie Zhu, Zixuan Wang, Kai Hua, Tianyu Zhang, Ziniu Li, Haoran Que, Boyi Wei, Zixin Wen, Fan Yin, He Xing, Lu Li, Jiajun Shi, Kaijing Ma, Shanda Li, Taylor Kergan, Andrew Smith, Xingwei Qu, Mude Hui, Bohong Wu, Qiyang Min, Hongzhi Huang, Xun Zhou, Wei Ye, Jiaheng Liu, Jian Yang, Yunfeng Shi, Chenghua Lin, Enduo Zhao, Tianle Cai, Ge Zhang, Wenhao Huang, Yoshua Bengio, and Jason Eshraghian.
+
+ 
+ Scaling latent reasoning via looped language models.
+
+ 
+ arXiv preprint arXiv:2510.25741 , 2025.
+
+ 
+ URL https://arxiv.org/abs/2510.25741 .
+
+ 
+ 
+ 
+ 
+ 
+
+## Appendix A Architecture and Memory Organization
+
+ 
+
+### A.1  Causal Writers, Readouts, and Cache Accounting
+
+ 
+
+#### Causal writers and readouts.
+
+ 
+ Let G be the number of consecutive physical layers per group, where G divides L , with g(\ell)=\lceil\ell/G\rceil the group of layer \ell and \ell_{g}=(g-1)G+1 its first layer. For source position j , \mathbf{h}_{\ell,j}^{(r)} is the pre-attention state at recursion r . Each group writes its base before attention in layer \ell_{g} of recursion one, and each layer execution writes its stage.
+
+ 
+ 
+ 
+ | 
+ \displaystyle\mathbf{b}_{g,j} | 
+ \displaystyle=W_{g,B}^{DKV}\mathbf{h}_{\ell_{g},j}^{(1)}, | 
+ | 
+ (21) | 
+
+ 
+ | 
+ \displaystyle\mathbf{s}_{\ell,j}^{(r)} | 
+ \displaystyle=W_{\ell,S}^{DKV}\mathbf{h}_{\ell,j}^{(r)},\quad r=1,\ldots,R, | 
+ | 
+ 
+ 
+ Each reader decodes the base \mathbf{b}_{g(\ell),j} and its current stage \mathbf{s}_{\ell,j}^{(r)} at the same source position using layer-specific projections (Eqs. ( 12 ) and ( 14 )). Full-stack sharing ( G=L ) uses one base derived from the initial token state \mathbf{h}_{j}^{(0)}=\mathbf{h}_{1,j}^{(1)} . Projection weights are shared across recursions, while stage states are specific to each layer execution.
+
+ 
+ 
+ 
+
+#### Persistent KV storage.
+
+ 
+ Decoded content keys accompany decoupled RoPE positional keys. TALA stores one width- d_{p}=32 positional state per token and physical layer, shared across recursions. For scalar size \eta bytes (two for BF16) and source length T , the grouped cache size is
+
+ 
+
+ 
+ | 
+ M_{G}(T)=\eta T\left(\frac{L}{G}d_{B}+LRd_{S}+Ld_{p}\right). | 
+ | 
+ (22) | 
+ 
+ 
+ Under full-stack sharing, the cache per token and physical layer is \eta(d_{B}/L+Rd_{S}+d_{p}) . For L=18 , R=4 , and (d_{B},d_{S})=(704,176) , this is approximately 1,550.2 bytes. KV storage counts persistent attention states and excludes temporary or reconstructed tensors.
+
+ 
+ 
+ 
+
+#### Global–local retention.
+
+ 
+ At recursion r>1 , a query at position i uses the first-recursion global history and the current recursion’s causal window of width w . Suppressing the physical-layer index, its candidate slots are
+
+ 
+
+ 
+ | 
+ \{(1,j):j\leq i\}\ \cup\ \{(r,j):j\leq i,\ i-j | 
+ 
+ 
+ Both sets are restricted to the same document. Each slot uses its source token’s base and its donor recursion’s stage through Eq. ( 14 ). The two branches share one softmax and overlapping positions remain distinct candidates. The first recursion stores the full compressed stage history with its positional states. The local branch stores decoded content keys and values and their positional states. For width d of each content key or value tensor, the persistent storage per token and physical layer is
+
+ 
+
+ 
+ | 
+ \frac{M_{\mathrm{hybrid}}(T)}{LT}=\eta\left(\frac{d_{B}}{L}+d_{S}+d_{p}+(R-1)\frac{\min(w,T)}{T}(2d+d_{p})\right). | 
+ | 
+ 
+ 
+ The first three terms account for the shared base and global stage and positional states. The last accounts for the decoded local keys and values and positional states across later recursions. The identities in Section  3.3 apply to these fixed candidate slots.
+
+ 
+ 
+ TALA+SWA uses (d_{B},d_{S},w)=(1088,272,64) , L=18 , R=4 , d=1152 , and d_{p}=32 . At T=4096 , the BF16 local term contributes 219 bytes per token per physical layer, giving 947.8889 bytes in total, or 17,062 bytes per token for the whole model. This corresponds to 19.51\times compression relative to vanilla-LT.
+
+ 
+ 
+ 
+
+#### Parameters and compute.
+
+ 
+ We count unique parameters once and include all executed recursions in the forward and backward FLOPs. Each base is constructed once per source token and sharing group.
+
+ 
+ 
+ 
+
+#### Stage-key score rank.
+
+ 
+ For a fixed physical layer, recursion, and head, let Q^{C}\in\mathbb{R}^{N_{q}\times d_{h}^{C}} denote content queries, S\in\mathbb{R}^{N_{k}\times d_{S}} source stage latents, and U_{S}^{K}\in\mathbb{R}^{d_{h}^{C}\times d_{S}} the head-specific stage-key decoder. The unmasked linear stage contribution to the content-score matrix is
+
+ 
+
+ 
+ | 
+ \Delta A=\frac{Q^{C}U_{S}^{K}S^{\top}}{\sqrt{d_{a}}},\qquad\operatorname{rank}(\Delta A)\leq d_{S}. | 
+ | 
+ (23) | 
+ 
+ 
+ Here d_{h}^{C} is the per-head content dimension d_{h} from Eq. ( 3 ), and d_{a} is the native score-scaling dimension.
+
+ 
+ 
+ 
+
+#### Attention identities.
+
+ 
+ With queries, positional scores, and legal source positions fixed, the full softmax normalizer is Z_{F}=Z_{B}\sum_{j}p_{B}(j)e^{\delta_{j}} , which yields Eq. ( 16 ). Expanding O_{F}=A_{F}(V_{B}+\Delta V) and subtracting O_{B}=A_{B}V_{B} gives Eq. ( 17 ) before the common output projection.
+
+ 
+ 
+ 
+
+#### Shared linear readouts.
+
+ 
+ Suppose a common latent c=Bx\in\mathbb{R}^{m} supports G linear readouts A_{\ell}x=U_{\ell}c . With unrestricted linear maps, exact reconstruction for all x is possible if and only if
+
+ 
+
+ 
+ | 
+ m\geq\operatorname{rank}\!\begin{bmatrix}A_{1}\\[-2.84526pt]
+\vdots\\[-2.84526pt]
+A_{G}\end{bmatrix}. | 
+ | 
+ (24) | 
+ 
+ 
+ Stacking the readouts gives A=UB , so \operatorname{rank}(A)\leq m is necessary. Conversely, a rank factorization of A supplies U and B , with zero padding when m>\operatorname{rank}(A) .
+
+ 
+ 
+ 
+ 
+
+### A.2  Memory-Reuse Diagnostic
+
+ 
+ The memory-reuse diagnostic uses full-history MHA with four recursions and the final-recursion next-token prediction objective. Token-independent key and value mixtures are learned separately for each layer, head, and reader over the legal writers in Section  3.1 . Banks are mixed at each source position before one causal attention operation. We compute scale-adjusted usage coefficients from the RMS magnitudes of valid source tokens. For two approximately 150M-parameter models trained on 10B tokens, increasing \lambda from 0 to 0.04 changes validation NLL from 2.785 to 2.784 and reduces the soft bank-count proxy from 3.412 to 2.512. All four banks are retained under simulated storage pressure.
+
+ 
+ 
+ 
+
+### A.3  Sharing Span
+
+ 
+ Table  5 reports the sweep underlying Figure  3 . All five models use 12 physical layers, four recursions, 3B training tokens, base/stage widths of 448/112, and a width-32 positional state. The span G varies from one layer to the entire stack, with a stage at every layer execution and projection weights shared across recursions.
+
+ 
+ 
+ Table 5 : Base-sharing span sweep ( L=12 , R=4 , 3B tokens, d_{B}=448 , d_{S}=112 ). KV is whole-model persistent BF16 storage per token. 
+ 
+ 
+ 
+ G 
+ Bases 
+ Params (M) 
+ Train (EF) 
+ KV (B/token) 
+ NLL \downarrow 
+
+ 
+ 
+ 
+ 1 | 
+ 12 | 
+ 157 | 
+ 10 | 
+ 22272 | 
+ 2.982 | 
+
+ 
+ 2 | 
+ 6 | 
+ 155 | 
+ 10 | 
+ 16896 | 
+ 2.954 | 
+
+ 
+ 4 | 
+ 3 | 
+ 154 | 
+ 10 | 
+ 14208 | 
+ 2.950 | 
+
+ 
+ 6 | 
+ 2 | 
+ 154 | 
+ 10 | 
+ 13312 | 
+ 2.943 | 
+
+ 
+ 12 | 
+ 1 | 
+ 153 | 
+ 10 | 
+ 12416 | 
+ 2.941 | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+
+## Appendix B Training and Looped-Transformer Experiments
+
+ 
+
+### B.1  Training and Evaluation Details
+
+ 
+
+#### Training.
+
+ 
+ The recursion-depth and compression sweeps, fixed-depth looped models, and non-loop Transformers use GPT-2 tokenization, sequence length 4,096, and packed-document causal attention with position resets. We use AdamW with (\beta_{1},\beta_{2})=(0.9,0.95) , \epsilon=10^{-8} , weight decay 0.1, and gradient clipping at 1. The global batch contains 524,288 tokens, counted as processed sequence positions. The warmup–stable–decay schedule decays the learning rate from 6\times 10^{-4} to 6\times 10^{-5} over the final 10% of updates. The 3B-token sweeps use 240 warmup steps. The four non-loop 20B extensions inherit a schedule with 264 warmup steps, which is also used for the six additional 10B attention baselines.
+
+ 
+ 
+ 
+
+#### Evaluation.
+
+ 
+ Validation NLL is averaged over valid next-token targets in 1,058 held-out documents. Downstream evaluation follows Section  4.1 , with six RULER-NIAH tasks at a context length of 4,096. For paired recursion-depth and compression comparisons, we estimate 95% confidence intervals with 10,000 document-bootstrap replicates, weighting valid next-token targets. Each principal training endpoint uses one initialization seed, and the intervals are conditional on the trained checkpoints.
+
+ 
+ 
+ 
+
+#### Fixed-depth looped Transformers.
+
+ 
+ We compare models with L=18 and R=4 trained on 20B tokens. The global–local models use a 64-token local window. Tables  6 – 8 give configurations, resources, and downstream scores, including the ablations in Section  4.6 . Figure  8 shows the training trajectories of the global–local models.
+
+ 
+ 
+ Table 6 : Configurations and resources for fixed-depth looped models trained on 20B tokens ( L=18 , R=4 ). KV is persistent BF16 bytes per token per physical layer at 4K. An asterisk denotes the first-recursion global latent. The +SWA models retain a 64-token local KV window in later recursions. Proj. denotes cross-recursion projection sharing. 
+ 
+ 
+ 
+ Model | 
+ Params (M) | 
+ FLOPs (EF) | 
+ KV | 
+ NLL \downarrow | 
+ Avg. \uparrow | 
+ NIAH \uparrow | 
+ Base | 
+ Stage / MLA | 
+ Proj. | 
+
+ 
+ Without local window | 
+
+ 
+ vanilla-LT | 
+ 452.753 | 
+ 298.141 | 
+ 18496.000 | 
+ 2.538 | 
+ 50.11 | 
+ 73.81 | 
+ – | 
+ – | 
+ – | 
+
+ 
+ LT-MLA | 
+ 414.934 | 
+ 199.211 | 
+ 1536.000 | 
+ 2.552 | 
+ 49.37 | 
+ 74.87 | 
+ – | 
+ 160/160/160/160 | 
+ tied | 
+
+ 
+ LT-MLA (wide) | 
+ 450.776 | 
+ 216.410 | 
+ 6144.000 | 
+ 2.541 | 
+ 49.93 | 
+ 63.63 | 
+ – | 
+ 736/736/736/736 | 
+ tied | 
+
+ 
+ LPT-MLA | 
+ 450.776 | 
+ 210.677 | 
+ 1536.000 | 
+ 2.552 | 
+ 49.30 | 
+ 70.18 | 
+ – | 
+ 736 ∗ | 
+ – | 
+
+ 
+ TALA | 
+ 445.937 | 
+ 213.561 | 
+ 1550.222 | 
+ 2.511 | 
+ 51.31 | 
+ 80.74 | 
+ 704 | 
+ 176/176/176/176 | 
+ tied | 
+
+ 
+ With local window | 
+
+ 
+ LPT-MLA+SWA | 
+ 444.304 | 
+ 223.889 | 
+ 1547.000 | 
+ 2.524 | 
+ 51.42 | 
+ 54.25 | 
+ – | 
+ 632 ∗ | 
+ – | 
+
+ 
+ TALA+SWA | 
+ 468.279 | 
+ 218.705 | 
+ 947.889 | 
+ 2.505 | 
+ 51.91 | 
+ 78.01 | 
+ 1088 | 
+ 272 ∗ | 
+ – | 
+
+ 
+ Additional projection and stage-allocation ablations | 
+
+ 
+ TALA (nonuniform, untied) | 
+ 477.954 | 
+ 213.341 | 
+ 1533.33 | 
+ 2.512 | 
+ 51.04 | 
+ 75.17 | 
+ 696 | 
+ 0/344/176/176 | 
+ untied | 
+
+ 
+ TALA (untied) | 
+ 478.793 | 
+ 213.561 | 
+ 1550.22 | 
+ 2.504 | 
+ 51.13 | 
+ 73.73 | 
+ 704 | 
+ 176/176/176/176 | 
+ untied | 
+
+ 
+ LT-MLA (untied) | 
+ 444.794 | 
+ 199.211 | 
+ 1536 | 
+ 2.547 | 
+ 49.56 | 
+ 68.12 | 
+ – | 
+ 160/160/160/160 | 
+ untied | 
+
+ 
+ 
+ 
+ 
+ Table 7 : Nine language-benchmark scores (%) for the fixed-depth 20B looped models and architectural ablations. Task abbreviations follow Table  1 . 
+ 
+ 
+ 
+ Model 
+ L-O \uparrow | 
+ L-S \uparrow | 
+ HS \uparrow | 
+ PIQA \uparrow | 
+ WG \uparrow | 
+ A-E \uparrow | 
+ A-C \uparrow | 
+ SciQ \uparrow | 
+ MMLU \uparrow | 
+ Avg. \uparrow | 
+
+ 
+ vanilla-LT 
+ 40.42 | 
+ 32.66 | 
+ 49.12 | 
+ 70.02 | 
+ 56.04 | 
+ 57.66 | 
+ 33.11 | 
+ 82.10 | 
+ 29.82 | 
+ 50.11 | 
+
+ 
+ LT-MLA 
+ 39.57 | 
+ 32.99 | 
+ 48.50 | 
+ 69.04 | 
+ 55.25 | 
+ 56.48 | 
+ 30.20 | 
+ 81.80 | 
+ 30.52 | 
+ 49.37 | 
+
+ 
+ LT-MLA (wide) 
+ 38.83 | 
+ 31.83 | 
+ 49.03 | 
+ 69.21 | 
+ 57.85 | 
+ 59.47 | 
+ 31.57 | 
+ 81.10 | 
+ 30.47 | 
+ 49.93 | 
+
+ 
+ LPT-MLA 
+ 40.54 | 
+ 31.96 | 
+ 48.10 | 
+ 68.77 | 
+ 54.38 | 
+ 57.95 | 
+ 31.91 | 
+ 79.70 | 
+ 30.35 | 
+ 49.30 | 
+
+ 
+ TALA 
+ 41.74 | 
+ 34.87 | 
+ 50.48 | 
+ 68.66 | 
+ 57.14 | 
+ 60.44 | 
+ 34.30 | 
+ 83.70 | 
+ 30.49 | 
+ 51.31 | 
+
+ 
+ With local window 
+
+ 
+ LPT-MLA+SWA 
+ 41.43 | 
+ 35.44 | 
+ 50.66 | 
+ 69.75 | 
+ 55.80 | 
+ 61.62 | 
+ 34.56 | 
+ 82.80 | 
+ 30.73 | 
+ 51.42 | 
+
+ 
+ TALA+SWA 
+ 42.32 | 
+ 34.76 | 
+ 51.38 | 
+ 70.29 | 
+ 57.06 | 
+ 61.53 | 
+ 34.39 | 
+ 84.30 | 
+ 31.16 | 
+ 51.91 | 
+
+ 
+ Additional stage-allocation and projection-sharing ablations 
+
+ 
+ TALA (nonuniform, untied) 
+ 41.24 | 
+ 36.50 | 
+ 50.35 | 
+ 69.31 | 
+ 55.17 | 
+ 58.96 | 
+ 33.87 | 
+ 83.60 | 
+ 30.32 | 
+ 51.04 | 
+
+ 
+ TALA (untied) 
+ 42.69 | 
+ 37.47 | 
+ 50.80 | 
+ 69.31 | 
+ 55.88 | 
+ 58.59 | 
+ 31.23 | 
+ 83.60 | 
+ 30.59 | 
+ 51.13 | 
+
+ 
+ LT-MLA (untied) 
+ 40.00 | 
+ 34.19 | 
+ 48.55 | 
+ 69.37 | 
+ 54.62 | 
+ 57.74 | 
+ 30.80 | 
+ 80.70 | 
+ 30.10 | 
+ 49.56 | 
+
+ 
+ 
+ 
+ 
+ Table 8 : Six RULER-NIAH task scores (%) at 4K for the fixed-depth 20B looped models and architectural ablations. Avg. is the unweighted task mean. 
+ 
+ 
+ 
+ Model 
+ S1 \uparrow | 
+ S2 \uparrow | 
+ S3 \uparrow | 
+ MK1 \uparrow | 
+ MV \uparrow | 
+ MQ \uparrow | 
+ Avg. \uparrow | 
+
+ 
+ Without local window 
+
+ 
+ vanilla-LT 
+ 95.00 | 
+ 95.00 | 
+ 91.40 | 
+ 47.60 | 
+ 59.70 | 
+ 54.15 | 
+ 73.81 | 
+
+ 
+ LT-MLA 
+ 100.00 | 
+ 99.00 | 
+ 87.40 | 
+ 50.20 | 
+ 55.45 | 
+ 57.15 | 
+ 74.87 | 
+
+ 
+ LT-MLA (wide) 
+ 96.60 | 
+ 96.40 | 
+ 87.80 | 
+ 44.60 | 
+ 33.55 | 
+ 22.80 | 
+ 63.63 | 
+
+ 
+ LPT-MLA 
+ 100.00 | 
+ 94.60 | 
+ 95.60 | 
+ 49.20 | 
+ 40.45 | 
+ 41.20 | 
+ 70.18 | 
+
+ 
+ TALA 
+ 96.40 | 
+ 96.80 | 
+ 85.60 | 
+ 76.20 | 
+ 63.00 | 
+ 66.45 | 
+ 80.74 | 
+
+ 
+ With local window 
+
+ 
+ LPT-MLA+SWA 
+ 98.00 | 
+ 63.60 | 
+ 44.60 | 
+ 56.40 | 
+ 34.40 | 
+ 28.50 | 
+ 54.25 | 
+
+ 
+ TALA+SWA 
+ 100.00 | 
+ 97.60 | 
+ 90.00 | 
+ 63.60 | 
+ 59.90 | 
+ 56.95 | 
+ 78.01 | 
+
+ 
+ Additional stage-allocation and projection-sharing ablations 
+
+ 
+ TALA (nonuniform, untied) 
+ 99.40 | 
+ 97.80 | 
+ 87.20 | 
+ 77.60 | 
+ 45.20 | 
+ 43.85 | 
+ 75.17 | 
+
+ 
+ TALA (untied) 
+ 98.40 | 
+ 99.80 | 
+ 79.40 | 
+ 48.20 | 
+ 60.20 | 
+ 56.40 | 
+ 73.73 | 
+
+ 
+ LT-MLA (untied) 
+ 99.80 | 
+ 93.60 | 
+ 85.60 | 
+ 44.40 | 
+ 40.20 | 
+ 45.10 | 
+ 68.12 | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Figure 8 : Training trajectories with global–local memory sharing (20B tokens, 64-token local window). Smoothing, line styles, and stable-phase comparisons follow Figure  5 . 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+### B.2  IsoFLOPs Model Configurations
+
+ 
+
+#### Model configurations.
+
+ 
+ All four architectures use four recursions. The four compute budgets are 3\times 10^{18} , 10^{19} , 3\times 10^{19} , and 10^{20} FLOPs. The corresponding depth grids are \{6,8,10,12,14,16\} , \{8,10,12,14,16,18\} , \{12,14,16,18,20,22\} , and \{16,18,20,22,24\} , respectively. Each token budget is set from the model’s training FLOPs per token. The three latent architectures have approximately matched KV budgets, and vanilla-LT uses independent dense KV at every recursion. Each architecture contributes 23 model–data allocations, for 92 in total. Tables  9 and  11 report the configurations and individual retrieval scores.
+
+ 
+ 
+ Table 9 : Model configurations for the IsoFLOPs study ( R=4 ). Hidden, FFN, and head counts refer to LT-MLA and TALA. LT-MLA lists the latent width per recursion, LPT-MLA the first-recursion width derived from cache accounting, and TALA the base/stage widths. Parameters are in millions. 
+ 
+ 
+ 
+ Layers 
+ Hidden 
+ FFN 
+ Heads 
+ Content latent widths 
+ Parameters (M) 
+
+ 
+ 
+ 
+ | 
+ 
+ 
+ 
+ LT-MLA 
+ LPT-MLA 
+ TALA (B/S) 
+ vanilla-LT 
+ LT-MLA 
+ LPT-MLA 
+ TALA 
+
+ 
+ 6 | 
+ 384 | 
+ 1536 | 
+ 6 | 
+ 32 | 
+ 224 | 
+ 192/48 | 
+ 34 | 
+ 32 | 
+ 34 | 
+ 33 | 
+
+ 
+ 8 | 
+ 512 | 
+ 2048 | 
+ 8 | 
+ 56 | 
+ 320 | 
+ 288/72 | 
+ 60 | 
+ 57 | 
+ 60 | 
+ 60 | 
+
+ 
+ 10 | 
+ 640 | 
+ 2560 | 
+ 10 | 
+ 72 | 
+ 384 | 
+ 352/88 | 
+ 100 | 
+ 93 | 
+ 99 | 
+ 98 | 
+
+ 
+ 12 | 
+ 768 | 
+ 3072 | 
+ 12 | 
+ 96 | 
+ 480 | 
+ 448/112 | 
+ 156 | 
+ 144 | 
+ 155 | 
+ 153 | 
+
+ 
+ 14 | 
+ 896 | 
+ 3584 | 
+ 14 | 
+ 120 | 
+ 576 | 
+ 544/136 | 
+ 231 | 
+ 213 | 
+ 230 | 
+ 228 | 
+
+ 
+ 16 | 
+ 1024 | 
+ 4096 | 
+ 16 | 
+ 136 | 
+ 640 | 
+ 608/152 | 
+ 329 | 
+ 302 | 
+ 327 | 
+ 323 | 
+
+ 
+ 18 | 
+ 1152 | 
+ 4608 | 
+ 18 | 
+ 160 | 
+ 736 | 
+ 704/176 | 
+ 453 | 
+ 415 | 
+ 451 | 
+ 446 | 
+
+ 
+ 20 | 
+ 1280 | 
+ 5120 | 
+ 20 | 
+ 184 | 
+ 832 | 
+ 800/200 | 
+ 606 | 
+ 554 | 
+ 604 | 
+ 598 | 
+
+ 
+ 22 | 
+ 1408 | 
+ 5632 | 
+ 22 | 
+ 200 | 
+ 896 | 
+ 864/216 | 
+ 791 | 
+ 723 | 
+ 788 | 
+ 779 | 
+
+ 
+ 24 | 
+ 1536 | 
+ 6144 | 
+ 24 | 
+ 224 | 
+ 992 | 
+ 960/240 | 
+ 1013 | 
+ 924 | 
+ 1009 | 
+ 998 | 
+
+ 
+ 
+ 
+ 
+ 
+
+#### Loss-surface fitting.
+
+ 
+ Let f=F/10^{9} , d=D/10^{10} , and c=C/10^{19}=fd , with F the training FLOPs per token and D the number of training tokens. We fit a separate loss surface for each architecture:
+
+ 
+
+ 
+ | 
+ \widehat{\mathcal{L}}(f,d)=E+Af^{-\alpha}+Kd^{-\beta}. | 
+ | 
+ (25) | 
+ 
+ 
+ Let \theta=(E,\log A,\log K,\alpha,\beta) and let y_{i} be the observed validation NLL. The objective uses Huber loss on log-NLL residuals:
+
+ 
+
+ 
+ | 
+ \min_{\theta}\sum_{i}\rho_{10^{-3}}\!\left(\log\widehat{\mathcal{L}}_{\theta}(f_{i},d_{i})-\log y_{i}\right). | 
+ | 
+ (26) | 
+ 
+ 
+ We use bounded nonlinear least squares with 48 initializations and select the fit with the lowest objective. Table  10 reports the coefficients.
+
+ 
+ 
+ 
+
+#### Compute-optimal frontier.
+
+ 
+ At fixed c , substituting d=c/f gives
+
+ 
+
+ 
+ | 
+ \widehat{\mathcal{L}}_{c}(f)=E+Af^{-\alpha}+Kc^{-\beta}f^{\beta}. | 
+ | 
+ (27) | 
+ 
+ 
+ For A,K,\alpha,\beta>0 , this expression is strictly convex in \log f . The first-order condition is \alpha Af^{-\alpha}=\beta Kc^{-\beta}f^{\beta} . Set q=(\alpha A/(\beta K))^{1/(\alpha+\beta)} . Then
+
+ 
+
+ 
+ | 
+ f^{*}(c)=qc^{\beta/(\alpha+\beta)},\qquad d^{*}(c)=q^{-1}c^{\alpha/(\alpha+\beta)}. | 
+ | 
+ (28) | 
+ 
+ 
+ The resulting frontier is
+
+ 
+
+ 
+ | 
+ \widehat{\mathcal{L}}^{*}(C)=E+H(C/10^{19})^{-\gamma},\quad H=Aq^{-\alpha}+Kq^{\beta},\quad\gamma=\frac{\alpha\beta}{\alpha+\beta}. | 
+ | 
+ (29) | 
+ 
+ 
+ At target NLL y>E , the fitted compute requirement is C_{y}=10^{19}[H/(y-E)]^{1/\gamma} . TALA’s relative compute saving against a baseline is 1-C_{y,\mathrm{TALA}}/C_{y,\mathrm{baseline}} . Figure  4 uses solid curves for fitted optima within the convex hull of observed (\log F,\log D) allocations and dashed curves for extrapolation.
+
+ 
+ 
+ Table 10 : Huber loss-surface fits for the four scaling architectures (23 allocations each). F , D , and C are normalized by 10^{9} , 10^{10} , and 10^{19} , respectively. The vanilla-LT fit reaches the upper bound on \beta (1.2). 
+ 
+ 
+ 
+ Architecture 
+ n 
+ E 
+ A 
+ K 
+ \alpha 
+ \beta 
+ H 
+ \gamma 
+
+ 
+ 
+ 
+ vanilla-LT 
+ 23 
+ 2.264080 | 
+ 1.008245 | 
+ 0.035999 | 
+ 0.354361 | 
+ 1.200000 | 
+ 0.806786 | 
+ 0.273574 | 
+
+ 
+ LT-MLA 
+ 23 
+ 2.017469 | 
+ 0.888153 | 
+ 0.236804 | 
+ 0.377758 | 
+ 0.514708 | 
+ 1.003189 | 
+ 0.217863 | 
+
+ 
+ LPT-MLA 
+ 23 
+ 2.048879 | 
+ 0.943913 | 
+ 0.114198 | 
+ 0.284817 | 
+ 0.775885 | 
+ 0.957837 | 
+ 0.208339 | 
+
+ 
+ TALA 
+ 23 
+ 1.955788 | 
+ 0.835977 | 
+ 0.264435 | 
+ 0.350556 | 
+ 0.429093 | 
+ 0.991418 | 
+ 0.192934 | 
+
+ 
+ 
+ 
+ 
+ Table 11 : Six RULER-NIAH task scores (%) at 4K for the selected checkpoints in Table  1 . Avg. is the unweighted task mean. \dagger See Table  1 for the evaluation-sample qualification. 
+ 
+ 
+ 
+ Model 
+ S1 \uparrow | 
+ S2 \uparrow | 
+ S3 \uparrow | 
+ MK1 \uparrow | 
+ MV \uparrow | 
+ MQ \uparrow | 
+ Avg. \uparrow | 
+
+ 
+ 3\times 10^{18} FLOPs 
+
+ 
+ vanilla-LT 
+ 60.20 | 
+ 59.80 | 
+ 0.60 | 
+ 10.80 | 
+ 8.80 | 
+ 0.00 | 
+ 23.37 | 
+
+ 
+ LT-MLA 
+ 16.00 | 
+ 3.20 | 
+ 1.00 | 
+ 7.20 | 
+ 2.90 | 
+ 0.05 | 
+ 5.06 | 
+
+ 
+ LPT-MLA 
+ 73.40 | 
+ 26.00 | 
+ 4.40 | 
+ 19.60 | 
+ 13.75 | 
+ 9.15 | 
+ 24.38 | 
+
+ 
+ TALA 
+ 82.20 | 
+ 71.60 | 
+ 2.80 | 
+ 25.80 | 
+ 19.85 | 
+ 3.30 | 
+ 34.26 | 
+
+ 
+ 10^{19} FLOPs 
+
+ 
+ vanilla-LT 
+ 90.80 | 
+ 85.80 | 
+ 34.40 | 
+ 21.60 | 
+ 9.60 | 
+ 0.90 | 
+ 40.52 | 
+
+ 
+ LT-MLA 
+ 95.20 | 
+ 98.60 | 
+ 78.00 | 
+ 28.00 | 
+ 16.50 | 
+ 15.10 | 
+ 55.23 | 
+
+ 
+ LPT-MLA 
+ 98.20 | 
+ 56.20 | 
+ 11.60 | 
+ 27.20 | 
+ 21.55 | 
+ 11.35 | 
+ 37.68 | 
+
+ 
+ TALA 
+ 90.60 | 
+ 98.40 | 
+ 55.40 | 
+ 34.00 | 
+ 21.75 | 
+ 14.90 | 
+ 52.51 | 
+
+ 
+ 3\times 10^{19} FLOPs 
+
+ 
+ vanilla-LT 
+ 98.40 | 
+ 96.20 | 
+ 59.80 | 
+ 32.00 | 
+ 9.65 | 
+ 4.70 | 
+ 50.13 | 
+
+ 
+ LT-MLA 
+ 99.00 | 
+ 100.00 | 
+ 87.60 | 
+ 29.60 | 
+ 21.20 | 
+ 22.10 | 
+ 59.92 | 
+
+ 
+ LPT-MLA † 
+ 99.60 | 
+ 98.20 | 
+ 55.20 | 
+ 26.00 | 
+ 20.65 | 
+ 22.70 | 
+ 53.73 | 
+
+ 
+ TALA 
+ 99.80 | 
+ 99.20 | 
+ 89.60 | 
+ 39.80 | 
+ 24.20 | 
+ 27.55 | 
+ 63.36 | 
+
+ 
+ 10^{20} FLOPs 
+
+ 
+ vanilla-LT 
+ 99.20 | 
+ 59.60 | 
+ 61.60 | 
+ 36.00 | 
+ 18.70 | 
+ 13.95 | 
+ 48.18 | 
+
+ 
+ LT-MLA 
+ 99.80 | 
+ 99.40 | 
+ 65.00 | 
+ 35.60 | 
+ 45.80 | 
+ 45.90 | 
+ 65.25 | 
+
+ 
+ LPT-MLA † 
+ 100.00 | 
+ 99.80 | 
+ 96.20 | 
+ 42.60 | 
+ 35.75 | 
+ 34.50 | 
+ 68.14 | 
+
+ 
+ TALA 
+ 90.00 | 
+ 98.80 | 
+ 91.40 | 
+ 54.80 | 
+ 56.70 | 
+ 57.15 | 
+ 74.81 | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+## Appendix C Additional Non-Loop Transformer Experiments
+
+ 
+
+### C.1  Architecture Variants and Complete 10B Results
+
+ 
+ All 32 configurations use an 18-layer Transformer with hidden width 1,152, FFN width 4,608, and 18 query heads of width 64, trained on 10B tokens. Table  12 groups the models by architectural design. Tables  13 and  14 report individual language and retrieval scores.
+
+ 
+ 
+
+#### Standard attention and cross-layer sharing.
+
+ 
+ At matched KV capacity, TALA achieves lower validation NLL and higher downstream averages than MLA and CLLA-2. TALA (realloc.) redistributes the first-layer stage capacity to the base and subsequent stages, improving validation NLL and language-benchmark performance, with slightly lower NIAH than the default TALA.
+
+ 
+ 
+ 
+
+#### Compression tiers.
+
+ 
+ TALA improves over cache-matched MLA at both nominal 16-fold and 32-fold compression. At the 16-fold tier, it also outperforms MLA with four times the cache on all three quality metrics. At the 32-fold tier, the wider MLA performs better on these metrics.
+
+ 
+ 
+ 
+
+#### Base/stage capacity allocation.
+
+ 
+ We vary the base/stage widths over 0/264 , 288/248 , 576/232 , and 864/216 at a fixed KV capacity of 10,656 bytes per token. Validation NLL improves monotonically as the base width increases, and NIAH peaks at the 576/232 allocation. Appendix  D analyzes the matching functions of these models.
+
+ 
+ 
+ 
+
+#### Token tables and direct token readouts.
+
+ 
+ The following variants test whether token identity should enter the keys, the values, or both, and whether to represent it with a learned table or a projection of the existing input embedding. Let x_{j} be the source token ID and \mathbf{e}_{j} its input embedding.
+
+ 
+ 
+ MemAtten constructs the value from the contextual content key before positional encoding, plus a layer-specific token lookup with per-head RMS normalization. It replaces the independent contextual value projection. MHA+KV tables retains both standard MHA projections and adds a separate normalized lookup to each path. The key addition precedes positional encoding, and neither table is shared across layers. MHA+VTable and MHA+KTable keep the same contextual MHA and add a table only to the indicated path. At equal parameter count and cache, the value-only model has lower validation NLL (2.617 vs. 2.644), while the key-only model has higher NIAH (60.13% vs. 57.46%). Using both tables improves both metrics over either single-table variant at the cost of a second table per layer.
+
+ 
+ 
+ TALA (learned table) replaces the embedding projection that forms the base with one learned 864-dimensional lookup shared across all layers. It keeps the layer-specific base readers and 216-dimensional contextual MLA stage. With the same cache as TALA, the larger lookup lowers validation NLL from 2.654 to 2.647 and yields lower Commonsense and NIAH averages.
+
+ 
+ 
+ MHA+DirectKV and MLA+DirectKV use two independent full-width linear maps of \mathbf{e}_{j} at each layer, adding their outputs to the contextual key and value at the same source position. Their contextual paths use dense MHA and a 216-dimensional MLA latent, respectively. These variants test direct embedding readouts in place of a factorized token path. Both store full content keys and values in the reported cache. MHA+DirectKV improves all three quality metrics over MHA with additional parameters and compute. MLA+DirectKV uses a larger cache than TALA and scores lower on all three metrics in this comparison.
+
+ 
+ 
+ 
+
+#### Base factorization.
+
+ 
+ MHA+Base adds TALA’s 864-dimensional embedding-derived base to standard dense contextual MHA. Each layer applies its own key and value up-projections to the base, and the resulting keys and values use one attention softmax. This tests the shared base alongside a dense contextual path. At the same cache as MHA, adding the base lowers validation NLL from 2.672 to 2.648 and raises the Commonsense mean from 45.26% to 47.20%, while NIAH decreases from 58.97% to 55.48%.
+
+ 
+ 
+ TALA (split Base, 1:1) and TALA (split Base, 1:2) each project \mathbf{e}_{j} into independent key and value latents shared across layers. Their respective key/value widths are 432/432 and 288/576. Each layer decodes the two bases separately and keeps a single 216-dimensional contextual stage for both paths. This comparison holds total base width, model size, training compute, and KV capacity fixed. Allocating more of the base to values raises NIAH from 65.48% to 72.41%, with similar validation NLL and a slightly lower Commonsense mean.
+
+ 
+ 
+ 
+
+#### Context-augmented base writers.
+
+ 
+ These four variants test whether the base benefits from local context before the first attention layer. All keep the base width at 864 and the contextual stage width at 216, with the same persistent cache of 10,656 bytes per token. Context is restricted to the current packed document.
+
+ 
+ 
+ TALA (bigram) adds a learned linear projection of the preceding embedding to the current-token base. TALA (conv) applies a width-four causal depthwise filter over the current and three preceding embeddings before the base projection. Out-of-document embeddings contribute zero in both variants. TALA (gated Base) averages the available previous three embeddings and projects that mean into an elementwise 1+\tanh(\cdot) gate on the current-token base. The context vector is zero at document starts. TALA (hash) maps the ordered previous/current token pair to a row of a learned 65{,}536\times 64 table. A learned projection maps the row to width 864 and adds it to the current-token base. A start-of-document sentinel supplies the previous-token ID at boundaries.
+
+ 
+ 
+ The additions test complementary ways to use local context, from injecting neighboring embeddings to modulating the token’s features or learning a discrete pair representation. The gated base gives the highest NIAH in this group (77.14% vs. 71.70% for the token-only base), with the same displayed validation NLL. The hashed variant reaches the lowest NLL in the group (2.651) and has the lowest NIAH (62.89%). All four preserve cache size, and their relative quality depends on the metric.
+
+ 
+ 
+ Table 12 : Non-loop Transformer variants trained on 10B tokens. KV is whole-model persistent BF16 bytes per token at 4K, and FLOPs are in 10^{18} . CS and NIAH are the two mean benchmark scores (%). The fixed-cache allocation sweep uses MLA and TALA as endpoints. 
+ 
+ 
+ 
+ 
+ 
+ Model 
+ 
+ 
+ 
+ Configuration 
+ 
+ Params (M) 
+ FLOPs (EF) 
+ KV 
+ NLL \downarrow 
+ CS \uparrow 
+ NIAH \uparrow 
+
+ 
+ 
+ 
+ Standard attention and cross-layer sharing | 
+
+ 
+ 
+ 
+ MHA 
+ | 
+ 
+ 
+ Independent dense KV 
+ | 
+ 452.752 | 
+ 29.777 | 
+ 84,096 | 
+ 2.672 | 
+ 45.26 | 
+ 58.97 | 
+
+ 
+ 
+ 
+ GQA-3 
+ | 
+ 
+ 
+ 3 KV heads 
+ | 
+ 412.939 | 
+ 27.388 | 
+ 14,976 | 
+ 2.699 | 
+ 44.81 | 
+ 42.94 | 
+
+ 
+ 
+ 
+ GQA-6 
+ | 
+ 
+ 
+ 6 KV heads 
+ | 
+ 420.902 | 
+ 27.866 | 
+ 28,800 | 
+ 2.691 | 
+ 45.02 | 
+ 53.81 | 
+
+ 
+ 
+ 
+ MLA 
+ | 
+ 
+ 
+ Independent MLA, small cache 
+ | 
+ 421.404 | 
+ 27.896 | 
+ 10,656 | 
+ 2.699 | 
+ 45.21 | 
+ 56.94 | 
+
+ 
+ 
+ 
+ MLA (wide) 
+ | 
+ 
+ 
+ Independent MLA, large cache 
+ | 
+ 476.661 | 
+ 31.210 | 
+ 42,624 | 
+ 2.684 | 
+ 45.93 | 
+ 59.60 | 
+
+ 
+ 
+ 
+ CLA-2 
+ | 
+ 
+ 
+ Shared KV over 2 layers 
+ | 
+ 428.864 | 
+ 28.344 | 
+ 42,624 | 
+ 2.683 | 
+ 45.24 | 
+ 43.18 | 
+
+ 
+ 
+ 
+ CLLA-2 
+ | 
+ 
+ 
+ Shared latent over 2 layers 
+ | 
+ 432.353 | 
+ 28.553 | 
+ 10,656 | 
+ 2.678 | 
+ 45.47 | 
+ 58.80 | 
+
+ 
+ 
+ 
+ YOCO-SWA 
+ | 
+ 
+ 
+ Global–local memory 
+ | 
+ 418.912 | 
+ 27.224 | 
+ 14,976 | 
+ 2.681 | 
+ 45.81 | 
+ 21.79 | 
+
+ 
+ 
+ 
+ TALA 
+ | 
+ 
+ 
+ Shared base + stage (864/216) 
+ | 
+ 455.245 | 
+ 29.926 | 
+ 10,656 | 
+ 2.654 | 
+ 46.87 | 
+ 71.70 | 
+
+ 
+ 
+ 
+ TALA (realloc.) 
+ | 
+ 
+ 
+ Reallocated base/stage (944/224) 
+ | 
+ 458.379 | 
+ 30.114 | 
+ 10,656 | 
+ 2.650 | 
+ 47.01 | 
+ 70.71 | 
+
+ 
+ Cache-compression tiers | 
+
+ 
+ 
+ 
+ TALA (16 \times ) 
+ | 
+ 
+ 
+ Matched small cache 
+ | 
+ 427.318 | 
+ 28.251 | 
+ 5,376 | 
+ 2.673 | 
+ 46.03 | 
+ 71.38 | 
+
+ 
+ 
+ 
+ MLA (16 \times ) 
+ | 
+ 
+ 
+ Matched small cache 
+ | 
+ 412.278 | 
+ 27.348 | 
+ 5,376 | 
+ 2.709 | 
+ 44.45 | 
+ 60.65 | 
+
+ 
+ 
+ 
+ MLA (4 \times cache, 
+ 16 \times tier) 
+ | 
+ 
+ 
+ 4-fold larger cache 
+ | 
+ 440.155 | 
+ 29.020 | 
+ 21,504 | 
+ 2.684 | 
+ 45.39 | 
+ 47.37 | 
+
+ 
+ 
+ 
+ TALA (32 \times ) 
+ | 
+ 
+ 
+ Matched small cache 
+ | 
+ 412.424 | 
+ 27.357 | 
+ 2,560 | 
+ 2.709 | 
+ 44.40 | 
+ 52.00 | 
+
+ 
+ 
+ 
+ MLA (32 \times ) 
+ | 
+ 
+ 
+ Matched small cache 
+ | 
+ 407.410 | 
+ 27.056 | 
+ 2,560 | 
+ 2.749 | 
+ 42.80 | 
+ 36.77 | 
+
+ 
+ 
+ 
+ MLA (4 \times cache, 
+ 32 \times tier) 
+ | 
+ 
+ 
+ 4-fold larger cache 
+ | 
+ 420.685 | 
+ 27.852 | 
+ 10,240 | 
+ 2.694 | 
+ 45.28 | 
+ 54.06 | 
+
+ 
+ Base/stage capacity allocation | 
+
+ 
+ 
+ 
+ TALA (288/248) 
+ | 
+ 
+ 
+ Base/stage widths 288/248 
+ | 
+ 432.684 | 
+ 28.572 | 
+ 10,656 | 
+ 2.666 | 
+ 45.97 | 
+ 62.52 | 
+
+ 
+ 
+ 
+ TALA (576/232) 
+ | 
+ 
+ 
+ Base/stage widths 576/232 
+ | 
+ 443.965 | 
+ 29.249 | 
+ 10,656 | 
+ 2.657 | 
+ 46.55 | 
+ 76.97 | 
+
+ 
+ Token tables and direct token readouts | 
+
+ 
+ 
+ 
+ MemAtten 
+ | 
+ 
+ 
+ Separate learned token memory 
+ | 
+ 1,470.995 | 
+ 28.344 | 
+ 84,096 | 
+ 2.623 | 
+ 46.56 | 
+ 48.81 | 
+
+ 
+ 
+ 
+ MHA+KV tables 
+ | 
+ 
+ 
+ Independent K and V tables 
+ | 
+ 2,537.013 | 
+ 29.777 | 
+ 84,096 | 
+ 2.606 | 
+ 46.52 | 
+ 63.68 | 
+
+ 
+ 
+ 
+ MHA+VTable 
+ | 
+ 
+ 
+ Value table only 
+ | 
+ 1,494.882 | 
+ 29.777 | 
+ 84,096 | 
+ 2.617 | 
+ 46.52 | 
+ 57.46 | 
+
+ 
+ 
+ 
+ MHA+KTable 
+ | 
+ 
+ 
+ Key table only 
+ | 
+ 1,494.882 | 
+ 29.777 | 
+ 84,096 | 
+ 2.644 | 
+ 45.21 | 
+ 60.13 | 
+
+ 
+ 
+ 
+ TALA (learned table) 
+ | 
+ 
+ 
+ Learned base lookup 
+ | 
+ 497.672 | 
+ 29.866 | 
+ 10,656 | 
+ 2.647 | 
+ 46.38 | 
+ 62.31 | 
+
+ 
+ 
+ 
+ MHA+DirectKV 
+ | 
+ 
+ 
+ Direct token K/V readout 
+ | 
+ 500.528 | 
+ 32.643 | 
+ 84,096 | 
+ 2.663 | 
+ 45.94 | 
+ 60.61 | 
+
+ 
+ 
+ 
+ MLA+DirectKV 
+ | 
+ 
+ 
+ Direct token K/V readout 
+ | 
+ 466.193 | 
+ 30.583 | 
+ 84,096 | 
+ 2.677 | 
+ 46.01 | 
+ 61.65 | 
+
+ 
+ Base factorization | 
+
+ 
+ 
+ 
+ MHA+Base 
+ | 
+ 
+ 
+ Shared latent with dense MHA 
+ | 
+ 489.580 | 
+ 31.987 | 
+ 84,096 | 
+ 2.648 | 
+ 47.20 | 
+ 55.48 | 
+
+ 
+ 
+ 
+ TALA (split Base, 1:1) 
+ | 
+ 
+ 
+ Separate K/V base, 1:1 
+ | 
+ 437.329 | 
+ 28.851 | 
+ 10,656 | 
+ 2.659 | 
+ 46.46 | 
+ 65.48 | 
+
+ 
+ 
+ 
+ TALA (split Base, 1:2) 
+ | 
+ 
+ 
+ Separate K/V base, 1:2 
+ | 
+ 437.329 | 
+ 28.851 | 
+ 10,656 | 
+ 2.658 | 
+ 46.23 | 
+ 72.41 | 
+
+ 
+ Context-augmented base writers | 
+
+ 
+ 
+ 
+ TALA (bigram) 
+ | 
+ 
+ 
+ Adjacent token input 
+ | 
+ 456.241 | 
+ 29.986 | 
+ 10,656 | 
+ 2.655 | 
+ 46.39 | 
+ 73.80 | 
+
+ 
+ 
+ 
+ TALA (conv) 
+ | 
+ 
+ 
+ Causal depthwise convolution 
+ | 
+ 455.249 | 
+ 29.926 | 
+ 10,656 | 
+ 2.654 | 
+ 46.29 | 
+ 72.87 | 
+
+ 
+ 
+ 
+ TALA (gated Base) 
+ | 
+ 
+ 
+ Context-dependent gate 
+ | 
+ 456.241 | 
+ 29.986 | 
+ 10,656 | 
+ 2.654 | 
+ 46.66 | 
+ 77.14 | 
+
+ 
+ 
+ 
+ TALA (hash) 
+ | 
+ 
+ 
+ Hashed bigram table 
+ | 
+ 459.495 | 
+ 29.929 | 
+ 10,656 | 
+ 2.651 | 
+ 46.80 | 
+ 62.89 | 
+
+ 
+ 
+ 
+ 
+ Table 13 : Nine language-benchmark scores (%) for the 32 non-loop Transformer configurations trained on 10B tokens. Task abbreviations follow Table  1 . 
+ 
+ 
+ 
+ Model 
+ 
+ 
+ L-O 
+ 
+ 
+ 
+ L-S 
+ 
+ 
+ 
+ HS 
+ 
+ 
+ 
+ PIQA 
+ 
+ 
+ 
+ WG 
+ 
+ 
+ 
+ A-E 
+ 
+ 
+ 
+ A-C 
+ 
+ 
+ 
+ SciQ 
+ 
+ 
+ 
+ MMLU 
+ 
+ 
+ 
+ Avg. \scriptstyle\uparrow 
+ 
+
+ 
+ 
+ 
+ TALA | 
+ 
+ 
+ 35.80 
+ | 
+ 
+ 
+ 30.16 
+ | 
+ 
+ 
+ 42.59 
+ | 
+ 
+ 
+ 67.30 
+ | 
+ 
+ 
+ 52.72 
+ | 
+ 
+ 
+ 55.18 
+ | 
+ 
+ 
+ 29.95 
+ | 
+ 
+ 
+ 79.00 
+ | 
+ 
+ 
+ 29.09 
+ | 
+ 
+ 
+ 46.87 
+ | 
+
+ 
+ MLA | 
+ 
+ 
+ 34.00 
+ | 
+ 
+ 
+ 27.52 
+ | 
+ 
+ 
+ 40.67 
+ | 
+ 
+ 
+ 67.03 
+ | 
+ 
+ 
+ 52.72 
+ | 
+ 
+ 
+ 53.70 
+ | 
+ 
+ 
+ 28.33 
+ | 
+ 
+ 
+ 74.40 
+ | 
+ 
+ 
+ 28.54 
+ | 
+ 
+ 
+ 45.21 
+ | 
+
+ 
+ MLA (wide) | 
+ 
+ 
+ 35.07 
+ | 
+ 
+ 
+ 28.51 
+ | 
+ 
+ 
+ 41.54 
+ | 
+ 
+ 
+ 66.16 
+ | 
+ 
+ 
+ 52.96 
+ | 
+ 
+ 
+ 54.34 
+ | 
+ 
+ 
+ 29.10 
+ | 
+ 
+ 
+ 77.20 
+ | 
+ 
+ 
+ 28.55 
+ | 
+ 
+ 
+ 45.93 
+ | 
+
+ 
+ MHA+DirectKV | 
+ 
+ 
+ 35.38 
+ | 
+ 
+ 
+ 29.79 
+ | 
+ 
+ 
+ 42.33 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 51.38 
+ | 
+ 
+ 
+ 53.24 
+ | 
+ 
+ 
+ 28.07 
+ | 
+ 
+ 
+ 78.00 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 45.94 
+ | 
+
+ 
+ MHA | 
+ 
+ 
+ 33.63 
+ | 
+ 
+ 
+ 26.63 
+ | 
+ 
+ 
+ 41.82 
+ | 
+ 
+ 
+ 67.19 
+ | 
+ 
+ 
+ 52.49 
+ | 
+ 
+ 
+ 53.83 
+ | 
+ 
+ 
+ 28.33 
+ | 
+ 
+ 
+ 74.30 
+ | 
+ 
+ 
+ 29.15 
+ | 
+ 
+ 
+ 45.26 
+ | 
+
+ 
+ MemAtten | 
+ 
+ 
+ 34.93 
+ | 
+ 
+ 
+ 29.48 
+ | 
+ 
+ 
+ 43.91 
+ | 
+ 
+ 
+ 68.17 
+ | 
+ 
+ 
+ 53.04 
+ | 
+ 
+ 
+ 54.84 
+ | 
+ 
+ 
+ 30.29 
+ | 
+ 
+ 
+ 74.70 
+ | 
+ 
+ 
+ 29.68 
+ | 
+ 
+ 
+ 46.56 
+ | 
+
+ 
+ MHA+KV tables | 
+ 
+ 
+ 35.77 
+ | 
+ 
+ 
+ 29.42 
+ | 
+ 
+ 
+ 44.36 
+ | 
+ 
+ 
+ 68.72 
+ | 
+ 
+ 
+ 50.91 
+ | 
+ 
+ 
+ 54.34 
+ | 
+ 
+ 
+ 29.18 
+ | 
+ 
+ 
+ 76.60 
+ | 
+ 
+ 
+ 29.42 
+ | 
+ 
+ 
+ 46.52 
+ | 
+
+ 
+ MHA+VTable | 
+ 
+ 
+ 35.86 
+ | 
+ 
+ 
+ 29.28 
+ | 
+ 
+ 
+ 43.56 
+ | 
+ 
+ 
+ 67.41 
+ | 
+ 
+ 
+ 53.20 
+ | 
+ 
+ 
+ 55.05 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 75.80 
+ | 
+ 
+ 
+ 29.48 
+ | 
+ 
+ 
+ 46.52 
+ | 
+
+ 
+ MHA+KTable | 
+ 
+ 
+ 33.42 
+ | 
+ 
+ 
+ 26.53 
+ | 
+ 
+ 
+ 42.73 
+ | 
+ 
+ 
+ 67.63 
+ | 
+ 
+ 
+ 51.14 
+ | 
+ 
+ 
+ 53.75 
+ | 
+ 
+ 
+ 27.90 
+ | 
+ 
+ 
+ 75.20 
+ | 
+ 
+ 
+ 28.55 
+ | 
+ 
+ 
+ 45.21 
+ | 
+
+ 
+ TALA (learned table) | 
+ 
+ 
+ 35.53 
+ | 
+ 
+ 
+ 29.58 
+ | 
+ 
+ 
+ 42.71 
+ | 
+ 
+ 
+ 66.97 
+ | 
+ 
+ 
+ 52.88 
+ | 
+ 
+ 
+ 55.01 
+ | 
+ 
+ 
+ 27.90 
+ | 
+ 
+ 
+ 77.80 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 46.38 
+ | 
+
+ 
+ MLA+DirectKV | 
+ 
+ 
+ 35.57 
+ | 
+ 
+ 
+ 30.16 
+ | 
+ 
+ 
+ 42.03 
+ | 
+ 
+ 
+ 67.68 
+ | 
+ 
+ 
+ 53.04 
+ | 
+ 
+ 
+ 54.08 
+ | 
+ 
+ 
+ 27.65 
+ | 
+ 
+ 
+ 75.20 
+ | 
+ 
+ 
+ 28.66 
+ | 
+ 
+ 
+ 46.01 
+ | 
+
+ 
+ TALA (16 \times ) | 
+ 
+ 
+ 36.29 
+ | 
+ 
+ 
+ 27.67 
+ | 
+ 
+ 
+ 42.38 
+ | 
+ 
+ 
+ 67.19 
+ | 
+ 
+ 
+ 53.20 
+ | 
+ 
+ 
+ 53.24 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 76.30 
+ | 
+ 
+ 
+ 28.97 
+ | 
+ 
+ 
+ 46.03 
+ | 
+
+ 
+ MLA (16 \times ) | 
+ 
+ 
+ 32.10 
+ | 
+ 
+ 
+ 27.09 
+ | 
+ 
+ 
+ 40.45 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 50.83 
+ | 
+ 
+ 
+ 52.36 
+ | 
+ 
+ 
+ 29.01 
+ | 
+ 
+ 
+ 73.50 
+ | 
+ 
+ 
+ 28.46 
+ | 
+ 
+ 
+ 44.45 
+ | 
+
+ 
+ 
+ 
+ MLA (4 \times cache, 
+ 16 \times tier) 
+ | 
+ 
+ 
+ 34.39 
+ | 
+ 
+ 
+ 26.92 
+ | 
+ 
+ 
+ 41.31 
+ | 
+ 
+ 
+ 65.83 
+ | 
+ 
+ 
+ 53.83 
+ | 
+ 
+ 
+ 53.41 
+ | 
+ 
+ 
+ 29.52 
+ | 
+ 
+ 
+ 74.90 
+ | 
+ 
+ 
+ 28.44 
+ | 
+ 
+ 
+ 45.39 
+ | 
+
+ 
+ TALA (32 \times ) | 
+ 
+ 
+ 33.15 
+ | 
+ 
+ 
+ 27.42 
+ | 
+ 
+ 
+ 40.50 
+ | 
+ 
+ 
+ 66.59 
+ | 
+ 
+ 
+ 52.64 
+ | 
+ 
+ 
+ 51.14 
+ | 
+ 
+ 
+ 27.82 
+ | 
+ 
+ 
+ 72.50 
+ | 
+ 
+ 
+ 27.80 
+ | 
+ 
+ 
+ 44.40 
+ | 
+
+ 
+ MLA (32 \times ) | 
+ 
+ 
+ 30.35 
+ | 
+ 
+ 
+ 22.41 
+ | 
+ 
+ 
+ 39.06 
+ | 
+ 
+ 
+ 66.32 
+ | 
+ 
+ 
+ 48.93 
+ | 
+ 
+ 
+ 52.86 
+ | 
+ 
+ 
+ 27.65 
+ | 
+ 
+ 
+ 69.50 
+ | 
+ 
+ 
+ 28.08 
+ | 
+ 
+ 
+ 42.80 
+ | 
+
+ 
+ 
+ 
+ MLA (4 \times cache, 
+ 32 \times tier) 
+ | 
+ 
+ 
+ 33.92 
+ | 
+ 
+ 
+ 27.52 
+ | 
+ 
+ 
+ 41.05 
+ | 
+ 
+ 
+ 67.14 
+ | 
+ 
+ 
+ 52.49 
+ | 
+ 
+ 
+ 53.87 
+ | 
+ 
+ 
+ 27.73 
+ | 
+ 
+ 
+ 75.40 
+ | 
+ 
+ 
+ 28.39 
+ | 
+ 
+ 
+ 45.28 
+ | 
+
+ 
+ MHA+Base | 
+ 
+ 
+ 37.30 
+ | 
+ 
+ 
+ 32.18 
+ | 
+ 
+ 
+ 43.06 
+ | 
+ 
+ 
+ 66.81 
+ | 
+ 
+ 
+ 53.20 
+ | 
+ 
+ 
+ 54.21 
+ | 
+ 
+ 
+ 28.92 
+ | 
+ 
+ 
+ 80.20 
+ | 
+ 
+ 
+ 28.91 
+ | 
+ 
+ 
+ 47.20 
+ | 
+
+ 
+ TALA (split Base, 1:1) | 
+ 
+ 
+ 35.16 
+ | 
+ 
+ 
+ 30.12 
+ | 
+ 
+ 
+ 42.16 
+ | 
+ 
+ 
+ 67.25 
+ | 
+ 
+ 
+ 52.09 
+ | 
+ 
+ 
+ 54.17 
+ | 
+ 
+ 
+ 29.18 
+ | 
+ 
+ 
+ 79.20 
+ | 
+ 
+ 
+ 28.83 
+ | 
+ 
+ 
+ 46.46 
+ | 
+
+ 
+ TALA (split Base, 1:2) | 
+ 
+ 
+ 35.46 
+ | 
+ 
+ 
+ 28.66 
+ | 
+ 
+ 
+ 42.30 
+ | 
+ 
+ 
+ 67.19 
+ | 
+ 
+ 
+ 52.25 
+ | 
+ 
+ 
+ 54.34 
+ | 
+ 
+ 
+ 29.44 
+ | 
+ 
+ 
+ 77.60 
+ | 
+ 
+ 
+ 28.83 
+ | 
+ 
+ 
+ 46.23 
+ | 
+
+ 
+ TALA (288/248) | 
+ 
+ 
+ 35.34 
+ | 
+ 
+ 
+ 29.85 
+ | 
+ 
+ 
+ 41.94 
+ | 
+ 
+ 
+ 65.67 
+ | 
+ 
+ 
+ 53.28 
+ | 
+ 
+ 
+ 53.54 
+ | 
+ 
+ 
+ 28.41 
+ | 
+ 
+ 
+ 77.50 
+ | 
+ 
+ 
+ 28.25 
+ | 
+ 
+ 
+ 45.97 
+ | 
+
+ 
+ TALA (576/232) | 
+ 
+ 
+ 37.22 
+ | 
+ 
+ 
+ 31.11 
+ | 
+ 
+ 
+ 42.76 
+ | 
+ 
+ 
+ 67.52 
+ | 
+ 
+ 
+ 51.30 
+ | 
+ 
+ 
+ 54.00 
+ | 
+ 
+ 
+ 28.84 
+ | 
+ 
+ 
+ 77.20 
+ | 
+ 
+ 
+ 29.03 
+ | 
+ 
+ 
+ 46.55 
+ | 
+
+ 
+ TALA (bigram) | 
+ 
+ 
+ 36.08 
+ | 
+ 
+ 
+ 30.41 
+ | 
+ 
+ 
+ 42.74 
+ | 
+ 
+ 
+ 67.74 
+ | 
+ 
+ 
+ 52.17 
+ | 
+ 
+ 
+ 53.79 
+ | 
+ 
+ 
+ 29.18 
+ | 
+ 
+ 
+ 76.40 
+ | 
+ 
+ 
+ 29.03 
+ | 
+ 
+ 
+ 46.39 
+ | 
+
+ 
+ TALA (conv) | 
+ 
+ 
+ 35.73 
+ | 
+ 
+ 
+ 29.83 
+ | 
+ 
+ 
+ 42.73 
+ | 
+ 
+ 
+ 66.97 
+ | 
+ 
+ 
+ 53.04 
+ | 
+ 
+ 
+ 53.11 
+ | 
+ 
+ 
+ 28.33 
+ | 
+ 
+ 
+ 78.10 
+ | 
+ 
+ 
+ 28.76 
+ | 
+ 
+ 
+ 46.29 
+ | 
+
+ 
+ TALA (gated Base) | 
+ 
+ 
+ 35.59 
+ | 
+ 
+ 
+ 30.88 
+ | 
+ 
+ 
+ 42.94 
+ | 
+ 
+ 
+ 67.74 
+ | 
+ 
+ 
+ 53.67 
+ | 
+ 
+ 
+ 54.92 
+ | 
+ 
+ 
+ 28.58 
+ | 
+ 
+ 
+ 77.00 
+ | 
+ 
+ 
+ 28.61 
+ | 
+ 
+ 
+ 46.66 
+ | 
+
+ 
+ TALA (hash) | 
+ 
+ 
+ 35.82 
+ | 
+ 
+ 
+ 30.66 
+ | 
+ 
+ 
+ 42.66 
+ | 
+ 
+ 
+ 67.52 
+ | 
+ 
+ 
+ 53.83 
+ | 
+ 
+ 
+ 53.41 
+ | 
+ 
+ 
+ 28.75 
+ | 
+ 
+ 
+ 79.50 
+ | 
+ 
+ 
+ 29.08 
+ | 
+ 
+ 
+ 46.80 
+ | 
+
+ 
+ GQA-3 | 
+ 
+ 
+ 32.91 
+ | 
+ 
+ 
+ 26.04 
+ | 
+ 
+ 
+ 40.69 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 52.80 
+ | 
+ 
+ 
+ 52.57 
+ | 
+ 
+ 
+ 27.99 
+ | 
+ 
+ 
+ 75.60 
+ | 
+ 
+ 
+ 28.46 
+ | 
+ 
+ 
+ 44.81 
+ | 
+
+ 
+ GQA-6 | 
+ 
+ 
+ 33.15 
+ | 
+ 
+ 
+ 26.28 
+ | 
+ 
+ 
+ 41.15 
+ | 
+ 
+ 
+ 66.54 
+ | 
+ 
+ 
+ 53.59 
+ | 
+ 
+ 
+ 52.74 
+ | 
+ 
+ 
+ 29.10 
+ | 
+ 
+ 
+ 73.70 
+ | 
+ 
+ 
+ 28.96 
+ | 
+ 
+ 
+ 45.02 
+ | 
+
+ 
+ CLA-2 | 
+ 
+ 
+ 33.09 
+ | 
+ 
+ 
+ 25.42 
+ | 
+ 
+ 
+ 41.52 
+ | 
+ 
+ 
+ 67.79 
+ | 
+ 
+ 
+ 51.14 
+ | 
+ 
+ 
+ 53.41 
+ | 
+ 
+ 
+ 29.86 
+ | 
+ 
+ 
+ 76.20 
+ | 
+ 
+ 
+ 28.71 
+ | 
+ 
+ 
+ 45.24 
+ | 
+
+ 
+ CLLA-2 | 
+ 
+ 
+ 34.54 
+ | 
+ 
+ 
+ 27.48 
+ | 
+ 
+ 
+ 41.86 
+ | 
+ 
+ 
+ 66.27 
+ | 
+ 
+ 
+ 51.38 
+ | 
+ 
+ 
+ 54.67 
+ | 
+ 
+ 
+ 29.44 
+ | 
+ 
+ 
+ 75.10 
+ | 
+ 
+ 
+ 28.50 
+ | 
+ 
+ 
+ 45.47 
+ | 
+
+ 
+ YOCO-SWA | 
+ 
+ 
+ 33.67 
+ | 
+ 
+ 
+ 26.49 
+ | 
+ 
+ 
+ 42.12 
+ | 
+ 
+ 
+ 67.03 
+ | 
+ 
+ 
+ 54.14 
+ | 
+ 
+ 
+ 54.80 
+ | 
+ 
+ 
+ 29.52 
+ | 
+ 
+ 
+ 75.90 
+ | 
+ 
+ 
+ 28.64 
+ | 
+ 
+ 
+ 45.81 
+ | 
+
+ 
+ TALA (realloc.) | 
+ 
+ 
+ 37.03 
+ | 
+ 
+ 
+ 31.50 
+ | 
+ 
+ 
+ 43.09 
+ | 
+ 
+ 
+ 67.52 
+ | 
+ 
+ 
+ 55.41 
+ | 
+ 
+ 
+ 53.37 
+ | 
+ 
+ 
+ 29.10 
+ | 
+ 
+ 
+ 76.80 
+ | 
+ 
+ 
+ 29.28 
+ | 
+ 
+ 
+ 47.01 
+ | 
+
+ 
+ 
+ 
+ 
+ Table 14 : Six RULER-NIAH task scores (%) at 4K for the 32 non-loop Transformer configurations trained on 10B tokens. Avg. is the unweighted task mean. 
+ 
+ 
+ 
+ Model 
+ 
+ 
+ S1 
+ 
+ 
+ 
+ S2 
+ 
+ 
+ 
+ S3 
+ 
+ 
+ 
+ MK1 
+ 
+ 
+ 
+ MV 
+ 
+ 
+ 
+ MQ 
+ 
+ 
+ 
+ Avg. \scriptstyle\uparrow 
+ 
+
+ 
+ 
+ 
+ TALA | 
+ 
+ 
+ 99.80 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 95.00 
+ | 
+ 
+ 
+ 57.60 
+ | 
+ 
+ 
+ 35.95 
+ | 
+ 
+ 
+ 41.85 
+ | 
+ 
+ 
+ 71.70 
+ | 
+
+ 
+ MLA | 
+ 
+ 
+ 99.40 
+ | 
+ 
+ 
+ 82.20 
+ | 
+ 
+ 
+ 67.00 
+ | 
+ 
+ 
+ 41.40 
+ | 
+ 
+ 
+ 25.90 
+ | 
+ 
+ 
+ 25.75 
+ | 
+ 
+ 
+ 56.94 
+ | 
+
+ 
+ MLA (wide) | 
+ 
+ 
+ 99.00 
+ | 
+ 
+ 
+ 96.80 
+ | 
+ 
+ 
+ 89.20 
+ | 
+ 
+ 
+ 30.00 
+ | 
+ 
+ 
+ 21.05 
+ | 
+ 
+ 
+ 21.55 
+ | 
+ 
+ 
+ 59.60 
+ | 
+
+ 
+ MHA+DirectKV | 
+ 
+ 
+ 62.00 
+ | 
+ 
+ 
+ 98.80 
+ | 
+ 
+ 
+ 97.60 
+ | 
+ 
+ 
+ 51.00 
+ | 
+ 
+ 
+ 29.75 
+ | 
+ 
+ 
+ 24.50 
+ | 
+ 
+ 
+ 60.61 
+ | 
+
+ 
+ MHA | 
+ 
+ 
+ 92.00 
+ | 
+ 
+ 
+ 91.20 
+ | 
+ 
+ 
+ 87.40 
+ | 
+ 
+ 
+ 36.00 
+ | 
+ 
+ 
+ 24.45 
+ | 
+ 
+ 
+ 22.75 
+ | 
+ 
+ 
+ 58.97 
+ | 
+
+ 
+ MemAtten | 
+ 
+ 
+ 59.40 
+ | 
+ 
+ 
+ 59.60 
+ | 
+ 
+ 
+ 63.00 
+ | 
+ 
+ 
+ 42.60 
+ | 
+ 
+ 
+ 33.50 
+ | 
+ 
+ 
+ 34.75 
+ | 
+ 
+ 
+ 48.81 
+ | 
+
+ 
+ MHA+KV tables | 
+ 
+ 
+ 90.00 
+ | 
+ 
+ 
+ 97.60 
+ | 
+ 
+ 
+ 93.00 
+ | 
+ 
+ 
+ 49.80 
+ | 
+ 
+ 
+ 27.50 
+ | 
+ 
+ 
+ 24.15 
+ | 
+ 
+ 
+ 63.68 
+ | 
+
+ 
+ MHA+VTable | 
+ 
+ 
+ 54.40 
+ | 
+ 
+ 
+ 98.40 
+ | 
+ 
+ 
+ 88.20 
+ | 
+ 
+ 
+ 47.00 
+ | 
+ 
+ 
+ 33.70 
+ | 
+ 
+ 
+ 23.05 
+ | 
+ 
+ 
+ 57.46 
+ | 
+
+ 
+ MHA+KTable | 
+ 
+ 
+ 77.00 
+ | 
+ 
+ 
+ 94.20 
+ | 
+ 
+ 
+ 85.80 
+ | 
+ 
+ 
+ 49.40 
+ | 
+ 
+ 
+ 28.20 
+ | 
+ 
+ 
+ 26.15 
+ | 
+ 
+ 
+ 60.13 
+ | 
+
+ 
+ TALA (learned table) | 
+ 
+ 
+ 98.80 
+ | 
+ 
+ 
+ 94.60 
+ | 
+ 
+ 
+ 73.20 
+ | 
+ 
+ 
+ 52.20 
+ | 
+ 
+ 
+ 20.80 
+ | 
+ 
+ 
+ 34.25 
+ | 
+ 
+ 
+ 62.31 
+ | 
+
+ 
+ MLA+DirectKV | 
+ 
+ 
+ 98.60 
+ | 
+ 
+ 
+ 99.60 
+ | 
+ 
+ 
+ 65.80 
+ | 
+ 
+ 
+ 48.80 
+ | 
+ 
+ 
+ 26.50 
+ | 
+ 
+ 
+ 30.60 
+ | 
+ 
+ 
+ 61.65 
+ | 
+
+ 
+ TALA (16 \times ) | 
+ 
+ 
+ 98.60 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 91.00 
+ | 
+ 
+ 
+ 51.60 
+ | 
+ 
+ 
+ 41.95 
+ | 
+ 
+ 
+ 45.15 
+ | 
+ 
+ 
+ 71.38 
+ | 
+
+ 
+ MLA (16 \times ) | 
+ 
+ 
+ 98.60 
+ | 
+ 
+ 
+ 99.80 
+ | 
+ 
+ 
+ 87.40 
+ | 
+ 
+ 
+ 49.00 
+ | 
+ 
+ 
+ 19.30 
+ | 
+ 
+ 
+ 9.80 
+ | 
+ 
+ 
+ 60.65 
+ | 
+
+ 
+ 
+ 
+ MLA (4 \times cache, 
+ 16 \times tier) 
+ | 
+ 
+ 
+ 96.20 
+ | 
+ 
+ 
+ 76.80 
+ | 
+ 
+ 
+ 68.60 
+ | 
+ 
+ 
+ 34.60 
+ | 
+ 
+ 
+ 4.15 
+ | 
+ 
+ 
+ 3.85 
+ | 
+ 
+ 
+ 47.37 
+ | 
+
+ 
+ TALA (32 \times ) | 
+ 
+ 
+ 87.80 
+ | 
+ 
+ 
+ 99.60 
+ | 
+ 
+ 
+ 41.60 
+ | 
+ 
+ 
+ 43.60 
+ | 
+ 
+ 
+ 16.55 
+ | 
+ 
+ 
+ 22.85 
+ | 
+ 
+ 
+ 52.00 
+ | 
+
+ 
+ MLA (32 \times ) | 
+ 
+ 
+ 54.60 
+ | 
+ 
+ 
+ 83.40 
+ | 
+ 
+ 
+ 29.40 
+ | 
+ 
+ 
+ 29.80 
+ | 
+ 
+ 
+ 11.90 
+ | 
+ 
+ 
+ 11.50 
+ | 
+ 
+ 
+ 36.77 
+ | 
+
+ 
+ 
+ 
+ MLA (4 \times cache, 
+ 32 \times tier) 
+ | 
+ 
+ 
+ 99.60 
+ | 
+ 
+ 
+ 95.20 
+ | 
+ 
+ 
+ 30.20 
+ | 
+ 
+ 
+ 48.00 
+ | 
+ 
+ 
+ 29.00 
+ | 
+ 
+ 
+ 22.35 
+ | 
+ 
+ 
+ 54.06 
+ | 
+
+ 
+ MHA+Base | 
+ 
+ 
+ 86.40 
+ | 
+ 
+ 
+ 90.80 
+ | 
+ 
+ 
+ 26.40 
+ | 
+ 
+ 
+ 53.40 
+ | 
+ 
+ 
+ 37.70 
+ | 
+ 
+ 
+ 38.20 
+ | 
+ 
+ 
+ 55.48 
+ | 
+
+ 
+ TALA (split Base, 1:1) | 
+ 
+ 
+ 98.80 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 55.80 
+ | 
+ 
+ 
+ 48.20 
+ | 
+ 
+ 
+ 47.85 
+ | 
+ 
+ 
+ 42.20 
+ | 
+ 
+ 
+ 65.48 
+ | 
+
+ 
+ TALA (split Base, 1:2) | 
+ 
+ 
+ 90.40 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 96.20 
+ | 
+ 
+ 
+ 54.80 
+ | 
+ 
+ 
+ 49.10 
+ | 
+ 
+ 
+ 43.95 
+ | 
+ 
+ 
+ 72.41 
+ | 
+
+ 
+ TALA (288/248) | 
+ 
+ 
+ 98.00 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 70.60 
+ | 
+ 
+ 
+ 44.40 
+ | 
+ 
+ 
+ 28.60 
+ | 
+ 
+ 
+ 33.50 
+ | 
+ 
+ 
+ 62.52 
+ | 
+
+ 
+ TALA (576/232) | 
+ 
+ 
+ 99.80 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 93.40 
+ | 
+ 
+ 
+ 64.20 
+ | 
+ 
+ 
+ 51.85 
+ | 
+ 
+ 
+ 52.55 
+ | 
+ 
+ 
+ 76.97 
+ | 
+
+ 
+ TALA (bigram) | 
+ 
+ 
+ 97.40 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 89.80 
+ | 
+ 
+ 
+ 56.80 
+ | 
+ 
+ 
+ 49.10 
+ | 
+ 
+ 
+ 49.70 
+ | 
+ 
+ 
+ 73.80 
+ | 
+
+ 
+ TALA (conv) | 
+ 
+ 
+ 97.60 
+ | 
+ 
+ 
+ 100.00 
+ | 
+ 
+ 
+ 89.20 
+ | 
+ 
+ 
+ 62.00 
+ | 
+ 
+ 
+ 42.30 
+ | 
+ 
+ 
+ 46.10 
+ | 
+ 
+ 
+ 72.87 
+ | 
+
+ 
+ TALA (gated Base) | 
+ 
+ 
+ 95.60 
+ | 
+ 
+ 
+ 99.60 
+ | 
+ 
+ 
+ 97.80 
+ | 
+ 
+ 
+ 71.00 
+ | 
+ 
+ 
+ 52.20 
+ | 
+ 
+ 
+ 46.65 
+ | 
+ 
+ 
+ 77.14 
+ | 
+
+ 
+ TALA (hash) | 
+ 
+ 
+ 99.80 
+ | 
+ 
+ 
+ 99.80 
+ | 
+ 
+ 
+ 44.40 
+ | 
+ 
+ 
+ 49.00 
+ | 
+ 
+ 
+ 41.50 
+ | 
+ 
+ 
+ 42.85 
+ | 
+ 
+ 
+ 62.89 
+ | 
+
+ 
+ GQA-3 | 
+ 
+ 
+ 98.80 
+ | 
+ 
+ 
+ 89.40 
+ | 
+ 
+ 
+ 2.80 
+ | 
+ 
+ 
+ 27.80 
+ | 
+ 
+ 
+ 19.05 
+ | 
+ 
+ 
+ 19.80 
+ | 
+ 
+ 
+ 42.94 
+ | 
+
+ 
+ GQA-6 | 
+ 
+ 
+ 81.40 
+ | 
+ 
+ 
+ 93.00 
+ | 
+ 
+ 
+ 50.40 
+ | 
+ 
+ 
+ 43.20 
+ | 
+ 
+ 
+ 30.80 
+ | 
+ 
+ 
+ 24.05 
+ | 
+ 
+ 
+ 53.81 
+ | 
+
+ 
+ CLA-2 | 
+ 
+ 
+ 98.40 
+ | 
+ 
+ 
+ 77.00 
+ | 
+ 
+ 
+ 3.40 
+ | 
+ 
+ 
+ 48.40 
+ | 
+ 
+ 
+ 23.55 
+ | 
+ 
+ 
+ 8.35 
+ | 
+ 
+ 
+ 43.18 
+ | 
+
+ 
+ CLLA-2 | 
+ 
+ 
+ 96.80 
+ | 
+ 
+ 
+ 99.60 
+ | 
+ 
+ 
+ 62.80 
+ | 
+ 
+ 
+ 36.20 
+ | 
+ 
+ 
+ 29.80 
+ | 
+ 
+ 
+ 27.60 
+ | 
+ 
+ 
+ 58.80 
+ | 
+
+ 
+ YOCO-SWA | 
+ 
+ 
+ 24.80 
+ | 
+ 
+ 
+ 29.00 
+ | 
+ 
+ 
+ 20.40 
+ | 
+ 
+ 
+ 25.00 
+ | 
+ 
+ 
+ 17.50 
+ | 
+ 
+ 
+ 14.05 
+ | 
+ 
+ 
+ 21.79 
+ | 
+
+ 
+ TALA (realloc.) | 
+ 
+ 
+ 99.40 
+ | 
+ 
+ 
+ 99.40 
+ | 
+ 
+ 
+ 97.40 
+ | 
+ 
+ 
+ 56.00 
+ | 
+ 
+ 
+ 37.00 
+ | 
+ 
+ 
+ 35.05 
+ | 
+ 
+ 
+ 70.71 
+ | 
+
+ 
+ 
+ 
+ 
+ 
+ 
+
+### C.2  Training Trajectories
+
+ 
+ Figure  9 compares non-loop Transformers trained on 10B tokens. At matched smoothed training NLL in the stable phase, TALA improves FLOP efficiency by factors of 1.43, 1.37, and 1.25 relative to MLA, GQA-3, and CLLA-2, respectively. At nominal 16-fold and 32-fold compression, the corresponding factors relative to cache-matched MLA are 1.44 and 1.46. Panel (f) compares TALA with dense MHA alongside token-table alternatives.
+
+ 
+ 
+ Figure 9 : Training trajectories of non-loop Transformers on 10B tokens. The annotated TALA comparisons use (a) MLA, (b) GQA-3, (c) CLLA-2, (d,e) cache-matched MLA, and (f) MHA as baselines. Smoothing and annotation conventions follow Figure  5 . The wider MLA controls in (d,e) use four times the matched cache. 
+ 
+ 
+ 
+
+### C.3  20B-token Pretraining
+
+ 
+ We extend MHA, MHA+DirectKV, MLA, and TALA to 20B tokens from their pre-decay checkpoints using the warmup–stable–decay schedule. TALA achieves the lowest validation NLL and highest downstream averages among the four architectures (Table  15 ). Tables  16 and  17 give the individual task scores.
+
+ 
+ 
+ Table 15 : Non-loop Transformers trained on 20B tokens. KV is whole-model persistent BF16 bytes per token at 4K. CS and NIAH are mean scores (%). Bold and underlining mark the best and second-best quality metrics, respectively. 
+ 
+ 
+ 
+ | 
+ Resources 
+ Model quality 
+
+ 
+ Model 
+ Params (M) 
+ FLOPs (EF) 
+ KV (B/token) 
+ NLL \downarrow 
+ CS \uparrow 
+ NIAH \uparrow 
+
+ 
+ MHA | 
+ 453 | 
+ 60 | 
+ 84,096 | 
+ 2.596 | 
+ 47.06 | 
+ 65.48 | 
+
+ 
+ MHA+DirectKV | 
+ 501 | 
+ 65 | 
+ 84,096 | 
+ 2.586 | 
+ 47.54 | 
+ 67.38 | 
+
+ 
+ MLA | 
+ 421 | 
+ 56 | 
+ 10,656 | 
+ 2.618 | 
+ 46.85 | 
+ 60.82 | 
+
+ 
+ TALA | 
+ 455 | 
+ 60 | 
+ 10,656 | 
+ 2.582 | 
+ 48.19 | 
+ 75.81 | 
+
+ 
+ 
+ 
+ 
+ Table 16 : Nine language-benchmark scores (%) for the four non-loop Transformers trained on 20B tokens. Task abbreviations follow Table  1 . 
+ 
+ 
+ 
+ Model 
+ L-O \uparrow 
+ L-S \uparrow 
+ HS \uparrow 
+ PIQA \uparrow 
+ WG \uparrow 
+ A-E \uparrow 
+ A-C \uparrow 
+ SciQ \uparrow 
+ MMLU \uparrow 
+ Avg. \uparrow 
+
+ 
+ 
+ 
+ MHA 
+ 35.28 | 
+ 27.87 | 
+ 44.95 | 
+ 68.39 | 
+ 52.49 | 
+ 56.52 | 
+ 30.46 | 
+ 77.40 | 
+ 30.14 | 
+ 47.06 | 
+
+ 
+ MHA+DirectKV 
+ 37.38 | 
+ 30.60 | 
+ 46.09 | 
+ 68.23 | 
+ 52.88 | 
+ 55.47 | 
+ 29.52 | 
+ 77.90 | 
+ 29.80 | 
+ 47.54 | 
+
+ 
+ MLA 
+ 36.04 | 
+ 29.69 | 
+ 44.33 | 
+ 67.57 | 
+ 52.17 | 
+ 55.89 | 
+ 29.52 | 
+ 77.20 | 
+ 29.27 | 
+ 46.85 | 
+
+ 
+ TALA 
+ 37.78 | 
+ 31.94 | 
+ 45.99 | 
+ 69.10 | 
+ 53.51 | 
+ 56.36 | 
+ 30.55 | 
+ 78.90 | 
+ 29.60 | 
+ 48.19 | 
+
+ 
+ 
+ 
+ 
+ Table 17 : Six RULER-NIAH task scores (%) at 4K for the four non-loop Transformers trained on 20B tokens. Avg. is the unweighted task mean. 
+ 
+ 
+ 
+ Model 
+ S1 \uparrow 
+ S2 \uparrow 
+ S3 \uparrow 
+ MK1 \uparrow 
+ MV \uparrow 
+ MQ \uparrow 
+ Avg. \uparrow 
+
+ 
+ 
+ 
+ MHA 
+ 97.40 | 
+ 98.00 | 
+ 93.20 | 
+ 44.40 | 
+ 31.75 | 
+ 28.10 | 
+ 65.48 | 
+
+ 
+ MHA+DirectKV 
+ 97.60 | 
+ 99.00 | 
+ 87.80 | 
+ 47.80 | 
+ 40.60 | 
+ 31.50 | 
+ 67.38 | 
+
+ 
+ MLA 
+ 99.40 | 
+ 99.00 | 
+ 89.40 | 
+ 45.60 | 
+ 15.15 | 
+ 16.35 | 
+ 60.82 | 
+
+ 
+ TALA 
+ 99.60 | 
+ 100.00 | 
+ 94.00 | 
+ 63.00 | 
+ 53.20 | 
+ 45.05 | 
+ 75.81 | 
+
+ 
+ 
+ 
+ 
+ 
+
+### C.4  Evaluation-Time Attention Truncation in Frozen Non-Loop Transformers
+
+ 
+ The non-loop Transformers are pretrained on 10B tokens with full-history attention. With their weights frozen, we restrict per-layer causal attention at evaluation time to windows of 16, 64, 256, or 512 positions. Full-history evaluation provides the reference for each model. At window width w , query i accesses j\leq i with i-j 
+ 
+ At fixed KV capacity, a shared base reduces the penalty from restricting attention history (Figure  10 a,b). For a 16-position window, the NLL increase over full history is 2.16 for MLA and 0.84 for TALA. At 512 positions, the increases are approximately 0.14 and 0.057, respectively. TALA at 5.25 KiB per token also achieves lower subset NLL than MLA at 21 KiB per token across the tested windows (Figure  10 c).
+
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ Figure 10 : Evaluation-time truncation of per-layer attention history in frozen non-loop Transformers. (a) Validation NLL on the common long-history subset at fixed KV capacity. (b) NLL increase over full history, with paired 95% document-bootstrap intervals (10,000 resamples). (c) TALA at 5.25 KiB/token versus MLA at 21 KiB/token. 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+## Appendix D Functional Specialization Analysis
+
+ 
+
+#### Token-prototype protocol.
+
+ 
+ We estimate token-conditional key prototypes on calibration documents and evaluate them on held-out documents with the realized queries (Section  4.5 ). We center content scores over legal source positions for each query, excluding positional scores. Frequency-matched token shuffling provides a null control. We report 95% document-bootstrap intervals conditional on the frozen checkpoints. The looped analysis uses 20B equal-token models and 10,000 bootstrap replicates. In the non-loop analysis, the splits contain 215 calibration and 843 test documents. A minimum of 32 calibration occurrences yields 685 eligible token identities, and evaluation uses 1,955 fixed queries with up to 256 legal source positions per query. Each analysis has 492 contributing documents in its aggregate subset. Tables  18 and  19 report pooled predictability and absolute variances.
+
+ 
+ 
+ Figure 11 : Layer-wise token-prototype R^{2} . (a–c) LT-MLA native keys and TALA stage and full keys across layers and recursions. (d) Non-loop stage-key predictability across layers at fixed KV capacity. Labels give base/stage widths. 
+ 
+ 
+ Table 18 : Token-prototype analysis in looped Transformers. We report R^{2} with 95% document-bootstrap intervals and absolute score, prototype, and residual variances. Null R^{2} uses frequency-matched token shuffling. Base-key R^{2} equals one by construction. 
+ 
+ 
+ 
+ Model / component 
+ R 
+ R^{2} 
+ 95% CI 
+ Score var. 
+ Proto. var. 
+ Resid. var. 
+ Null R^{2} 
+
+ 
+ 
+ 
+ TALA Base 
+ 1 
+ 1.000 
+ [1.000, 1.000] 
+ 0.197 | 
+ 0.197 | 
+ 0.000 | 
+ -1.012 | 
+
+ 
+ TALA Base 
+ 2 
+ 1.000 
+ [1.000, 1.000] 
+ 0.202 | 
+ 0.202 | 
+ 0.000 | 
+ -0.927 | 
+
+ 
+ TALA Base 
+ 3 
+ 1.000 
+ [1.000, 1.000] 
+ 0.209 | 
+ 0.209 | 
+ 0.000 | 
+ -0.906 | 
+
+ 
+ TALA Base 
+ 4 
+ 1.000 
+ [1.000, 1.000] 
+ 0.219 | 
+ 0.219 | 
+ 0.000 | 
+ -1.063 | 
+
+ 
+ TALA Stage 
+ 1 
+ 0.280 
+ [0.276, 0.283] 
+ 0.832 | 
+ 0.246 | 
+ 0.599 | 
+ -0.258 | 
+
+ 
+ TALA Stage 
+ 2 
+ 0.212 
+ [0.208, 0.215] 
+ 1.389 | 
+ 0.325 | 
+ 1.095 | 
+ -0.182 | 
+
+ 
+ TALA Stage 
+ 3 
+ 0.210 
+ [0.207, 0.214] 
+ 1.522 | 
+ 0.350 | 
+ 1.201 | 
+ -0.174 | 
+
+ 
+ TALA Stage 
+ 4 
+ 0.278 
+ [0.273, 0.282] 
+ 1.041 | 
+ 0.330 | 
+ 0.752 | 
+ -0.286 | 
+
+ 
+ LT-MLA native 
+ 1 
+ 0.758 
+ [0.755, 0.760] 
+ 0.779 | 
+ 0.596 | 
+ 0.189 | 
+ -0.665 | 
+
+ 
+ LT-MLA native 
+ 2 
+ 0.314 
+ [0.311, 0.316] 
+ 1.109 | 
+ 0.361 | 
+ 0.761 | 
+ -0.277 | 
+
+ 
+ LT-MLA native 
+ 3 
+ 0.255 
+ [0.252, 0.257] 
+ 1.264 | 
+ 0.335 | 
+ 0.943 | 
+ -0.238 | 
+
+ 
+ LT-MLA native 
+ 4 
+ 0.386 
+ [0.382, 0.391] 
+ 1.151 | 
+ 0.463 | 
+ 0.707 | 
+ -0.360 | 
+
+ 
+ 
+ 
+ 
+ Table 19 : Token-prototype analysis for the fixed-cache non-loop allocation sweep. We report absolute score, prototype, and residual variances and 95% document-bootstrap intervals for R^{2} . Null R^{2} uses frequency-matched token shuffling. 
+ 
+ 
+ 
+ Base 
+ Stage 
+ R^{2} 
+ 95% CI 
+ Score var. 
+ Proto. var. 
+ Resid. var. 
+ Null R^{2} 
+
+ 
+ 
+ 
+ 0 
+ 264 
+ 0.423 
+ [0.419, 0.427] 
+ 0.811 | 
+ 0.352 | 
+ 0.468 | 
+ -0.403 | 
+
+ 
+ 288 
+ 248 
+ 0.216 
+ [0.212, 0.219] 
+ 0.809 | 
+ 0.195 | 
+ 0.634 | 
+ -0.235 | 
+
+ 
+ 576 
+ 232 
+ 0.192 
+ [0.189, 0.195] 
+ 0.804 | 
+ 0.175 | 
+ 0.649 | 
+ -0.204 | 
+
+ 
+ 864 
+ 216 
+ 0.190 
+ [0.187, 0.193] 
+ 0.743 | 
+ 0.162 | 
+ 0.602 | 
+ -0.211 | 
+
+ 
+ 
+ 
+ 
+ 
+
+#### Layer-wise matching.
+
+ 
+ Figure  11 shows matching across physical layers and recursions. Layer one of recursion one receives the initial token representation. Subsequent sites incorporate contextual computation. TALA stage keys have lower token-prototype R^{2} than LT-MLA native keys at 60 of 72 layer–recursion sites, including 43 of 54 in recursions two through four. Across the four recursions, pooled full-key R^{2} estimates and 95% intervals are 0.460 [0.457, 0.464], 0.353 [0.350, 0.357], 0.352 [0.348, 0.355], and 0.446 [0.441, 0.450]. In the non-loop sweep, pooled stage-key predictability decreases with increasing base width.
+
+ 
+ 
+ Figure 12 : Head-level variation and absolute score variances in looped Transformers. (a) Token-prototype R^{2} across 324 layer–head sites per component and recursion. Whiskers extend to 1.5 interquartile ranges. (b,c) Observation-weighted prototype and residual score variances, respectively. 
+ 
+ 
+ 
+
+#### Head-wise variation and absolute variance.
+
+ 
+ Figure  12 a shows the unweighted distribution across 324 layer–head sites per component and recursion. Panels (b,c) report observation-weighted pooled prototype and residual variances. The pooled stage-key R^{2} is lower than the native-key R^{2} in all four recursions, while stage prototype variance is slightly higher in recursion three. In the non-loop sweep, prototype variance decreases as the shared base grows (Table  19 ). Total score variance includes both component variances and twice their covariance.
+
+ 
+ 
+ 
+
+ 
+ 
+ 
+ 
+ 
+ Experimental support, please
+ view the build logs 
+ for errors. Generated by
+ 
+ 
+ L
+ A 
+ T
+ E 
+ 
+ xml 
+ 
+ .
+ 
+ 
+ 
+
+## Instructions for reporting errors
+
+ We are continuing to improve HTML versions of papers, and your feedback helps enhance accessibility and mobile
+ support. To report errors in the HTML that will help us improve conversion and rendering, choose any of the
+ methods listed below:
+
+ 
+ Click the "Report Issue" ( 
+ 
+ ) button, located in the page header. 
+ 
+ Tip: You can select the relevant text first, to include it in your report.
+
+ Our team has already identified the following issues . We appreciate your time reviewing and reporting rendering errors we
+ may not have found yet. Your efforts will help us improve the HTML versions for all readers, because disability
+ should not be a barrier to accessing research. Thank you for your continued support in championing open access for
+ all.
+
+ Have a free development cycle? Help support accessibility at arXiv! Our collaborators at LaTeXML maintain a list of packages that need conversion , and welcome developer contributions .
+
+ 
+ 
+ 
+ 
+ 
+ We gratefully acknowledge support from our major funders ,
+ member institutions , ,
+ and all contributors.
+ 
+ 
+ About · 
+ Help · 
+ Contact · 
+ Subscribe · 
+ Copyright · 
+ Privacy · 
+ Accessibility · 
+ Operational Status (opens in new tab) 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
