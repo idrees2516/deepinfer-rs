@@ -6,16 +6,26 @@
 #      without a GPU — the suite is green on any runner)
 #   4. the offline NVRTC+ptxas compile gate for every embedded kernel
 #      translation unit (no GPU needed)
+#
+# This workflow lives at the repository root (GitHub only registers
+# workflows under `<repo>/.github/workflows/`); the Rust workspace
+# itself is one directory down at `deepinfer-rs/`, so every step runs
+# with `working-directory: deepinfer-rs`.
 name: ci
 
 on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    working-directory: deepinfer-rs
 
 jobs:
   fmt:
@@ -37,6 +47,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deepinfer-rs
       # 0-warning gate: clippy with warnings denied, all targets.
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The full suite: the CPU-golden tests; device goldens auto-skip
