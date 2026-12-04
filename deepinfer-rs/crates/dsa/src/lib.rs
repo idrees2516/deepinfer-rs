@@ -29,6 +29,16 @@
 //!   call site goes through, with the lightning indexer as the only
 //!   in-tree impl and the LSA neural-memory indexer shape reserved in
 //!   [`lsa`] (landing gated on FlashMLA LSA kernels);
+//! * **token-anchored latent attention** ([`tala`], [`tala_attn`],
+//!   [`tala_diag`]) — the shared-base + compact-stage KV representation
+//!   of arXiv:2611.39694: a token-derived base latent shared across all
+//!   layers and recursions plus per-layer-execution stage latents,
+//!   decoded additively (Eq. 13–14) with the full-history and
+//!   global–local (`+SWA`) memory policies, the paper's cache
+//!   accounting (Table 5/6 regression-tested), the pretraining
+//!   memory-reuse diagnostic (Eq. 4–9) and the §3.3 attention
+//!   identities — the looped-transformer KV-compression lane that
+//!   complements the DSA read-sparsity axis.
 //!
 //! [`indexer_scores`] is the score stage (projections + branches + gate
 //! blend); [`indexer_forward`] chains scores + selection end-to-end (the
@@ -67,6 +77,9 @@ pub mod lsa;
 pub mod mode;
 pub mod select;
 pub mod state;
+pub mod tala;
+pub mod tala_attn;
+pub mod tala_diag;
 pub mod thunder;
 pub mod weights;
 
@@ -80,6 +93,18 @@ pub use mode::{
 };
 pub use select::{block_gate_indices, mode_select, mscale, select_top_k};
 pub use state::{IndexerKeyParts, IndexerKeyState};
+pub use tala::{
+    compression_ratio, global_local_bytes_per_token_per_layer,
+    grouped_bytes_per_token, lt_mla_bytes_per_token_per_layer,
+    lpt_mla_bytes_per_token_per_layer, update_norm_scale,
+    vanilla_lt_bytes_per_token_per_layer, BaseWriter, TalaConfig, TalaWeights, TokenContext,
+};
+pub use tala_attn::{tala_attention, tala_rope, MemoryPolicy, TalaCache, TalaCacheParts};
+pub use tala_diag::{
+    decompose_output_difference, reweighted_distribution, soft_bank_count_one,
+    stage_key_correction, stage_score_matrix, storage_penalty, usage_coefficients,
+    BankMagnitudes, BankMixture, DiagnosticState,
+};
 pub use thunder::thunder_scores;
 pub use weights::{conv_norm_gain_from_wk, LightningIndexerWeights};
 use deepinfer_core::math::dot;
