@@ -385,6 +385,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepinfer-m4"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+]
+
+[[package]]
 name = "deepinfer-mla"
 version = "0.1.0"
 dependencies = [
