@@ -36,6 +36,7 @@
 
 pub mod block;
 pub mod config;
+pub mod dfly2;
 pub mod draft;
 pub mod parallel;
 pub mod varlen;

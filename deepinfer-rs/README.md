@@ -5,7 +5,7 @@
 This workspace ports the full DeepInfer release feature set to dependency-free, `unsafe`-free Rust, following the published DeepSeek ground truth (FlashMLA, DSA, DeepGEMM, DeepEP, EPLB repositories and the DeepInfer README) at algorithmic fidelity: every component implements the *exact* upstream math and protocol semantics on CPU, with deterministic numerics.
 
 ```
-cargo test --workspace     # 863 tests, all green
+cargo test --workspace     # 975 tests, all green
 cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 ```
 
@@ -27,7 +27,9 @@ cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 | Model runtime | `deepinfer-runtime` | V4.1-Flash model (YOCO split: DSA+MLA self-decoder → cross-attn + SWA cross-decoder, MoE FFNs), HF-style `config.json`, safetensors checkpoint loading with full validation, BPE/byte tokenizers, MTP-integrated `generate()`, structured-output-constrained decoding, `examples/offline_inference.rs` (mirrors upstream `offline_inference.py`) |
 | P/D disaggregation | `deepinfer-pd` | Prefill/decode disaggregation (the NIXL/Mooncake layer): page-granular KV transfer protocol with geometry-checked handshake, session state machines, TCP/Unix/in-memory transports; decode-role parking with local-prefill fallback on every failure path; prefill-role KV export through the normal continuous-batching loop (`StopReason::Transferred`); CPU-snapshot and GPU-paged-block KV units; transferred anchors feed sampling and DSpark at the decode side (see `docs/PD.md`) |
 | Shm broadcast | `deepinfer-shm` | Single-writer/multi-reader lock-free byte-stream ring in POSIX shared memory (upstream `7008148` `csrc/shm_broadcast`): cumulative-cursor protocol with release/acquire edges, backpressure, chunked >ring messages, length-prefixed framing, multi-process re-exec goldens — the audited-unsafe exception beside `deepinfer-gpu` |
-| Tessera interop | `deepinfer-tessera` | The bridge to the multi-platform tessera engine (Metal/ROCm/CUDA/CPU): our model configs map onto the tessera MLA description with a per-feature coverage report + weights binding manifest (the standalone bridge traces them through the **real** tessera tracer and verifier — graph JSON for any-backend execution), hardware/spec routing (native CUDA vs tessera backends vs hybrid P/D), a managed `tessera-serve` sidecar proxied under our OpenAI API (any tessera recipe model), and a portable `TKV1` KV hand-off frame for heterogeneous prefill/decode (see `docs/TESSERA.md`) |
+| Tessera interop | `deepinfer-tessera` | The bridge to the multi-platform tessera engine (Metal/ROCm/CUDA/CPU): our model configs map onto the tessera MLA description with a per-feature coverage report + weights binding manifest (the standalone bridge traces them through the **real** tessera tracer and verifier — graph JSON for any-backend execution), hardware/spec routing (native CUDA vs tessera backends vs hybrid P/D, `ninfer:`/`openai:` engine specs), a managed `tessera-serve` sidecar proxied under our OpenAI API (any tessera recipe model), a managed `ninfer-serve` sidecar (RTX 5090 / DGX Spark artifacts with `--spec mtp/dflash/dflash2/dspark`), an OpenAI-compatible attach client for any running engine (vLLM, SGLang, llama.cpp, ollama, remote tessera), and a portable `TKV1` KV hand-off frame for heterogeneous prefill/decode (see `docs/TESSERA.md` and `docs/ENGINES-2026.md`) |
+| MiniMax-M4 serving lane | `deepinfer-m4` | The M4 paper port (CPU golden, `paper/m4.txt`): MSA2 attention — shared-KV MQA with rotary-free values, the compressed multi-head indexer (learned-qhat window pooling, per-block max-over-(window,head) scores), FP16 packed-u32 top-k select with sink/local forcing, the m-slot lookahead feeder — and MFlashKV paged KV — 4 KiB pages, an SSD tier, a deterministic LRU HBM slot cache with persistent sink pins, the read planner with dedupe/reserve/submit, and the e2e paged serving loop with the per-token m-layer lookahead schedule. Reference + speculative online-softmax kernels (bit-exact), profiled and optimized (`examples/m4_bench.rs`) |
+| DFly2/DFlash2 drafter | `deepinfer-mtp` | Block-parallel speculative drafting that shares the target's sparsity (arXiv:2611.34776): draft layers borrow the target's cached KV (`TargetKv`) and read the one-step-early indexer selection (`Selection`, ~2K-key cap) — no drafter KV of its own; block-parallel proposals with intra-block causal correction, the grouped dynamic causal convolution, the bilinear candidate-path selector (SVD-rank option), the tiered Act-PCA vocab shortlist head, rejection-sampling verification (pinned RNG draws, exact-sampling identity property-tested) — the DFlash block port's "not ported" extras now landed |
 
 ## Workspace layout
 
@@ -44,7 +46,10 @@ crates/
 ├── moe        DeepSeekMoE router + experts
 ├── eplb       redundant experts + balanced placement
 ├── ep         DeepEP dispatch/combine (normal + low-latency)
-├── mtp        MTP draft + DSpark verification
+├── mtp        MTP draft + DSpark verification + the DFly2/DFlash2
+│              block-parallel drafter (shared target KV + index)
+├── m4         the MiniMax-M4 serving lane: MSA2 attention + MFlashKV
+│              paged KV (paper/m4.txt — the CPU-golden paper port)
 ├── sampler    deterministic batch-invariant sampling
 ├── grammar    EBNF/JSON-Schema/Regex → DFA → adaptive token masks
 ├── scheduler  continuous batching + zero-overlap async engine + ZOS
@@ -54,7 +59,8 @@ crates/
 ├── pd         P/D disaggregation: KV-transfer protocol, sessions, transports
 ├── shm        POSIX shared-memory SPMC broadcast ring (upstream 7008148)
 ├── tessera    the tessera bridge: config/weights mapping, hardware
-│              routing, the `tessera-serve` sidecar proxy, portable KV
+│              routing, the `tessera-serve` sidecar proxy, the NInfer
+│              sidecar + OpenAI-compat attach, portable KV
 │              hand-off (any model / any hardware — docs/TESSERA.md)
 ├── runtime    the DeepSeek-V4.1-Flash model + generate + checkpoint + example
 │              (+ DeviceModel: the GPU forward path, decode graphs, paged serve)
@@ -241,7 +247,7 @@ rollbacks.
 
 ## Tests
 
-863 tests across 22 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
+975 tests across 23 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
 
 ## Scope notes
 

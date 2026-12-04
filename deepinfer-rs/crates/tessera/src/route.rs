@@ -12,6 +12,8 @@
 //! | native | CPU | [`Route::Tessera`] with [`Backend::Host`] |
 //! | native | NVIDIA + non-NVIDIA P/D peer | [`Route::HybridPd`]: prefill native, decode on the peer's tessera backend |
 //! | any `hf:` / `tessera:` recipe | any | [`Route::Tessera`] with the recipe, on the best backend |
+//! | `ninfer:<artifact>` | any | [`Route::Ninfer`] — the managed NInfer sidecar (hardware-independent) |
+//! | `openai:<host>:<port>/<model>` | any | [`Route::OpenAiCompat`] — attach a running engine (hardware-independent) |
 //!
 //! Native routing keeps every feature our engine owns (DSA selection,
 //! DSpark speculation and rollback, EPLB, P/D on the CUDA path, paged
@@ -109,7 +111,12 @@ pub fn detect_host() -> Hardware {
 /// Spellings: `native` (or any of its aliases — see [`ModelSpec`]'s
 /// `as_str`), `hf:<owner>/<name>` (a Hugging Face checkpoint through
 /// the tessera recipe loader), `tessera:<recipe>` (a tessera catalog
-/// recipe id), or a bare path to a local checkpoint directory.
+/// recipe id), a bare path to a local checkpoint directory,
+/// `ninfer:<artifact>` (an NInfer v3 `.ninfer` artifact served by the
+/// managed sidecar — see [`crate::ninfer`]), or
+/// `openai:<host>:<port>/<model>` (an already-running
+/// OpenAI-compatible engine attached by address — vLLM, SGLang,
+/// llama.cpp, ollama, a remote tessera-serve).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSpec {
     /// Our DeepSeek-lineage model on the native path.
@@ -130,6 +137,22 @@ pub enum ModelSpec {
     Local {
         /// The directory.
         path: PathBuf,
+    },
+    /// An NInfer v3 `.ninfer` artifact, served by the managed
+    /// `ninfer-serve` sidecar (see [`crate::ninfer`]).
+    Ninfer {
+        /// The artifact path (or name under NInfer's model dir).
+        artifact: String,
+    },
+    /// An already-running OpenAI-compatible engine, attached by
+    /// address (see [`crate::ninfer::OpenAiCompat`]).
+    OpenAiCompat {
+        /// Endpoint host.
+        host: String,
+        /// Endpoint port.
+        port: u16,
+        /// The model the endpoint serves (the routing key).
+        model: String,
     },
 }
 
@@ -166,6 +189,39 @@ impl ModelSpec {
                 recipe: rest.to_string(),
             });
         }
+        if let Some(rest) = text.strip_prefix("ninfer:") {
+            ensure!(
+                !rest.is_empty(),
+                InvalidArgument,
+                "model spec {text:?}: ninfer: wants an artifact path"
+            );
+            return Ok(ModelSpec::Ninfer {
+                artifact: rest.to_string(),
+            });
+        }
+        if let Some(rest) = text.strip_prefix("openai:") {
+            let (endpoint, model) = rest.rsplit_once('/').ok_or_else(|| {
+                Error::invalid(format!("model spec {text:?}: openai: wants host:port/model"))
+            })?;
+            ensure!(
+                !model.is_empty(),
+                InvalidArgument,
+                "model spec {text:?}: openai: wants host:port/model"
+            );
+            let (host, port) = crate::ninfer::OpenAiCompat::parse_host_port(endpoint)?;
+            return Ok(ModelSpec::OpenAiCompat {
+                host,
+                port,
+                model: model.to_string(),
+            });
+        }
+        // A bare `.ninfer` artifact path is an NInfer spec too (the
+        // suffix is NInfer's own artifact format).
+        if text.ends_with(".ninfer") {
+            return Ok(ModelSpec::Ninfer {
+                artifact: text.to_string(),
+            });
+        }
         if text == "native" || text == "deepseek-v4.1-flash" || text == "deepinfer" {
             return Ok(ModelSpec::Native);
         }
@@ -182,6 +238,10 @@ impl ModelSpec {
             ModelSpec::Hf { owner, name } => format!("hf:{owner}/{name}"),
             ModelSpec::Tessera { recipe } => format!("tessera:{recipe}"),
             ModelSpec::Local { path } => path.display().to_string(),
+            ModelSpec::Ninfer { artifact } => format!("ninfer:{artifact}"),
+            ModelSpec::OpenAiCompat { host, port, model } => {
+                format!("openai:{host}:{port}/{model}")
+            }
         }
     }
 
@@ -276,6 +336,24 @@ pub enum Route {
         /// or path).
         model: String,
     },
+    /// The managed NInfer sidecar serves the artifact
+    /// (hardware-independent — NInfer is a pinned consumer-GPU
+    /// engine; see [`crate::ninfer`]).
+    Ninfer {
+        /// The v3 `.ninfer` artifact path.
+        artifact: String,
+    },
+    /// An already-running OpenAI-compatible engine serves the model
+    /// (hardware-independent attach; see
+    /// [`crate::ninfer::OpenAiCompat`]).
+    OpenAiCompat {
+        /// Endpoint host.
+        host: String,
+        /// Endpoint port.
+        port: u16,
+        /// The model the endpoint serves.
+        model: String,
+    },
     /// Heterogeneous prefill/decode: prefill on one engine, decode on
     /// another, with the portable KV hand-off
     /// ([`crate::kvhandoff`]) moving the cache between them.
@@ -323,6 +401,20 @@ pub fn route(spec: &ModelSpec, hardware: Hardware, opts: &RouteOptions) -> Resul
             family.to_string()
         }
         ModelSpec::Local { path } => path.display().to_string(),
+        // Hardware-independent sidecar routes: these never ride a
+        // tessera backend.
+        ModelSpec::Ninfer { artifact } => {
+            return Ok(Route::Ninfer {
+                artifact: artifact.clone(),
+            })
+        }
+        ModelSpec::OpenAiCompat { host, port, model } => {
+            return Ok(Route::OpenAiCompat {
+                host: host.clone(),
+                port: *port,
+                model: model.clone(),
+            })
+        }
     };
     // Foreign models always go to tessera, on whatever the host has.
     if !spec.is_native() {
@@ -365,6 +457,8 @@ mod tests {
             "hf:Qwen/Qwen3-0.6B",
             "tessera:qwen 0.6b",
             "/checkpoints/local-model",
+            "ninfer:models/qwen3_8_27b.ninfer",
+            "openai:127.0.0.1:8000/qwen3_8_27b",
         ] {
             let spec = ModelSpec::parse(text).unwrap();
             let back = ModelSpec::parse(&spec.as_string()).unwrap();
@@ -378,6 +472,50 @@ mod tests {
         assert!(ModelSpec::parse("hf:Qwen").is_err());
         assert!(ModelSpec::parse("hf:/x").is_err());
         assert!(ModelSpec::parse("tessera:").is_err());
+        assert!(ModelSpec::parse("ninfer:").is_err());
+        assert!(ModelSpec::parse("openai:127.0.0.1:8000").is_err());
+        assert!(ModelSpec::parse("openai:127.0.0.1:8000/").is_err());
+        assert!(ModelSpec::parse("openai:127.0.0.1:abc/m").is_err());
+        assert!(ModelSpec::parse("openai::8000/m").is_err());
+    }
+
+    #[test]
+    fn sidecar_specs_route_hardware_independently() {
+        for hw in [
+            Hardware::NvidiaGpu,
+            Hardware::AmdGpu,
+            Hardware::AppleMetal,
+            Hardware::Cpu,
+        ] {
+            let r = route(
+                &ModelSpec::parse("ninfer:models/qwen3_8_27b.ninfer").unwrap(),
+                hw,
+                &RouteOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                r,
+                Route::Ninfer {
+                    artifact: "models/qwen3_8_27b.ninfer".to_string(),
+                },
+                "{hw:?}"
+            );
+            let r = route(
+                &ModelSpec::parse("openai:127.0.0.1:8000/qwen3_8_27b").unwrap(),
+                hw,
+                &RouteOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                r,
+                Route::OpenAiCompat {
+                    host: "127.0.0.1".to_string(),
+                    port: 8000,
+                    model: "qwen3_8_27b".to_string(),
+                },
+                "{hw:?}"
+            );
+        }
     }
 
     #[test]

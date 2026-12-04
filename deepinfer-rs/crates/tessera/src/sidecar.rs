@@ -75,7 +75,7 @@ pub struct TesseraServe {
 }
 
 /// Picks a free loopback port by briefly binding port 0.
-fn free_loopback_port() -> Result<u16> {
+pub(crate) fn free_loopback_port() -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| Error::Io(format!("tessera sidecar: no free port: {e}")))?;
     let port = listener
@@ -254,7 +254,7 @@ impl Drop for TesseraServe {
     }
 }
 
-fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<()> {
+pub(crate) fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<()> {
     stream
         .write_all(buf)
         .map_err(|e| Error::Io(format!("tessera sidecar: write: {e}")))
@@ -263,7 +263,7 @@ fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<()> {
 /// Reads one full HTTP response: status line, headers, then the body
 /// by `Content-Length` or chunked transfer decoding (SSE responses
 /// are chunked). Returns `(status, body)`.
-fn read_response(stream: &mut TcpStream) -> Result<(u16, String)> {
+pub(crate) fn read_response(stream: &mut TcpStream) -> Result<(u16, String)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -298,7 +298,7 @@ fn read_response(stream: &mut TcpStream) -> Result<(u16, String)> {
 /// # Errors
 /// [`Error::Io`] on transport failures, non-2xx statuses and framing
 /// violations; [`Error::CapacityExceeded`] past the body cap.
-fn read_stream_response(stream: &mut TcpStream, on_data: &mut dyn FnMut(&str)) -> Result<()> {
+pub(crate) fn read_stream_response(stream: &mut TcpStream, on_data: &mut dyn FnMut(&str)) -> Result<()> {
     let mut buf: Vec<u8> = Vec::new();
     // Phase 1: the response head.
     let head_end = loop {

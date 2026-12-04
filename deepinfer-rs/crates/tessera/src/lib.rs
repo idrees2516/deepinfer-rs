@@ -36,5 +36,6 @@
 pub mod config_map;
 pub mod kvhandoff;
 pub mod manifest;
+pub mod ninfer;
 pub mod route;
 pub mod sidecar;

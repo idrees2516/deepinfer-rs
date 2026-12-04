@@ -39,7 +39,7 @@ use crate::config::ServerConfig;
 use crate::engine::{Finish, ServingHandle, StreamEvent, Submit};
 use crate::http::{ChunkedWriter, HttpRequest, Response};
 use crate::metrics::{unix_now, SharedMetrics};
-use crate::tessera::ProxyOutcome;
+use crate::proxy::ProxyOutcome;
 
 /// Per-connection context shared by all workers.
 pub struct ApiCtx {
@@ -50,6 +50,12 @@ pub struct ApiCtx {
     /// The tessera sidecar, when the server routes to one (see
     /// [`crate::tessera`] and `docs/TESSERA.md`).
     pub tessera: Option<Arc<deepinfer_tessera::sidecar::TesseraServe>>,
+    /// The managed NInfer sidecar, when the server routes to one
+    /// (see [`crate::foreign`] and `docs/ENGINES-2026.md`).
+    pub ninfer: Option<Arc<deepinfer_tessera::ninfer::NinferServe>>,
+    /// The attached remote OpenAI-compatible endpoint, when set
+    /// (see [`crate::foreign`] and `docs/ENGINES-2026.md`).
+    pub compat: Option<Arc<deepinfer_tessera::ninfer::OpenAiCompat>>,
     /// Metrics.
     pub metrics: SharedMetrics,
     /// Engine kind label (`cpu` / `gpu`).
@@ -78,6 +84,8 @@ impl ApiCtx {
             cfg,
             engine,
             tessera: None,
+            ninfer: None,
+            compat: None,
             metrics,
             engine_kind: engine_kind.to_string(),
             tokenizer,
@@ -94,6 +102,19 @@ impl ApiCtx {
         serve: Option<Arc<deepinfer_tessera::sidecar::TesseraServe>>,
     ) -> ApiCtx {
         self.tessera = serve;
+        self
+    }
+
+    /// Attaches the foreign-engine proxy routes: the managed NInfer
+    /// sidecar and the remote OpenAI-compatible endpoint (see
+    /// [`crate::foreign`]).
+    pub fn with_foreign(
+        mut self,
+        ninfer: Option<Arc<deepinfer_tessera::ninfer::NinferServe>>,
+        compat: Option<Arc<deepinfer_tessera::ninfer::OpenAiCompat>>,
+    ) -> ApiCtx {
+        self.ninfer = ninfer;
+        self.compat = compat;
         self
     }
 
@@ -207,6 +228,15 @@ pub fn route(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> Op
     // model-matched (or route-all) requests; everything else falls
     // through to the native engine.
     match crate::tessera::try_route(ctx, stream, req) {
+        ProxyOutcome::Native => {}
+        ProxyOutcome::Handled(response) => return Some(cors(ctx, response)),
+        ProxyOutcome::Streamed => return None,
+    }
+
+    // Foreign-engine proxies (NInfer sidecar, OpenAI-compatible
+    // endpoint): the same generation-route rule, NInfer first then
+    // the compat endpoint; native-model requests never match.
+    match crate::foreign::try_route(ctx, stream, req) {
         ProxyOutcome::Native => {}
         ProxyOutcome::Handled(response) => return Some(cors(ctx, response)),
         ProxyOutcome::Streamed => return None,

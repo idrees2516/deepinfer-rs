@@ -84,6 +84,228 @@ impl TesseraConfig {
     }
 }
 
+/// The speculative backends NInfer ships (`--spec`), validated so a
+/// typo fails at config time instead of surfacing as a dead sidecar.
+/// DFlash2 is the recommended default (their flagship; needs
+/// companion drafter weights in the artifact).
+pub const NINFER_SPEC_BACKENDS: &[&str] = &["mtp", "dflash", "dflash2", "dspark"];
+
+/// The `--draft-tokens` bound (1..=32): NInfer's own serving docs cap
+/// spec depth well below this, and the bound catches typo'd values
+/// like `999` at config time.
+pub const NINFER_MAX_DRAFT_TOKENS: u32 = 32;
+
+/// NInfer sidecar proxy configuration (the managed native-CUDA engine
+/// for RTX 5090 / DGX Spark — see `deepinfer_tessera::ninfer` and
+/// `docs/ENGINES-2026.md`): when set, the server spawns a managed
+/// `ninfer-serve` child serving the v3 `.ninfer` artifact and proxies
+/// generation requests to it (model-matched, or `route_all`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NinferConfig {
+    /// The `ninfer-serve` binary (PATH is used when bare).
+    pub binary: String,
+    /// The v3 `.ninfer` artifact path (or name under NInfer's model
+    /// dir). The advertised model id defaults to its stem — the
+    /// routing key.
+    pub artifact: String,
+    /// The public model id the sidecar advertises (`--model-id`);
+    /// `None` uses the artifact stem.
+    pub model_id: Option<String>,
+    /// Route **every** generation request to the sidecar;
+    /// `false` routes by the request's `model` field only.
+    pub route_all: bool,
+    /// Fixed sidecar port; `None` probes a free loopback port.
+    pub port: Option<u16>,
+    /// How long to wait for the sidecar's `/health` after spawn.
+    pub ready_timeout_secs: u64,
+    /// The speculative backend (`--spec`, one of
+    /// [`NINFER_SPEC_BACKENDS`]); `None` leaves NInfer's default.
+    pub spec: Option<String>,
+    /// Draft tokens per step (`--draft-tokens`, 1..=
+    /// [`NINFER_MAX_DRAFT_TOKENS`]); `None` leaves NInfer's default.
+    pub draft_tokens: Option<u32>,
+}
+
+impl Default for NinferConfig {
+    fn default() -> Self {
+        NinferConfig {
+            binary: "ninfer-serve".to_string(),
+            artifact: String::new(),
+            model_id: None,
+            route_all: false,
+            port: None,
+            ready_timeout_secs: 120,
+            spec: None,
+            draft_tokens: None,
+        }
+    }
+}
+
+impl NinferConfig {
+    /// Parses the `ninfer` config object.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on malformed values, unknown keys,
+    /// or a missing artifact.
+    pub fn from_json(json: &Json) -> Result<NinferConfig> {
+        let Json::Obj(pairs) = json else {
+            return Err(Error::invalid("ninfer config must be an object"));
+        };
+        let mut cfg = NinferConfig::default();
+        for (key, val) in pairs {
+            match key.as_str() {
+                "binary" => cfg.binary = str_val(val, "ninfer.binary")?.to_string(),
+                "artifact" => cfg.artifact = str_val(val, "ninfer.artifact")?.to_string(),
+                "model_id" => cfg.model_id = Some(str_val(val, "ninfer.model_id")?.to_string()),
+                "route_all" => cfg.route_all = bool_val(val, "ninfer.route_all")?,
+                "port" => {
+                    cfg.port = Some(u16::try_from(u64_val(val, "ninfer.port")?).map_err(bad)?)
+                }
+                "ready_timeout_secs" => {
+                    cfg.ready_timeout_secs = u64_val(val, "ninfer.ready_timeout_secs")?
+                }
+                "spec" => cfg.spec = Some(str_val(val, "ninfer.spec")?.to_string()),
+                "draft_tokens" => {
+                    cfg.draft_tokens =
+                        Some(u32::try_from(u64_val(val, "ninfer.draft_tokens")?).map_err(bad)?)
+                }
+                other => {
+                    return Err(Error::invalid(format!(
+                        "unknown ninfer config key {other:?}"
+                    )))
+                }
+            }
+        }
+        ensure!(
+            !cfg.artifact.is_empty(),
+            InvalidArgument,
+            "ninfer config needs an artifact"
+        );
+        Ok(cfg)
+    }
+
+    /// Validates ranges and spec spellings (startup-time failure).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] listing the first violated bound.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.artifact.is_empty(),
+            InvalidArgument,
+            "ninfer config needs an artifact"
+        );
+        ensure!(
+            !self.binary.is_empty(),
+            InvalidArgument,
+            "ninfer config needs a binary"
+        );
+        ensure!(
+            self.ready_timeout_secs >= 1,
+            InvalidArgument,
+            "ninfer.ready_timeout_secs must be >= 1"
+        );
+        if let Some(spec) = &self.spec {
+            ensure!(
+                NINFER_SPEC_BACKENDS.contains(&spec.as_str()),
+                InvalidArgument,
+                "ninfer.spec must be one of {NINFER_SPEC_BACKENDS:?} (got {spec:?})"
+            );
+        }
+        if let Some(draft_tokens) = self.draft_tokens {
+            ensure!(
+                (1..=NINFER_MAX_DRAFT_TOKENS).contains(&draft_tokens),
+                InvalidArgument,
+                "ninfer.draft_tokens must be 1..={NINFER_MAX_DRAFT_TOKENS} (got {draft_tokens})"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Remote OpenAI-compatible endpoint attach configuration (the
+/// "any running engine" route — see `deepinfer_tessera::ninfer::OpenAiCompat`
+/// and `docs/ENGINES-2026.md`): when set, the server proxies
+/// model-matched (or `route_all`) generation requests to an
+/// already-running engine — a `vllm serve`, an `sglang launch_server`,
+/// a llama.cpp `llama-server`, an ollama, or a remote tessera-serve.
+/// No child process is managed on this path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompatConfig {
+    /// The endpoint host.
+    pub host: String,
+    /// The endpoint port (>= 1).
+    pub port: u16,
+    /// The model the endpoint serves — the routing key.
+    pub model: String,
+    /// Route **every** generation request to the endpoint;
+    /// `false` routes by the request's `model` field only.
+    pub route_all: bool,
+}
+
+impl Default for CompatConfig {
+    fn default() -> Self {
+        CompatConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8000,
+            model: String::new(),
+            route_all: false,
+        }
+    }
+}
+
+impl CompatConfig {
+    /// Parses the `compat` config object.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on malformed values, unknown keys,
+    /// or missing/empty `host`/`port`/`model`.
+    pub fn from_json(json: &Json) -> Result<CompatConfig> {
+        let Json::Obj(pairs) = json else {
+            return Err(Error::invalid("compat config must be an object"));
+        };
+        let mut cfg = CompatConfig::default();
+        let mut port_seen = false;
+        for (key, val) in pairs {
+            match key.as_str() {
+                "host" => cfg.host = str_val(val, "compat.host")?.to_string(),
+                "port" => {
+                    cfg.port = u16::try_from(u64_val(val, "compat.port")?).map_err(bad)?;
+                    port_seen = true;
+                }
+                "model" => cfg.model = str_val(val, "compat.model")?.to_string(),
+                "route_all" => cfg.route_all = bool_val(val, "compat.route_all")?,
+                other => {
+                    return Err(Error::invalid(format!(
+                        "unknown compat config key {other:?}"
+                    )))
+                }
+            }
+        }
+        ensure!(port_seen, InvalidArgument, "compat config needs a port");
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates fields (startup-time failure).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on an empty host/model or port 0.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.host.is_empty(),
+            InvalidArgument,
+            "compat config needs a host"
+        );
+        ensure!(self.port >= 1, InvalidArgument, "compat.port must be >= 1");
+        ensure!(
+            !self.model.is_empty(),
+            InvalidArgument,
+            "compat config needs a model"
+        );
+        Ok(())
+    }
+}
+
 /// JSON-facing drafter choice (`"chain"`/`"block"`), mirroring
 /// [`crate::engine::SpecDrafter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,6 +420,12 @@ pub struct ServerConfig {
     /// Tessera sidecar proxy configuration; `None` serves the native
     /// model only (see [`TesseraConfig`]).
     pub tessera: Option<TesseraConfig>,
+    /// NInfer sidecar proxy configuration; `None` disables the route
+    /// (see [`NinferConfig`]).
+    pub ninfer: Option<NinferConfig>,
+    /// Remote OpenAI-compatible endpoint attach; `None` disables the
+    /// route (see [`CompatConfig`]).
+    pub compat: Option<CompatConfig>,
 }
 
 impl Default for ServerConfig {
@@ -236,6 +464,8 @@ impl Default for ServerConfig {
             pd_peers: None,
             pd_max_inflight: 32,
             tessera: None,
+            ninfer: None,
+            compat: None,
         }
     }
 }
@@ -309,6 +539,8 @@ impl ServerConfig {
                         usize::try_from(u64_val(val, "pd_max_inflight")?).map_err(bad)?
                 }
                 "tessera" => cfg.tessera = Some(TesseraConfig::from_json(val)?),
+                "ninfer" => cfg.ninfer = Some(NinferConfig::from_json(val)?),
+                "compat" => cfg.compat = Some(CompatConfig::from_json(val)?),
                 "scheduler" => {
                     let Json::Obj(spairs) = val else {
                         return Err(Error::invalid("scheduler must be an object"));
@@ -505,6 +737,72 @@ impl ServerConfig {
                 }
             }
         }
+        // NInfer sidecar overrides: `NINFER_ARTIFACT` alone enables
+        // the route with defaults; the rest refine it.
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_ARTIFACT") {
+            let mut ninfer = self.ninfer.take().unwrap_or_default();
+            ninfer.artifact = v;
+            self.ninfer = Some(ninfer);
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_BINARY") {
+            if let Some(ninfer) = self.ninfer.as_mut() {
+                ninfer.binary = v;
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_MODEL_ID") {
+            if let Some(ninfer) = self.ninfer.as_mut() {
+                ninfer.model_id = Some(v);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_SPEC") {
+            if let Some(ninfer) = self.ninfer.as_mut() {
+                ninfer.spec = Some(v);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_DRAFT_TOKENS") {
+            if let Ok(n) = v.parse::<u32>() {
+                if let Some(ninfer) = self.ninfer.as_mut() {
+                    ninfer.draft_tokens = Some(n);
+                }
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_ROUTE_ALL") {
+            if let Some(ninfer) = self.ninfer.as_mut() {
+                ninfer.route_all = deepinfer_core::env::parse_bool(&v).unwrap_or(false);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_NINFER_PORT") {
+            if let Ok(p) = v.parse::<u16>() {
+                if let Some(ninfer) = self.ninfer.as_mut() {
+                    ninfer.port = Some(p);
+                }
+            }
+        }
+        // Compat attach overrides: `COMPAT_HOST`/`COMPAT_PORT`/
+        // `COMPAT_MODEL` enable the route (each one fills its field;
+        // validation still requires all three at startup).
+        if let Some(v) = get("DEEPINFER_SERVER_COMPAT_HOST") {
+            let mut compat = self.compat.take().unwrap_or_default();
+            compat.host = v;
+            self.compat = Some(compat);
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_COMPAT_PORT") {
+            if let Ok(p) = v.parse::<u16>() {
+                let mut compat = self.compat.take().unwrap_or_default();
+                compat.port = p;
+                self.compat = Some(compat);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_COMPAT_MODEL") {
+            let mut compat = self.compat.take().unwrap_or_default();
+            compat.model = v;
+            self.compat = Some(compat);
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_COMPAT_ROUTE_ALL") {
+            if let Some(compat) = self.compat.as_mut() {
+                compat.route_all = deepinfer_core::env::parse_bool(&v).unwrap_or(false);
+            }
+        }
         self
     }
 
@@ -587,6 +885,12 @@ impl ServerConfig {
                 InvalidArgument,
                 "tessera.ready_timeout_secs must be >= 1"
             );
+        }
+        if let Some(ninfer) = &self.ninfer {
+            ninfer.validate()?;
+        }
+        if let Some(compat) = &self.compat {
+            compat.validate()?;
         }
         Ok(())
     }

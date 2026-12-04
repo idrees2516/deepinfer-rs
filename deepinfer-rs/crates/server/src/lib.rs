@@ -45,10 +45,12 @@ pub mod api;
 pub mod chat;
 pub mod config;
 pub mod engine;
+pub mod foreign;
 pub mod http;
 pub mod metrics;
 pub mod pd;
 pub mod prefix;
+pub mod proxy;
 pub mod spec;
 pub mod tessera;
 
@@ -157,6 +159,43 @@ impl Server {
             }
             None => None,
         };
+        // The NInfer sidecar: spawn from the `ninfer` config section,
+        // `--spec`/`--draft-tokens` passed through as CLI extras.
+        let ninfer = match &cfg.ninfer {
+            Some(ninfer) => {
+                let mut options =
+                    deepinfer_tessera::ninfer::NinferServeOptions::new(&ninfer.binary, &ninfer.artifact);
+                options.model_id = ninfer.model_id.clone();
+                options.port = ninfer.port;
+                options.ready_timeout =
+                    std::time::Duration::from_secs(ninfer.ready_timeout_secs);
+                if let Some(spec) = &ninfer.spec {
+                    options.extra_args.extend(["--spec".to_string(), spec.clone()]);
+                }
+                if let Some(draft_tokens) = ninfer.draft_tokens {
+                    options.extra_args.extend([
+                        "--draft-tokens".to_string(),
+                        draft_tokens.to_string(),
+                    ]);
+                }
+                Some(Arc::new(
+                    deepinfer_tessera::ninfer::NinferServe::spawn(&options)?,
+                ))
+            }
+            None => None,
+        };
+        // The remote OpenAI-compatible endpoint: attach by address,
+        // no child managed on this path.
+        let compat = match &cfg.compat {
+            Some(compat) => Some(Arc::new(
+                deepinfer_tessera::ninfer::OpenAiCompat::new(
+                    &compat.host,
+                    compat.port,
+                    &compat.model,
+                )?,
+            )),
+            None => None,
+        };
         let ctx = Arc::new(
             ApiCtx::new(
                 cfg.clone(),
@@ -167,7 +206,8 @@ impl Server {
                 eos_id,
                 vocab_bytes,
             )
-            .with_tessera(tessera),
+            .with_tessera(tessera)
+            .with_foreign(ninfer, compat),
         );
         let draining = Arc::new(AtomicBool::new(false));
         let conns = Arc::new(AtomicUsize::new(0));

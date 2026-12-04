@@ -501,14 +501,14 @@ pub struct BlockScratch {
 }
 
 /// SiLU activation (`x * sigmoid(x)`).
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
 /// Row-major matrix–vector product appending into `out` — the same
 /// sequential per-row accumulation as [`matvec`] (bit-identical
 /// results), with zero allocation once `out` is warm.
-fn matvec_rows(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
+pub(crate) fn matvec_rows(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
     ensure!(
         w.len() == rows * cols,
         DimensionMismatch,
@@ -529,7 +529,7 @@ fn matvec_rows(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32
 }
 
 /// [`matvec_rows`] overwriting `out` (the single-row projections).
-fn matvec_into(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
+pub(crate) fn matvec_into(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
     out.clear();
     matvec_rows(w, x, rows, cols, out)
 }
@@ -554,7 +554,7 @@ fn argmax_confidence(logits: &[f32]) -> Option<(usize, f32)> {
 
 /// Sequential-f32 dot product of two equal-length rows (fixed order ⇒
 /// deterministic), matching [`deepinfer_core::math`] conventions.
-fn dot_rows(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_rows(a: &[f32], b: &[f32]) -> f32 {
     let mut s = 0.0f32;
     for (x, y) in a.iter().zip(b.iter()) {
         s += x * y;
