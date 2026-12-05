@@ -1,8 +1,6 @@
 //! # deepinfer-fp8
 //!
-//! Quantization recipes for **DeepInfer-rs**, mirroring DeepSeek's
-//! DeepGEMM / tile-kernels FP8 casting utilities and the FlashMLA V4.1
-//! KV-cache row formats.
+//! Quantization recipes for **DeepInfer-rs**, mirroring DeepSeek's DeepGEMM / tile-kernels FP8 casting utilities and the FlashMLA V4.1 KV-cache row formats.
 //!
 //! * **Activation recipe** — per-token-group E4M3 quantization with UE8M0
 //!   (power-of-two) scales, granularity `1 x 128` along the K axis
@@ -17,9 +15,7 @@
 //!   (256 bytes of packed e2m1, even nibble low, + 32 e4m3 per-16 scales)
 //!   token layouts from the FlashMLA README.
 //!
-//! Upstream references: `deepseek-ai/DeepGEMM` (README, scaling layouts,
-//! `quant` utilities), `deepseek-ai/FlashMLA` (README, V4.1 KV formats),
-//! `deepseek-ai/tile-kernels` (`quant.per_token_cast`).
+//! Upstream references: `deepseek-ai/DeepGEMM` (README, scaling layouts, `quant` utilities), `deepseek-ai/FlashMLA` (README, V4.1 KV formats), `deepseek-ai/tile-kernels` (`quant.per_token_cast`).
 //!
 //! ## Fidelity notes
 //!

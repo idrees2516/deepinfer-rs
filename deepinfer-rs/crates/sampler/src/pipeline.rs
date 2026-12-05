@@ -1,23 +1,12 @@
 //! The deterministic sampling pipeline and the [`Sampler`] driver.
 //!
-//! Implements DeepInfer's deterministic sampling (upstream README:
-//! "deterministic sampling" + "batch-invariant inference") as a fixed
-//! filter chain over the logits:
+//! Implements DeepInfer's deterministic sampling (upstream README: "deterministic sampling" + "batch-invariant inference") as a fixed filter chain over the logits:
 //!
-//! `mask -> temperature -> top-k -> softmax -> top-p -> min-p ->
-//! renormalize -> categorical(rng)`
+//! `mask -> temperature -> top-k -> softmax -> top-p -> min-p -> renormalize -> categorical(rng)`
 //!
-//! with total-order tie-breaking (probability descending, token id
-//! ascending) and sequential `f32` accumulation, so a draw is a pure
-//! function of `(logits, params, seed, seq_id)`. Greedy decoding
-//! (`temperature <= 0`, or any magnitude below
-//! [`GREEDY_TEMPERATURE_EPS`]) short-circuits to argmax with ties
-//! resolved to the lowest token id and consumes no RNG draws.
+//! with total-order tie-breaking (probability descending, token id ascending) and sequential `f32` accumulation, so a draw is a pure function of `(logits, params, seed, seq_id)`. Greedy decoding (`temperature <= 0`, or any magnitude below [`GREEDY_TEMPERATURE_EPS`]) short-circuits to argmax with ties resolved to the lowest token id and consumes no RNG draws.
 //!
-//! Numerical hardening: non-finite logits (`±∞`, `NaN`) are mapped to
-//! `-inf` and therefore never sampled; an all-`-inf` row, an empty logit
-//! vector, or a mask that allows no token is an error — never a panic,
-//! never a NaN.
+//! Numerical hardening: non-finite logits (`±∞`, `NaN`) are mapped to `-inf` and therefore never sampled; an all-`-inf` row, an empty logit vector, or a mask that allows no token is an error — never a panic, never a NaN.
 
 use deepinfer_core::mask::TokenMask;
 use deepinfer_core::math::{argmax, sample_categorical, softmax_inplace, top_k_desc};
@@ -26,45 +15,30 @@ use deepinfer_core::{ensure, Error, Result};
 
 use crate::params::SamplingParams;
 
-/// Seed base used when no explicit `seq_seed` is supplied: XORed into the
-/// sequence id before mixing (see [`Sampler::seq_rng`]).
+/// Seed base used when no explicit `seq_seed` is supplied: XORed into the sequence id before mixing (see [`Sampler::seq_rng`]).
 pub const DEFAULT_SEQ_SEED: u64 = 0x5EED_0000_0000_0001;
 
-/// Temperatures whose magnitude falls below this threshold select the
-/// greedy (argmax) path instead of the categorical path.
+/// Temperatures whose magnitude falls below this threshold select the greedy (argmax) path instead of the categorical path.
 pub const GREEDY_TEMPERATURE_EPS: f32 = 1e-8;
 
-/// One sampled token plus its log probabilities (see
-/// [`Sampler::sample_with_info`]).
+/// One sampled token plus its log probabilities (see [`Sampler::sample_with_info`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleInfo {
-    /// The sampled token id (identical to [`Sampler::sample`] on the
-    /// same RNG state).
+    /// The sampled token id (identical to [`Sampler::sample`] on the same RNG state).
     pub token: u32,
-    /// `ln P(token)` under the distribution the token was drawn from:
-    /// the filtered+renormalized pipeline distribution on the
-    /// stochastic path, the softmax of the sanitized masked raw logits
-    /// on the greedy path (temperature 0 has no meaningful scaling).
+    /// `ln P(token)` under the distribution the token was drawn from: the filtered+renormalized pipeline distribution on the stochastic path, the softmax of the sanitized masked raw logits on the greedy path (temperature 0 has no meaningful scaling).
     pub logprob: f32,
-    /// The `top_logprobs` highest-probability tokens of that same
-    /// distribution as `(token id, ln P)` pairs, ordered by probability
-    /// descending then token id ascending (ties → lower id first);
-    /// zero-probability tokens are excluded. The sampled token is
-    /// included whenever it ranks.
+    /// The `top_logprobs` highest-probability tokens of that same distribution as `(token id, ln P)` pairs, ordered by probability descending then token id ascending (ties → lower id first); zero-probability tokens are excluded. The sampled token is included whenever it ranks.
     pub top_logprobs: Vec<(u32, f32)>,
 }
 
-/// Internal pipeline outcome: the drawn index plus, when requested, the
-/// distribution it was drawn from (the greedy path materializes it from
-/// the sanitized masked raw row; the stochastic path reuses the final
-/// renormalized filter output).
+/// Internal pipeline outcome: the drawn index plus, when requested, the distribution it was drawn from (the greedy path materializes it from the sanitized masked raw row; the stochastic path reuses the final renormalized filter output).
 struct RunOut {
     idx: u32,
     dist: Option<Vec<f32>>,
 }
 
-/// Deterministic, batch-invariant sampler configured by
-/// [`SamplingParams`].
+/// Deterministic, batch-invariant sampler configured by [`SamplingParams`].
 pub struct Sampler {
     params: SamplingParams,
 }
@@ -80,49 +54,22 @@ impl Sampler {
         &self.params
     }
 
-    /// Deterministic sample of one token from `logits` (length = the
-    /// effective vocabulary).
+    /// Deterministic sample of one token from `logits` (length = the effective vocabulary).
     ///
-    /// Pipeline (fixed order): apply `mask` (masked-out logits → `-inf`)
-    /// → temperature scaling (`logits / temperature`) → top-k (keep the
-    /// `k` highest, ties → lower token id, rest → `-inf`) → softmax →
-    /// top-p (keep the smallest descending-probability prefix with
-    /// cumulative mass `>= top_p`, always at least the top token) → min-p
-    /// (drop probabilities `< min_p * max_prob`) → renormalize →
-    /// categorical draw with `u = rng.next_f32()` via
-    /// [`deepinfer_core::math::sample_categorical`].
+    /// Pipeline (fixed order): apply `mask` (masked-out logits → `-inf`) → temperature scaling (`logits / temperature`) → top-k (keep the `k` highest, ties → lower token id, rest → `-inf`) → softmax → top-p (keep the smallest descending-probability prefix with cumulative mass `>= top_p`, always at least the top token) → min-p (drop probabilities `< min_p * max_prob`) → renormalize → categorical draw with `u = rng.next_f32()` via [`deepinfer_core::math::sample_categorical`].
     ///
-    /// Greedy path (`temperature <= 0` or `|temperature| <
-    /// [`GREEDY_TEMPERATURE_EPS`]`): argmax with ties → lowest token id;
-    /// consumes **no** RNG draws.
+    /// Greedy path (`temperature <= 0` or `|temperature| < [`GREEDY_TEMPERATURE_EPS`]`): argmax with ties → lowest token id; consumes **no** RNG draws.
     ///
-    /// Penalties and logit bias are **not** applied here — the caller
-    /// rewrites the row first via
-    /// [`crate::penalties::PenaltyTracker::apply`] when the request
-    /// configures any.
+    /// Penalties and logit bias are **not** applied here — the caller rewrites the row first via [`crate::penalties::PenaltyTracker::apply`] when the request configures any.
     ///
-    /// Validation: `logits` non-empty and at most `u32::MAX + 1` entries;
-    /// mask vocabulary must equal `logits.len()` and allow at least one
-    /// token; params must pass [`SamplingParams::validate`] against
-    /// `logits.len()`; at least one finite logit must survive masking.
-    /// Masked-out and non-finite (`±∞`/`NaN`) logits are never returned.
-    pub fn sample(
-        &self,
-        logits: &[f32],
-        mask: Option<&TokenMask>,
-        rng: &mut Philox,
-    ) -> Result<u32> {
+    /// Validation: `logits` non-empty and at most `u32::MAX + 1` entries; mask vocabulary must equal `logits.len()` and allow at least one token; params must pass [`SamplingParams::validate`] against `logits.len()`; at least one finite logit must survive masking. Masked-out and non-finite (`±∞`/`NaN`) logits are never returned.
+    pub fn sample(&self, logits: &[f32], mask: Option<&TokenMask>, rng: &mut Philox) -> Result<u32> {
         self.run(logits, mask, rng, false).map(|o| o.idx)
     }
 
-    /// [`Sampler::sample`] plus the sampled token's log probabilities
-    /// (the OpenAI `logprobs` / `top_logprobs` contract).
+    /// [`Sampler::sample`] plus the sampled token's log probabilities (the OpenAI `logprobs` / `top_logprobs` contract).
     ///
-    /// Draws exactly like [`Sampler::sample`] — identical token, identical
-    /// RNG consumption — and additionally reports `ln P(token)` under the
-    /// distribution the draw came from plus the `top_k` highest-probability
-    /// `(token, ln P)` pairs of that distribution (see [`SampleInfo`]).
-    /// `top_k = 0` returns an empty `top_logprobs` list.
+    /// Draws exactly like [`Sampler::sample`] — identical token, identical RNG consumption — and additionally reports `ln P(token)` under the distribution the draw came from plus the `top_k` highest-probability `(token, ln P)` pairs of that distribution (see [`SampleInfo`]). `top_k = 0` returns an empty `top_logprobs` list.
     ///
     /// # Errors
     /// Same as [`Sampler::sample`].
@@ -136,40 +83,16 @@ impl Sampler {
         let RunOut { idx, dist } = self.run(logits, mask, rng, true)?;
         let dist = dist.expect("capture requested");
         let logprob = dist[idx as usize].ln();
-        let mut ranked: Vec<u32> = (0..dist.len() as u32)
-            .filter(|&i| dist[i as usize] > 0.0)
-            .collect();
-        ranked.sort_by(|&a, &b| {
-            dist[b as usize]
-                .total_cmp(&dist[a as usize])
-                .then(a.cmp(&b))
-        });
+        let mut ranked: Vec<u32> = (0..dist.len() as u32).filter(|&i| dist[i as usize] > 0.0).collect();
+        ranked.sort_by(|&a, &b| dist[b as usize].total_cmp(&dist[a as usize]).then(a.cmp(&b)));
         ranked.truncate(top_k);
-        let top_logprobs = ranked
-            .into_iter()
-            .map(|i| (i, dist[i as usize].ln()))
-            .collect();
-        Ok(SampleInfo {
-            token: idx,
-            logprob,
-            top_logprobs,
-        })
+        let top_logprobs = ranked.into_iter().map(|i| (i, dist[i as usize].ln())).collect();
+        Ok(SampleInfo { token: idx, logprob, top_logprobs })
     }
 
-    /// The shared pipeline body; `capture` additionally materializes the
-    /// draw distribution for [`Sampler::sample_with_info`].
-    fn run(
-        &self,
-        logits: &[f32],
-        mask: Option<&TokenMask>,
-        rng: &mut Philox,
-        capture: bool,
-    ) -> Result<RunOut> {
-        ensure!(
-            !logits.is_empty(),
-            InvalidArgument,
-            "sample: logits must be non-empty"
-        );
+    /// The shared pipeline body; `capture` additionally materializes the draw distribution for [`Sampler::sample_with_info`].
+    fn run(&self, logits: &[f32], mask: Option<&TokenMask>, rng: &mut Philox, capture: bool) -> Result<RunOut> {
+        ensure!(!logits.is_empty(), InvalidArgument, "sample: logits must be non-empty");
         ensure!(
             logits.len() <= u32::MAX as usize,
             InvalidArgument,
@@ -184,19 +107,12 @@ impl Sampler {
                 m.vocab_size(),
                 logits.len()
             );
-            ensure!(
-                m.any(),
-                InvalidArgument,
-                "sample: token mask allows no tokens"
-            );
+            ensure!(m.any(), InvalidArgument, "sample: token mask allows no tokens");
         }
         self.params.validate(logits.len())?;
 
         // Stage 1 — sanitize (non-finite => -inf) and apply the mask.
-        let mut work: Vec<f32> = logits
-            .iter()
-            .map(|&v| if v.is_finite() { v } else { f32::NEG_INFINITY })
-            .collect();
+        let mut work: Vec<f32> = logits.iter().map(|&v| if v.is_finite() { v } else { f32::NEG_INFINITY }).collect();
         if let Some(m) = mask {
             for (i, w) in work.iter_mut().enumerate() {
                 if !m.test(i as u32) {
@@ -213,8 +129,7 @@ impl Sampler {
         // Stage 2 — greedy short-circuit (no RNG consumed).
         let t = self.params.temperature;
         if !t.is_finite() || t <= 0.0 || t.abs() < GREEDY_TEMPERATURE_EPS {
-            let idx = argmax(&work)
-                .ok_or_else(|| Error::Internal("sample: argmax over non-empty logits".into()))?;
+            let idx = argmax(&work).ok_or_else(|| Error::Internal("sample: argmax over non-empty logits".into()))?;
             let dist = if capture {
                 let mut d = work.clone();
                 softmax_inplace(&mut d);
@@ -222,10 +137,7 @@ impl Sampler {
             } else {
                 None
             };
-            return Ok(RunOut {
-                idx: idx as u32,
-                dist,
-            });
+            return Ok(RunOut { idx: idx as u32, dist });
         }
 
         // Stage 3 — temperature scaling of the logits.
@@ -251,11 +163,7 @@ impl Sampler {
         let p = self.params.top_p;
         if p < 1.0 {
             let mut order: Vec<u32> = (0..work.len() as u32).collect();
-            order.sort_by(|&a, &b| {
-                work[b as usize]
-                    .total_cmp(&work[a as usize])
-                    .then(a.cmp(&b))
-            });
+            order.sort_by(|&a, &b| work[b as usize].total_cmp(&work[a as usize]).then(a.cmp(&b)));
             let mut cum = 0.0f32;
             let mut keep_len = order.len(); // never reached => keep everything
             for (rank, &i) in order.iter().enumerate() {
@@ -297,13 +205,9 @@ impl Sampler {
 
         // Stage 9 — categorical draw from the shared per-sequence stream.
         let u = rng.next_f32();
-        let idx = sample_categorical(&work, u).ok_or_else(|| {
-            Error::Numerical("sample: categorical draw failed on a valid distribution".into())
-        })?;
-        Ok(RunOut {
-            idx: idx as u32,
-            dist: if capture { Some(work) } else { None },
-        })
+        let idx = sample_categorical(&work, u)
+            .ok_or_else(|| Error::Numerical("sample: categorical draw failed on a valid distribution".into()))?;
+        Ok(RunOut { idx: idx as u32, dist: if capture { Some(work) } else { None } })
     }
 
     /// Per-sequence RNG derivation — the core of batch invariance.
@@ -328,9 +232,7 @@ impl Sampler {
     ///
     ///   and the counter block is `seq_id`.
     ///
-    /// In both cases the stream depends only on `(seed, seq_id)` — with an
-    /// explicit seed not at all on the sequence id — so a sequence's draws
-    /// are invariant to batch composition and scheduling order.
+    /// In both cases the stream depends only on `(seed, seq_id)` — with an explicit seed not at all on the sequence id — so a sequence's draws are invariant to batch composition and scheduling order.
     pub fn seq_rng(seed: Option<u64>, seq_id: u64) -> Philox {
         match seed {
             Some(s) => Philox::new(s, 0),
@@ -339,20 +241,11 @@ impl Sampler {
     }
 }
 
-/// Logprob reporting for a decision made **outside** the sampling
-/// pipeline — a speculatively drafted token that the target model
-/// verified greedily, or the corrected continuation such a round picked.
+/// Logprob reporting for a decision made **outside** the sampling pipeline — a speculatively drafted token that the target model verified greedily, or the corrected continuation such a round picked.
 ///
-/// Reports `ln P(token)` and the `top_k` runner-ups under the softmax of
-/// `logits / temperature` (the distribution a greedy/stochastic
-/// verification decision is made from; pass `temperature = 1.0` for
-/// greedy rows). Non-finite logits never contribute; the accumulation is
-/// sequential `f32` in token-id order (deterministic, matching the
-/// pipeline's conventions).
+/// Reports `ln P(token)` and the `top_k` runner-ups under the softmax of `logits / temperature` (the distribution a greedy/stochastic verification decision is made from; pass `temperature = 1.0` for greedy rows). Non-finite logits never contribute; the accumulation is sequential `f32` in token-id order (deterministic, matching the pipeline's conventions).
 ///
-/// Returns `None` when `temperature` is not finite and positive, the
-/// token is out of range or has zero probability under the distribution
-/// (the caller reports no logprobs for that position).
+/// Returns `None` when `temperature` is not finite and positive, the token is out of range or has zero probability under the distribution (the caller reports no logprobs for that position).
 pub fn row_info(logits: &[f32], token: u32, temperature: f32, top_k: usize) -> Option<SampleInfo> {
     if !(temperature.is_finite() && temperature > 0.0) {
         return None;
@@ -362,11 +255,7 @@ pub fn row_info(logits: &[f32], token: u32, temperature: f32, top_k: usize) -> O
         return None;
     }
     // Softmax(logits / temperature), sequential f32 in id order.
-    let m = logits
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
+    let m = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
     if !m.is_finite() {
         return None;
     }
@@ -386,24 +275,11 @@ pub fn row_info(logits: &[f32], token: u32, temperature: f32, top_k: usize) -> O
     if p.is_nan() || p <= 0.0 {
         return None;
     }
-    let mut ranked: Vec<u32> = (0..dist.len() as u32)
-        .filter(|&j| dist[j as usize] > 0.0)
-        .collect();
-    ranked.sort_by(|&a, &b| {
-        dist[b as usize]
-            .total_cmp(&dist[a as usize])
-            .then(a.cmp(&b))
-    });
+    let mut ranked: Vec<u32> = (0..dist.len() as u32).filter(|&j| dist[j as usize] > 0.0).collect();
+    ranked.sort_by(|&a, &b| dist[b as usize].total_cmp(&dist[a as usize]).then(a.cmp(&b)));
     ranked.truncate(top_k);
-    let top_logprobs = ranked
-        .into_iter()
-        .map(|j| (j, (dist[j as usize] / z).ln()))
-        .collect();
-    Some(SampleInfo {
-        token,
-        logprob: p.ln(),
-        top_logprobs,
-    })
+    let top_logprobs = ranked.into_iter().map(|j| (j, (dist[j as usize] / z).ln())).collect();
+    Some(SampleInfo { token, logprob: p.ln(), top_logprobs })
 }
 
 /// Stable per-sequence seed derivation for `seq_seed = None`.
@@ -425,9 +301,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn draw_n(s: &Sampler, logits: &[f32], rng: &mut Philox, n: usize) -> Vec<u32> {
-        (0..n)
-            .map(|_| s.sample(logits, None, rng).unwrap())
-            .collect()
+        (0..n).map(|_| s.sample(logits, None, rng).unwrap()).collect()
     }
 
     fn seen_set(s: &Sampler, logits: &[f32], rng: &mut Philox, n: usize) -> BTreeSet<u32> {
@@ -450,12 +324,7 @@ mod tests {
         let b = draw_n(&s, &logits, &mut Philox::new(99, 1), 100);
         assert_eq!(a, b);
         // A second sampler instance with identical params agrees bitwise.
-        let c = draw_n(
-            &Sampler::new(SamplingParams::default()),
-            &logits,
-            &mut Philox::new(99, 1),
-            100,
-        );
+        let c = draw_n(&Sampler::new(SamplingParams::default()), &logits, &mut Philox::new(99, 1), 100);
         assert_eq!(a, c);
         assert!(!a.is_empty());
     }
@@ -485,10 +354,7 @@ mod tests {
 
     #[test]
     fn greedy_temperature_zero_is_argmax() {
-        let s = Sampler::new(SamplingParams {
-            temperature: 0.0,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { temperature: 0.0, ..SamplingParams::default() });
         let mut rng = Philox::new(1, 1);
         let logits = vec![0.5, 2.5, 2.5, -1.0, 3.25];
         assert_eq!(s.sample(&logits, None, &mut rng).unwrap(), 4);
@@ -496,19 +362,13 @@ mod tests {
         let tied = vec![7.0, 7.0, 7.0];
         assert_eq!(s.sample(&tied, None, &mut rng).unwrap(), 0);
         // Near-zero temperature is greedy too.
-        let s_eps = Sampler::new(SamplingParams {
-            temperature: 1e-9,
-            ..SamplingParams::default()
-        });
+        let s_eps = Sampler::new(SamplingParams { temperature: 1e-9, ..SamplingParams::default() });
         assert_eq!(s_eps.sample(&logits, None, &mut rng).unwrap(), 4);
     }
 
     #[test]
     fn greedy_consumes_no_rng() {
-        let s = Sampler::new(SamplingParams {
-            temperature: 0.0,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { temperature: 0.0, ..SamplingParams::default() });
         let logits = vec![1.0, 3.0, 2.0];
         let mut plain = Philox::new(3, 3);
         let u1 = plain.next_f32();
@@ -526,10 +386,7 @@ mod tests {
         let s = Sampler::new(SamplingParams::default());
         let mut rng = Philox::new(4, 4);
         assert!(s.sample(&[], None, &mut rng).is_err(), "empty logits");
-        assert!(
-            s.sample(&[f32::NEG_INFINITY; 6], None, &mut rng).is_err(),
-            "all -inf"
-        );
+        assert!(s.sample(&[f32::NEG_INFINITY; 6], None, &mut rng).is_err(), "all -inf");
         // NaN / +inf are treated as -inf: never sampled, no NaN escapes.
         for bad in [f32::NAN, f32::INFINITY] {
             let logits = vec![bad, 3.0, 1.0];
@@ -538,37 +395,22 @@ mod tests {
             assert_eq!(seen, expect, "logit[0] = {bad}");
         }
         // Greedy over NaN picks the finite argmax.
-        let g = Sampler::new(SamplingParams {
-            temperature: 0.0,
-            ..SamplingParams::default()
-        });
+        let g = Sampler::new(SamplingParams { temperature: 0.0, ..SamplingParams::default() });
         assert_eq!(g.sample(&[f32::NAN, 3.0, 1.0], None, &mut rng).unwrap(), 1);
     }
 
     #[test]
     fn sample_rejects_invalid_params() {
         let mut rng = Philox::new(1, 1);
-        let s = Sampler::new(SamplingParams {
-            temperature: -1.0,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { temperature: -1.0, ..SamplingParams::default() });
         assert!(s.sample(&[1.0, 2.0], None, &mut rng).is_err());
-        let s = Sampler::new(SamplingParams {
-            top_k: 5,
-            ..SamplingParams::default()
-        });
-        assert!(
-            s.sample(&[1.0, 2.0], None, &mut rng).is_err(),
-            "top_k > vocab"
-        );
+        let s = Sampler::new(SamplingParams { top_k: 5, ..SamplingParams::default() });
+        assert!(s.sample(&[1.0, 2.0], None, &mut rng).is_err(), "top_k > vocab");
     }
 
     #[test]
     fn mask_enforced_and_validated() {
-        let g = Sampler::new(SamplingParams {
-            temperature: 0.0,
-            ..SamplingParams::default()
-        });
+        let g = Sampler::new(SamplingParams { temperature: 0.0, ..SamplingParams::default() });
         let mut rng = Philox::new(6, 6);
         let logits = vec![9.0, 8.0, 7.0, 6.0, 5.0, 1.0, 0.0, 2.0];
 
@@ -582,26 +424,18 @@ mod tests {
         let empty = TokenMask::zeros(8);
         assert!(g.sample(&logits, Some(&empty), &mut rng).is_err());
         let small = TokenMask::all_ones(4);
-        assert!(
-            g.sample(&logits, Some(&small), &mut rng).is_err(),
-            "mask vocab mismatch"
-        );
+        assert!(g.sample(&logits, Some(&small), &mut rng).is_err(), "mask vocab mismatch");
         // Mask allowing only -inf logits: no valid distribution.
         let mut m2 = TokenMask::zeros(3);
         m2.set(0);
-        assert!(g
-            .sample(&[f32::NEG_INFINITY, 1.0, 2.0], Some(&m2), &mut rng)
-            .is_err());
+        assert!(g.sample(&[f32::NEG_INFINITY, 1.0, 2.0], Some(&m2), &mut rng).is_err());
     }
 
     #[test]
     fn top_k_restricts_support() {
         let logits = vec![0.1, 3.0, -0.5, 2.5, 2.5, 0.0, -3.0, 1.0];
         // Top-3 by (value desc, id asc): 1 (3.0), 3 (2.5), 4 (2.5).
-        let s = Sampler::new(SamplingParams {
-            top_k: 3,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { top_k: 3, ..SamplingParams::default() });
         let seen = seen_set(&s, &logits, &mut Philox::new(21, 4), 400);
         let expect: BTreeSet<u32> = [1u32, 3, 4].into_iter().collect();
         assert_eq!(seen, expect);
@@ -610,10 +444,7 @@ mod tests {
     #[test]
     fn top_k_uniform_logits_uniform_draws() {
         let logits = vec![1.25f32; 50];
-        let s = Sampler::new(SamplingParams {
-            top_k: 10,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { top_k: 10, ..SamplingParams::default() });
         let mut rng = Philox::new(2, 2);
         let mut counts = vec![0usize; 50];
         for _ in 0..5000 {
@@ -621,10 +452,7 @@ mod tests {
         }
         for (i, &c) in counts.iter().enumerate() {
             if i < 10 {
-                assert!(
-                    (350..=650).contains(&c),
-                    "top-k id {i} drawn {c}/5000 times (expected ~500)"
-                );
+                assert!((350..=650).contains(&c), "top-k id {i} drawn {c}/5000 times (expected ~500)");
             } else {
                 assert_eq!(c, 0, "id {i} sampled outside the top-k set");
             }
@@ -638,24 +466,14 @@ mod tests {
         //   top_p 0.75 -> prefix [0, 1]     (0.5 < 0.75 <= 0.8)
         //   top_p 0.93 -> prefix [0, 1, 2]  (0.8 < 0.93 <= 0.95)
         let logits = probs_logits(&[0.5, 0.3, 0.15, 0.05]);
-        for (top_p, allowed) in [
-            (0.45f32, vec![0u32]),
-            (0.75f32, vec![0u32, 1]),
-            (0.93f32, vec![0u32, 1, 2]),
-        ] {
-            let s = Sampler::new(SamplingParams {
-                top_p,
-                ..SamplingParams::default()
-            });
+        for (top_p, allowed) in [(0.45f32, vec![0u32]), (0.75f32, vec![0u32, 1]), (0.93f32, vec![0u32, 1, 2])] {
+            let s = Sampler::new(SamplingParams { top_p, ..SamplingParams::default() });
             let seen = seen_set(&s, &logits, &mut Philox::new(5, 5), 600);
             let expect: BTreeSet<u32> = allowed.into_iter().collect();
             assert_eq!(seen, expect, "top_p = {top_p}");
         }
         // top_p = 1 is off: the full support survives.
-        let s = Sampler::new(SamplingParams {
-            top_p: 1.0,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { top_p: 1.0, ..SamplingParams::default() });
         assert_eq!(seen_set(&s, &logits, &mut Philox::new(5, 6), 2000).len(), 4);
     }
 
@@ -663,18 +481,12 @@ mod tests {
     fn min_p_drops_tail() {
         let logits = probs_logits(&[0.5, 0.3, 0.15, 0.05]);
         // min_p 0.2 -> threshold 0.1: keep {0.5, 0.3, 0.15}, drop 0.05.
-        let s = Sampler::new(SamplingParams {
-            min_p: 0.2,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { min_p: 0.2, ..SamplingParams::default() });
         let seen = seen_set(&s, &logits, &mut Philox::new(7, 7), 600);
         let expect: BTreeSet<u32> = [0u32, 1, 2].into_iter().collect();
         assert_eq!(seen, expect);
         // min_p 0.4 -> threshold 0.2: keep {0.5, 0.3}.
-        let s = Sampler::new(SamplingParams {
-            min_p: 0.4,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { min_p: 0.4, ..SamplingParams::default() });
         let seen = seen_set(&s, &logits, &mut Philox::new(7, 8), 600);
         let expect: BTreeSet<u32> = [0u32, 1].into_iter().collect();
         assert_eq!(seen, expect);
@@ -687,11 +499,7 @@ mod tests {
         // top-p 0.6 then keeps the smallest prefix with cumsum >= 0.6,
         // which is {0, 1} (0.526 < 0.6 <= 0.842).
         let logits = probs_logits(&[0.5, 0.3, 0.15, 0.05]);
-        let s = Sampler::new(SamplingParams {
-            top_k: 3,
-            top_p: 0.6,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { top_k: 3, top_p: 0.6, ..SamplingParams::default() });
         let seen = seen_set(&s, &logits, &mut Philox::new(11, 11), 600);
         let expect: BTreeSet<u32> = [0u32, 1].into_iter().collect();
         assert_eq!(seen, expect);
@@ -708,14 +516,8 @@ mod tests {
     #[test]
     fn temperature_sharpens_or_flattens() {
         let logits = probs_logits(&[0.7, 0.3]);
-        let hot = Sampler::new(SamplingParams {
-            temperature: 0.2,
-            ..SamplingParams::default()
-        });
-        let cold = Sampler::new(SamplingParams {
-            temperature: 3.0,
-            ..SamplingParams::default()
-        });
+        let hot = Sampler::new(SamplingParams { temperature: 0.2, ..SamplingParams::default() });
+        let cold = Sampler::new(SamplingParams { temperature: 3.0, ..SamplingParams::default() });
         let mut rh = Philox::new(8, 8);
         let mut rc = Philox::new(8, 8);
         let (mut h1, mut c1) = (0usize, 0usize);
@@ -777,10 +579,7 @@ mod tests {
         prop("sampler-greedy-argmax", 0x6EA0, 150, |_, rng| {
             let n = 5 + (rng.next_u32() as usize % 20);
             let logits: Vec<f32> = (0..n).map(|_| rng.normal_f32()).collect();
-            let s = Sampler::new(SamplingParams {
-                temperature: 0.0,
-                ..SamplingParams::default()
-            });
+            let s = Sampler::new(SamplingParams { temperature: 0.0, ..SamplingParams::default() });
             let mut r = Philox::new(rng.next_u64_from_two(), rng.next_u64_from_two());
             let tok = s.sample(&logits, None, &mut r)?;
             ensure!((tok as usize) < n, Internal, "token {tok} out of range");
@@ -804,18 +603,11 @@ mod tests {
             if !mask.any() {
                 mask.set(rng.next_u32() % n as u32);
             }
-            let s = Sampler::new(SamplingParams {
-                temperature: 0.9,
-                ..SamplingParams::default()
-            });
+            let s = Sampler::new(SamplingParams { temperature: 0.9, ..SamplingParams::default() });
             let mut r = Philox::new(rng.next_u64_from_two(), 7);
             for step in 0..25 {
                 let tok = s.sample(&logits, Some(&mask), &mut r)?;
-                ensure!(
-                    mask.test(tok),
-                    Internal,
-                    "step {step}: sampled disallowed token {tok}"
-                );
+                ensure!(mask.test(tok), Internal, "step {step}: sampled disallowed token {tok}");
             }
             Ok(())
         });
@@ -833,11 +625,7 @@ mod tests {
             let mut probs = logits.clone();
             softmax_inplace(&mut probs);
             let mut order: Vec<u32> = (0..n as u32).collect();
-            order.sort_by(|&a, &b| {
-                probs[b as usize]
-                    .total_cmp(&probs[a as usize])
-                    .then(a.cmp(&b))
-            });
+            order.sort_by(|&a, &b| probs[b as usize].total_cmp(&probs[a as usize]).then(a.cmp(&b)));
             let mut cum = 0.0f32;
             let mut keep = BTreeSet::new();
             let mut cum_before_last_kept = 0.0f32;
@@ -859,18 +647,11 @@ mod tests {
                 );
             }
 
-            let s = Sampler::new(SamplingParams {
-                top_p,
-                ..SamplingParams::default()
-            });
+            let s = Sampler::new(SamplingParams { top_p, ..SamplingParams::default() });
             let mut r = Philox::new(rng.next_u64_from_two(), rng.next_u64_from_two());
             for step in 0..40 {
                 let tok = s.sample(&logits, None, &mut r)?;
-                ensure!(
-                    keep.contains(&tok),
-                    Internal,
-                    "step {step}: token {tok} outside the top-p keep set"
-                );
+                ensure!(keep.contains(&tok), Internal, "step {step}: token {tok} outside the top-p keep set");
             }
             Ok(())
         });
@@ -887,25 +668,14 @@ mod tests {
             softmax_inplace(&mut probs);
             let max = probs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let threshold = min_p * max;
-            let keep: BTreeSet<u32> = probs
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| **p >= threshold)
-                .map(|(i, _)| i as u32)
-                .collect();
+            let keep: BTreeSet<u32> =
+                probs.iter().enumerate().filter(|(_, p)| **p >= threshold).map(|(i, _)| i as u32).collect();
 
-            let s = Sampler::new(SamplingParams {
-                min_p,
-                ..SamplingParams::default()
-            });
+            let s = Sampler::new(SamplingParams { min_p, ..SamplingParams::default() });
             let mut r = Philox::new(rng.next_u64_from_two(), rng.next_u64_from_two());
             for step in 0..40 {
                 let tok = s.sample(&logits, None, &mut r)?;
-                ensure!(
-                    keep.contains(&tok),
-                    Internal,
-                    "step {step}: token {tok} outside the min-p keep set"
-                );
+                ensure!(keep.contains(&tok), Internal, "step {step}: token {tok} outside the min-p keep set");
             }
             Ok(())
         });
@@ -920,18 +690,11 @@ mod tests {
             let keep: BTreeSet<u32> = top_k_desc(&logits, k).indices.into_iter().collect();
             ensure!(keep.len() == k.min(n), Internal, "top-k set size");
 
-            let s = Sampler::new(SamplingParams {
-                top_k: k,
-                ..SamplingParams::default()
-            });
+            let s = Sampler::new(SamplingParams { top_k: k, ..SamplingParams::default() });
             let mut r = Philox::new(rng.next_u64_from_two(), rng.next_u64_from_two());
             for step in 0..40 {
                 let tok = s.sample(&logits, None, &mut r)?;
-                ensure!(
-                    keep.contains(&tok),
-                    Internal,
-                    "step {step}: token {tok} outside the top-k set"
-                );
+                ensure!(keep.contains(&tok), Internal, "step {step}: token {tok} outside the top-k set");
             }
             Ok(())
         });
@@ -980,25 +743,14 @@ mod tests {
         // Identical token AND identical downstream RNG state.
         let logits: Vec<f32> = (0..48).map(|i| ((i as f32) * 0.31).sin() - 0.4).collect();
         for temp in [0.0f32, 0.7, 1.0] {
-            let s = Sampler::new(SamplingParams {
-                temperature: temp,
-                top_k: 5,
-                top_p: 0.9,
-                ..SamplingParams::default()
-            });
+            let s =
+                Sampler::new(SamplingParams { temperature: temp, top_k: 5, top_p: 0.9, ..SamplingParams::default() });
             let mut r1 = Philox::new(11, 3);
-            let toks: Vec<u32> = (0..20)
-                .map(|_| s.sample(&logits, None, &mut r1).unwrap())
-                .collect();
+            let toks: Vec<u32> = (0..20).map(|_| s.sample(&logits, None, &mut r1).unwrap()).collect();
             let mut r2 = Philox::new(11, 3);
-            let infos: Vec<SampleInfo> = (0..20)
-                .map(|_| s.sample_with_info(&logits, None, &mut r2, 3).unwrap())
-                .collect();
-            assert_eq!(
-                toks,
-                infos.iter().map(|i| i.token).collect::<Vec<_>>(),
-                "temp {temp}"
-            );
+            let infos: Vec<SampleInfo> =
+                (0..20).map(|_| s.sample_with_info(&logits, None, &mut r2, 3).unwrap()).collect();
+            assert_eq!(toks, infos.iter().map(|i| i.token).collect::<Vec<_>>(), "temp {temp}");
             // The stream position must be identical too (one draw per
             // stochastic sample, none for greedy).
             let (a, b) = (r1.next_f32(), r2.next_f32());
@@ -1008,10 +760,7 @@ mod tests {
 
     #[test]
     fn greedy_info_is_softmax_of_masked_row() {
-        let s = Sampler::new(SamplingParams {
-            temperature: 0.0,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { temperature: 0.0, ..SamplingParams::default() });
         let logits = vec![0.5, 2.0, 2.0, -1.0, 0.25];
         let mut r = Philox::new(5, 5);
         let info = s.sample_with_info(&logits, None, &mut r, 3).unwrap();
@@ -1021,19 +770,9 @@ mod tests {
         let e = |x: f32| (x - 2.0).exp();
         let z = e(0.5) + e(2.0) + e(2.0) + e(-1.0) + e(0.25);
         let expect = (e(2.0) / z).ln();
-        assert!(
-            (info.logprob - expect).abs() < 1e-6,
-            "{} vs {expect}",
-            info.logprob
-        );
+        assert!((info.logprob - expect).abs() < 1e-6, "{} vs {expect}", info.logprob);
         // Top-3 by (p desc, id asc): tokens 1 and 2 (tied value, id order), 0.
-        assert_eq!(
-            info.top_logprobs
-                .iter()
-                .map(|(t, _)| *t)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 0]
-        );
+        assert_eq!(info.top_logprobs.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![1, 2, 0]);
         for w in info.top_logprobs.windows(2) {
             assert!(w[1].1 <= w[0].1, "logprobs must be non-increasing");
         }
@@ -1043,11 +782,7 @@ mod tests {
     fn stochastic_info_matches_filtered_distribution() {
         // With heavy filtering the reported probabilities must be the
         // renormalized survivors', not the raw softmax.
-        let s = Sampler::new(SamplingParams {
-            temperature: 1.0,
-            top_k: 2,
-            ..SamplingParams::default()
-        });
+        let s = Sampler::new(SamplingParams { temperature: 1.0, top_k: 2, ..SamplingParams::default() });
         let logits = vec![4.0, 3.0, 0.0, -5.0];
         let mut r = Philox::new(9, 9);
         let info = s.sample_with_info(&logits, None, &mut r, 4).unwrap();
@@ -1131,12 +866,6 @@ mod tests {
         // Ties rank by id ascending.
         let tied = vec![2.0, 2.0, 2.0];
         let info = row_info(&tied, 0, 1.0, 2).unwrap();
-        assert_eq!(
-            info.top_logprobs
-                .iter()
-                .map(|(t, _)| *t)
-                .collect::<Vec<_>>(),
-            vec![0, 1]
-        );
+        assert_eq!(info.top_logprobs.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![0, 1]);
     }
 }

@@ -1,5 +1,4 @@
-//! Normal-mode dispatch and receive (DeepEP `intranode_dispatch` /
-//! `internode_dispatch` + `recv` semantics, simulated in-process).
+//! Normal-mode dispatch and receive (DeepEP `intranode_dispatch` / `internode_dispatch` + `recv` semantics, simulated in-process).
 
 use crate::align_up;
 use crate::config::EpConfig;
@@ -8,34 +7,22 @@ use crate::hook::EpHook;
 use crate::payload::{decode_payload, quantize_payload, DispatchPayload};
 use deepinfer_core::{ensure, Error, Result};
 
-/// Result of [`recv`]: the rows destined for one rank, plus the
-/// receiver-side handle mirror.
+/// Result of [`recv`]: the rows destined for one rank, plus the receiver-side handle mirror.
 #[derive(Debug)]
 pub struct DispatchResult {
-    /// Received token rows, row-major `[rows, hidden]`, **dequantized** to
-    /// `f32`. Rows are grouped by expert (ascending expert id); within an
-    /// expert segment the order is `(sender rank, token index, k)`; each
-    /// expert's segment is padded to a multiple of
-    /// `cfg.expert_alignment` with **zero rows** appended at the end of the
-    /// segment (the true counts live in `handle.recv_counts_per_expert`).
+    /// Received token rows, row-major `[rows, hidden]`, **dequantized** to `f32`. Rows are grouped by expert (ascending expert id); within an expert segment the order is `(sender rank, token index, k)`; each expert's segment is padded to a multiple of `cfg.expert_alignment` with **zero rows** appended at the end of the segment (the true counts live in `handle.recv_counts_per_expert`).
     pub recv_x: Vec<f32>,
-    /// Original token index (in the sender's batch) per row. Padding rows
-    /// carry `0` — their metadata is meaningless by construction.
+    /// Original token index (in the sender's batch) per row. Padding rows carry `0` — their metadata is meaningless by construction.
     pub recv_src_idx: Vec<u32>,
-    /// Routed expert id per row. Padding rows carry their segment's expert
-    /// id, so the tensor doubles as a grouped-GEMM `m_indices` input.
+    /// Routed expert id per row. Padding rows carry their segment's expert id, so the tensor doubles as a grouped-GEMM `m_indices` input.
     pub recv_topk_idx: Vec<u32>,
     /// Routing weight per row. Padding rows carry `0.0`.
     pub recv_topk_weights: Vec<f32>,
-    /// Receiver-side handle mirror: `src_rank` is the receiving rank,
-    /// `token_slots` lists the true (unpadded) received rows in receive
-    /// order, and `recv_counts_per_expert` holds the true per-expert
-    /// receive counts.
+    /// Receiver-side handle mirror: `src_rank` is the receiving rank, `token_slots` lists the true (unpadded) received rows in receive order, and `recv_counts_per_expert` holds the true per-expert receive counts.
     pub handle: DispatchHandle,
 }
 
-/// Validates the routing inputs shared by [`dispatch`] and
-/// [`low_latency_dispatch`].
+/// Validates the routing inputs shared by [`dispatch`] and [`low_latency_dispatch`].
 pub(crate) fn validate_routing(
     cfg: &EpConfig,
     x: &[f32],
@@ -46,27 +33,12 @@ pub(crate) fn validate_routing(
 ) -> Result<()> {
     cfg.validate()?;
     ensure!(k >= 1, InvalidArgument, "k must be >= 1, got {k}");
-    ensure!(
-        tokens <= u32::MAX as usize,
-        OutOfRange,
-        "tokens ({tokens}) must be <= u32::MAX"
-    );
-    ensure!(
-        k <= u32::MAX as usize,
-        OutOfRange,
-        "k ({k}) must be <= u32::MAX"
-    );
-    let pairs = tokens.checked_mul(k).ok_or_else(|| {
-        Error::CapacityExceeded(format!(
-            "dispatch: tokens ({tokens}) * k ({k}) overflows usize"
-        ))
-    })?;
-    ensure!(
-        topk_idx.len() == pairs,
-        DimensionMismatch,
-        "topk_idx.len() = {} but tokens*k = {pairs}",
-        topk_idx.len()
-    );
+    ensure!(tokens <= u32::MAX as usize, OutOfRange, "tokens ({tokens}) must be <= u32::MAX");
+    ensure!(k <= u32::MAX as usize, OutOfRange, "k ({k}) must be <= u32::MAX");
+    let pairs = tokens
+        .checked_mul(k)
+        .ok_or_else(|| Error::CapacityExceeded(format!("dispatch: tokens ({tokens}) * k ({k}) overflows usize")))?;
+    ensure!(topk_idx.len() == pairs, DimensionMismatch, "topk_idx.len() = {} but tokens*k = {pairs}", topk_idx.len());
     ensure!(
         topk_weights.len() == pairs,
         DimensionMismatch,
@@ -74,27 +46,11 @@ pub(crate) fn validate_routing(
         topk_weights.len()
     );
     let cells = tokens.checked_mul(cfg.hidden).ok_or_else(|| {
-        Error::CapacityExceeded(format!(
-            "dispatch: tokens ({tokens}) * hidden ({}) overflows usize",
-            cfg.hidden
-        ))
+        Error::CapacityExceeded(format!("dispatch: tokens ({tokens}) * hidden ({}) overflows usize", cfg.hidden))
     })?;
-    ensure!(
-        x.len() == cells,
-        DimensionMismatch,
-        "x.len() = {} but tokens*hidden = {cells}",
-        x.len()
-    );
-    ensure!(
-        x.iter().all(|v| v.is_finite()),
-        Numerical,
-        "x contains non-finite values"
-    );
-    ensure!(
-        topk_weights.iter().all(|v| v.is_finite()),
-        Numerical,
-        "topk_weights contains non-finite values"
-    );
+    ensure!(x.len() == cells, DimensionMismatch, "x.len() = {} but tokens*hidden = {cells}", x.len());
+    ensure!(x.iter().all(|v| v.is_finite()), Numerical, "x contains non-finite values");
+    ensure!(topk_weights.iter().all(|v| v.is_finite()), Numerical, "topk_weights contains non-finite values");
     ensure!(
         topk_idx.iter().all(|&e| (e as usize) < cfg.num_experts),
         OutOfRange,
@@ -104,22 +60,11 @@ pub(crate) fn validate_routing(
     Ok(())
 }
 
-/// Normal-mode dispatch: routes each `(token, k)` pair of `rank`'s batch to
-/// the owner rank of its expert, returning the payload to "send" and the
-/// sender-side handle.
+/// Normal-mode dispatch: routes each `(token, k)` pair of `rank`'s batch to the owner rank of its expert, returning the payload to "send" and the sender-side handle.
 ///
-/// The payload carries the whole batch — raw `f32` rows, or (when `fp8`)
-/// per-token-group E4M3 + UE8M0 quantization with granularity
-/// [`FP8_QUANT_GROUP`](crate::FP8_QUANT_GROUP) = 128 via `deepinfer-fp8`
-/// (requires `hidden % 128 == 0`). The handle records, in the sender's row
-/// order (`t` asc, `k` asc): the `(token, k)` slots, their experts and
-/// weights, the per-expert counts `[num_experts]`, and an (immediately
-/// fulfilled) [`EpHook`].
+/// The payload carries the whole batch — raw `f32` rows, or (when `fp8`) per-token-group E4M3 + UE8M0 quantization with granularity [`FP8_QUANT_GROUP`](crate::FP8_QUANT_GROUP) = 128 via `deepinfer-fp8` (requires `hidden % 128 == 0`). The handle records, in the sender's row order (`t` asc, `k` asc): the `(token, k)` slots, their experts and weights, the per-expert counts `[num_experts]`, and an (immediately fulfilled) [`EpHook`].
 ///
-/// Capacity contract: no receiver may be handed more than
-/// `cfg.num_max_tokens_per_rank` slots by this sender (DeepEP's per-pair
-/// channel buffer sizing) — violated configurations error with
-/// `CapacityExceeded` instead of overrunning a buffer.
+/// Capacity contract: no receiver may be handed more than `cfg.num_max_tokens_per_rank` slots by this sender (DeepEP's per-pair channel buffer sizing) — violated configurations error with `CapacityExceeded` instead of overrunning a buffer.
 ///
 /// # Errors
 ///
@@ -141,12 +86,7 @@ pub fn dispatch(
     fp8: bool,
 ) -> Result<(DispatchPayload, DispatchHandle)> {
     cfg.validate()?;
-    ensure!(
-        rank < cfg.world_size,
-        OutOfRange,
-        "dispatch: rank ({rank}) must be < world_size ({})",
-        cfg.world_size
-    );
+    ensure!(rank < cfg.world_size, OutOfRange, "dispatch: rank ({rank}) must be < world_size ({})", cfg.world_size);
     validate_routing(cfg, x, topk_idx, topk_weights, tokens, k)?;
     // Per-receiver channel capacity (DeepEP sizes normal-mode buffers per
     // sender-receiver pair).
@@ -163,11 +103,7 @@ pub fn dispatch(
             cfg.num_max_tokens_per_rank
         );
     }
-    let payload = if fp8 {
-        quantize_payload(x, cfg)?
-    } else {
-        DispatchPayload::F32(x.to_vec())
-    };
+    let payload = if fp8 { quantize_payload(x, cfg)? } else { DispatchPayload::F32(x.to_vec()) };
     let pairs = tokens * k;
     let mut token_slots = Vec::with_capacity(pairs);
     let mut slot_topk_idx = Vec::with_capacity(pairs);
@@ -193,8 +129,7 @@ pub fn dispatch(
     Ok((payload, handle))
 }
 
-/// Validates the internal consistency of a (possibly caller-assembled)
-/// handle.
+/// Validates the internal consistency of a (possibly caller-assembled) handle.
 fn validate_handle(cfg: &EpConfig, handle: &DispatchHandle) -> Result<()> {
     ensure!(
         handle.src_rank < cfg.world_size,
@@ -213,10 +148,7 @@ fn validate_handle(cfg: &EpConfig, handle: &DispatchHandle) -> Result<()> {
         handle.topk_weights.len()
     );
     ensure!(
-        handle
-            .topk_idx
-            .iter()
-            .all(|&e| (e as usize) < cfg.num_experts),
+        handle.topk_idx.iter().all(|&e| (e as usize) < cfg.num_experts),
         OutOfRange,
         "recv: handle.topk_idx contains an expert >= num_experts ({})",
         cfg.num_experts
@@ -240,20 +172,11 @@ struct PendingRow {
     payload_idx: usize,
 }
 
-/// Delivers every dispatched row destined for `rank` (in-process mailbox
-/// drain of the collective: all ranks must have called [`dispatch`] and
-/// their `(payload, handle)` pairs passed in `pending`).
+/// Delivers every dispatched row destined for `rank` (in-process mailbox drain of the collective: all ranks must have called [`dispatch`] and their `(payload, handle)` pairs passed in `pending`).
 ///
-/// Row order is the deterministic total order `(expert, sender rank, token
-/// index, k)`; each expert's segment is then padded to a multiple of
-/// `cfg.expert_alignment` with zero rows (so `recv_x` feeds DeepGEMM's
-/// grouped-contiguous layout; the **true** counts remain available in
-/// `handle.recv_counts_per_expert`). Padding rows carry `recv_src_idx = 0`,
-/// their segment's expert id and weight `0.0`.
+/// Row order is the deterministic total order `(expert, sender rank, token index, k)`; each expert's segment is then padded to a multiple of `cfg.expert_alignment` with zero rows (so `recv_x` feeds DeepGEMM's grouped-contiguous layout; the **true** counts remain available in `handle.recv_counts_per_expert`). Padding rows carry `recv_src_idx = 0`, their segment's expert id and weight `0.0`.
 ///
-/// The result is independent of the order of `pending` (the sort key
-/// includes the sender rank). Enforces the per-sender half of the
-/// `num_max_tokens_per_rank` capacity contract on the received traffic.
+/// The result is independent of the order of `pending` (the sort key includes the sender rank). Enforces the per-sender half of the `num_max_tokens_per_rank` capacity contract on the received traffic.
 ///
 /// # Errors
 ///
@@ -265,18 +188,9 @@ struct PendingRow {
 /// * `CapacityExceeded` for size overflows or per-sender
 ///   oversubscription;
 /// * FP8 dequantization errors for malformed FP8 payloads.
-pub fn recv(
-    cfg: &EpConfig,
-    rank: usize,
-    pending: &[(DispatchPayload, DispatchHandle)],
-) -> Result<DispatchResult> {
+pub fn recv(cfg: &EpConfig, rank: usize, pending: &[(DispatchPayload, DispatchHandle)]) -> Result<DispatchResult> {
     cfg.validate()?;
-    ensure!(
-        rank < cfg.world_size,
-        OutOfRange,
-        "recv: rank ({rank}) must be < world_size ({})",
-        cfg.world_size
-    );
+    ensure!(rank < cfg.world_size, OutOfRange, "recv: rank ({rank}) must be < world_size ({})", cfg.world_size);
     let hidden = cfg.hidden;
     // Decode every payload once (validates the buffers, then reuse rows).
     let mut decoded: Vec<Vec<f32>> = Vec::with_capacity(pending.len());
@@ -322,11 +236,7 @@ pub fn recv(
     }
     // Deterministic total order: (expert, sender, token, k).
     rows.sort_by(|a, b| {
-        a.expert
-            .cmp(&b.expert)
-            .then(a.sender.cmp(&b.sender))
-            .then(a.token.cmp(&b.token))
-            .then(a.ki.cmp(&b.ki))
+        a.expert.cmp(&b.expert).then(a.sender.cmp(&b.sender)).then(a.token.cmp(&b.token)).then(a.ki.cmp(&b.ki))
     });
     // Per-expert true counts and padded segment starts.
     let mut counts = vec![0usize; cfg.num_experts];
@@ -339,14 +249,10 @@ pub fn recv(
         seg_start[e] = total_rows;
         total_rows = total_rows
             .checked_add(align_up(counts[e], cfg.expert_alignment)?)
-            .ok_or_else(|| {
-                Error::CapacityExceeded("recv: padded row count overflows usize".into())
-            })?;
+            .ok_or_else(|| Error::CapacityExceeded("recv: padded row count overflows usize".into()))?;
     }
     let recv_len = total_rows.checked_mul(hidden).ok_or_else(|| {
-        Error::CapacityExceeded(format!(
-            "recv: {total_rows} rows * hidden ({hidden}) overflows usize"
-        ))
+        Error::CapacityExceeded(format!("recv: {total_rows} rows * hidden ({hidden}) overflows usize"))
     })?;
     let mut recv_x = vec![0.0f32; recv_len];
     let mut recv_src_idx = vec![0u32; total_rows];
@@ -371,8 +277,7 @@ pub fn recv(
         cursor[e] += 1;
         let batch = &decoded[r.payload_idx];
         let t = r.token as usize;
-        recv_x[row * hidden..(row + 1) * hidden]
-            .copy_from_slice(&batch[t * hidden..(t + 1) * hidden]);
+        recv_x[row * hidden..(row + 1) * hidden].copy_from_slice(&batch[t * hidden..(t + 1) * hidden]);
         recv_src_idx[row] = r.token;
         recv_topk_idx[row] = r.expert;
         recv_topk_weights[row] = r.weight;
@@ -388,11 +293,5 @@ pub fn recv(
         recv_counts_per_expert: counts,
         hook: EpHook::new(),
     };
-    Ok(DispatchResult {
-        recv_x,
-        recv_src_idx,
-        recv_topk_idx,
-        recv_topk_weights,
-        handle,
-    })
+    Ok(DispatchResult { recv_x, recv_src_idx, recv_topk_idx, recv_topk_weights, handle })
 }

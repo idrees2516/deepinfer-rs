@@ -1,16 +1,6 @@
-//! Fused attention epilogue: sparse attention + optional O-RoPE
-//! conjugate + per-32 e4m3/e8m0 output cast.
+//! Fused attention epilogue: sparse attention + optional O-RoPE conjugate + per-32 e4m3/e8m0 output cast.
 //!
-//! Mirrors the FlashMLA V4.1 fused kernel composition (README: "Q-RoPE,
-//! attention, O-RoPE conjugate, cast to FP8 per-32 e8m0 packed,
-//! consumed by deep_gemm.fp8_einsum('bhr,hdr->bhd', recipe (1,1,32))"):
-//! the (already Q-RoPE'd) query runs through
-//! [`crate::flash_mla_sparse_prefill`], the output's rope slice is
-//! optionally conjugated (O-RoPE), and every `(query, head)` row is cast
-//! to E4M3 values plus one UE8M0 scale per 32 dims — directly consumable
-//! as the `q`/`q_sf` operands of the gemm crate's
-//! `fp8_einsum_bhr_hdr_bhd` with `b = s_q`, `h`, `r = d_qk`,
-//! `group = 32`.
+//! Mirrors the FlashMLA V4.1 fused kernel composition (README: "Q-RoPE, attention, O-RoPE conjugate, cast to FP8 per-32 e8m0 packed, consumed by deep_gemm.fp8_einsum('bhr,hdr->bhd', recipe (1,1,32))"): the (already Q-RoPE'd) query runs through [`crate::flash_mla_sparse_prefill`], the output's rope slice is optionally conjugated (O-RoPE), and every `(query, head)` row is cast to E4M3 values plus one UE8M0 scale per 32 dims — directly consumable as the `q`/`q_sf` operands of the gemm crate's `fp8_einsum_bhr_hdr_bhd` with `b = s_q`, `h`, `r = d_qk`, `group = 32`.
 
 use crate::fp8cache;
 use crate::orope::o_rope_conjugate;
@@ -21,12 +11,7 @@ use deepinfer_core::{ensure, Error, Result};
 /// Group size of the output cast (FlashMLA `num_per_channels = 32`).
 pub(crate) const OUT_CAST_GROUP: usize = 32;
 
-/// Fused sparse-attention output cast (see the [module
-/// docs](self)). Runs [`crate::flash_mla_sparse_prefill`] with the given
-/// operands, optionally applies the O-RoPE conjugate (`o_rope` = rope
-/// table + one position per query token; every head row of a token shares
-/// the token's position), then casts each `[d_qk]` output row to E4M3 +
-/// one UE8M0 scale per 32 dims.
+/// Fused sparse-attention output cast (see the [module docs](self)). Runs [`crate::flash_mla_sparse_prefill`] with the given operands, optionally applies the O-RoPE conjugate (`o_rope` = rope table + one position per query token; every head row of a token shares the token's position), then casts each `[d_qk]` output row to E4M3 + one UE8M0 scale per 32 dims.
 ///
 /// Returns `(data, sf)`:
 /// * `data`: `[s_q * h * d_qk]` E4M3 bytes, row-major over
@@ -36,9 +21,7 @@ pub(crate) const OUT_CAST_GROUP: usize = 32;
 /// `d_qk` must be a multiple of 32.
 ///
 /// # Errors
-/// Propagates the prefill / O-RoPE validation errors; adds
-/// [`Error::InvalidArgument`] when `d_qk % 32 != 0` or the O-RoPE
-/// position count is wrong.
+/// Propagates the prefill / O-RoPE validation errors; adds [`Error::InvalidArgument`] when `d_qk % 32 != 0` or the O-RoPE position count is wrong.
 pub fn fused_attention_out_fp8(
     q: &[f32],
     kv: &[f32],
@@ -53,19 +36,8 @@ pub fn fused_attention_out_fp8(
     topk_length: Option<&[i32]>,
     o_rope: Option<(&Rope, &[u32])>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let (mut attn, _max_logits, _lse) = flash_mla_sparse_prefill(
-        q,
-        kv,
-        indices,
-        s_q,
-        h,
-        d_qk,
-        s_kv,
-        topk,
-        sm_scale,
-        attn_sink,
-        topk_length,
-    )?;
+    let (mut attn, _max_logits, _lse) =
+        flash_mla_sparse_prefill(q, kv, indices, s_q, h, d_qk, s_kv, topk, sm_scale, attn_sink, topk_length)?;
     if let Some((rope, positions)) = o_rope {
         ensure!(
             positions.len() == s_q,
@@ -74,9 +46,7 @@ pub fn fused_attention_out_fp8(
             s_q,
             positions.len()
         );
-        let rows = s_q
-            .checked_mul(h)
-            .ok_or_else(|| Error::DimensionMismatch("s_q*h overflows".into()))?;
+        let rows = s_q.checked_mul(h).ok_or_else(|| Error::DimensionMismatch("s_q*h overflows".into()))?;
         let mut row_pos = Vec::with_capacity(rows);
         for &p in positions {
             for _ in 0..h {
@@ -90,17 +60,14 @@ pub fn fused_attention_out_fp8(
         InvalidArgument,
         "fused output cast needs d_qk divisible by {OUT_CAST_GROUP}, got {d_qk}"
     );
-    let rows = s_q
-        .checked_mul(h)
-        .ok_or_else(|| Error::DimensionMismatch("s_q*h overflows".into()))?;
+    let rows = s_q.checked_mul(h).ok_or_else(|| Error::DimensionMismatch("s_q*h overflows".into()))?;
     let groups = d_qk / OUT_CAST_GROUP;
     let mut data = vec![0u8; attn.len()];
-    let mut sf =
-        vec![
-            0u8;
-            rows.checked_mul(groups)
-                .ok_or_else(|| Error::DimensionMismatch("row*group count overflows".into()))?
-        ];
+    let mut sf = vec![
+        0u8;
+        rows.checked_mul(groups)
+            .ok_or_else(|| Error::DimensionMismatch("row*group count overflows".into()))?
+    ];
     for r in 0..rows {
         fp8cache::quantize_e4m3_e8m0_groups(
             &attn[r * d_qk..(r + 1) * d_qk],
@@ -127,13 +94,7 @@ mod tests {
         let q = random_vec(&mut rng, s_q * h * d, 1.0);
         let kv = random_vec(&mut rng, s_kv * d, 1.0);
         let indices: Vec<i32> = (0..s_q * topk)
-            .map(|_| {
-                if rng.next_f32() < 0.2 {
-                    -1
-                } else {
-                    rng.uniform_usize(0, s_kv) as i32
-                }
-            })
+            .map(|_| if rng.next_f32() < 0.2 { -1 } else { rng.uniform_usize(0, s_kv) as i32 })
             .collect();
         let sm = 1.0 / (d as f32).sqrt();
         let rope = Rope::new(8, RopeStyle::Interleaved, 10_000.0, None, 64).unwrap();
@@ -154,20 +115,8 @@ mod tests {
         )
         .unwrap();
         // Manual composition.
-        let (mut attn, _, _) = flash_mla_sparse_prefill(
-            &q,
-            &kv,
-            &indices,
-            s_q,
-            h,
-            d,
-            s_kv,
-            topk,
-            sm,
-            Some(&[0.25, -0.1]),
-            None,
-        )
-        .unwrap();
+        let (mut attn, _, _) =
+            flash_mla_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, Some(&[0.25, -0.1]), None).unwrap();
         let mut row_pos = Vec::new();
         for &p in &positions {
             for _ in 0..h {
@@ -218,9 +167,7 @@ mod tests {
         let (s_q, h, d, s_kv, topk) = (2usize, 2, 64, 15, 7);
         let q = random_vec(&mut rng, s_q * h * d, 1.0);
         let kv = random_vec(&mut rng, s_kv * d, 1.0);
-        let indices: Vec<i32> = (0..s_q * topk)
-            .map(|_| rng.uniform_usize(0, s_kv) as i32)
-            .collect();
+        let indices: Vec<i32> = (0..s_q * topk).map(|_| rng.uniform_usize(0, s_kv) as i32).collect();
         let sm = 1.0 / (d as f32).sqrt();
         let rope = Rope::new(8, RopeStyle::Interleaved, 10_000.0, None, 64).unwrap();
         let positions: Vec<u32> = (0..s_q as u32).collect();
@@ -239,8 +186,7 @@ mod tests {
             Some((&rope, &positions)),
         )
         .unwrap();
-        let (mut ref_out, _, _) =
-            naive_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, None);
+        let (mut ref_out, _, _) = naive_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, None);
         let mut row_pos = Vec::new();
         for &p in &positions {
             for _ in 0..h {
@@ -279,35 +225,10 @@ mod tests {
         .is_err());
         // Wrong o_rope position count.
         let rope = Rope::new(8, RopeStyle::Interleaved, 10_000.0, None, 64).unwrap();
-        assert!(fused_attention_out_fp8(
-            &q,
-            &kv,
-            &[0, 1],
-            2,
-            2,
-            32,
-            5,
-            1,
-            1.0,
-            None,
-            None,
-            Some((&rope, &[0u32]))
-        )
-        .is_err());
-        assert!(fused_attention_out_fp8(
-            &q,
-            &kv,
-            &[0, 1],
-            2,
-            2,
-            32,
-            5,
-            1,
-            1.0,
-            None,
-            None,
-            Some((&rope, &[0u32, 1]))
-        )
-        .is_ok());
+        assert!(
+            fused_attention_out_fp8(&q, &kv, &[0, 1], 2, 2, 32, 5, 1, 1.0, None, None, Some((&rope, &[0u32]))).is_err()
+        );
+        assert!(fused_attention_out_fp8(&q, &kv, &[0, 1], 2, 2, 32, 5, 1, 1.0, None, None, Some((&rope, &[0u32, 1])))
+            .is_ok());
     }
 }

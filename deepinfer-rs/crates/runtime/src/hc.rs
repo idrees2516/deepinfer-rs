@@ -1,16 +1,6 @@
 //! A3 — HC residual-stream mixing (the pure mixer core).
 //!
-//! HC (arXiv:2409.19606, ICLR'25) expands the residual stream into N
-//! parallel streams with learned per-layer mixing; mHC (DeepSeek, Dec
-//! 2025) constrains the mixing matrices to a manifold (doubly stochastic
-//! via Sinkhorn at *train* time — never at inference); xHC
-//! (arXiv:2607.14530) treats the expansion rate N as a scaling axis.
-//! For an inference engine the whole lane is a **readiness** property:
-//! streams and mixing matrices are checkpoint weights, and serving cost
-//! is N x activation memory plus per-layer `[N x (N+1)]` mixing
-//! matmuls — which is why [`crate::config::StreamSpec`] parses and
-//! validates but the model constructor refuses `n_streams > 1` until
-//! the planes land.
+//! HC (arXiv:2409.19606, ICLR'25) expands the residual stream into N parallel streams with learned per-layer mixing; mHC (DeepSeek, Dec 2025) constrains the mixing matrices to a manifold (doubly stochastic via Sinkhorn at *train* time — never at inference); xHC (arXiv:2607.14530) treats the expansion rate N as a scaling axis. For an inference engine the whole lane is a **readiness** property: streams and mixing matrices are checkpoint weights, and serving cost is N x activation memory plus per-layer `[N x (N+1)]` mixing matmuls — which is why [`crate::config::StreamSpec`] parses and validates but the model constructor refuses `n_streams > 1` until the planes land.
 //!
 //! This module pins the math so the wiring is mechanical:
 //! * pre-layer **readout**: `r = sum_n pre[n][m] * x[m]` (row of the
@@ -27,24 +17,19 @@
 use crate::config::LoopSpec;
 use deepinfer_core::{ensure, Result};
 
-/// Per-layer mixing weights: `pre` is `[N x N]` (the readout row set),
-/// `post` is `[N x (N+1)]` (the stream update, last column = layer
-/// output).
+/// Per-layer mixing weights: `pre` is `[N x N]` (the readout row set), `post` is `[N x (N+1)]` (the stream update, last column = layer output).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HcMix {
     /// Number of streams `N`.
     pub n: usize,
     /// `[N * N]`: readout coefficients `pre[n][m]`.
     pub pre: Vec<f32>,
-    /// `[N * (N+1)]`: stream-update coefficients `post[n][m]`,
-    /// `post[n][N]` weights the layer output into stream `n`.
+    /// `[N * (N+1)]`: stream-update coefficients `post[n][m]`, `post[n][N]` weights the layer output into stream `n`.
     pub post: Vec<f32>,
 }
 
 impl HcMix {
-    /// The vanilla-residual mix for `N` streams: `pre = I` (stream 0
-    /// reads out) and `post[n] = e_n + e_0-side layer coupling` — for
-    /// `N = 1` exactly `r = x[0]; x'[0] = x[0] + layer_out`.
+    /// The vanilla-residual mix for `N` streams: `pre = I` (stream 0 reads out) and `post[n] = e_n + e_0-side layer coupling` — for `N = 1` exactly `r = x[0]; x'[0] = x[0] + layer_out`.
     pub fn identity(n: usize) -> HcMix {
         let mut pre = vec![0.0f32; n * n];
         let mut post = vec![0.0f32; n * (n + 1)];
@@ -56,8 +41,7 @@ impl HcMix {
         HcMix { n, pre, post }
     }
 
-    /// Validates the shapes (`pre.len() == N*N`, `post.len() ==
-    /// N*(N+1)`) and finiteness.
+    /// Validates the shapes (`pre.len() == N*N`, `post.len() == N*(N+1)`) and finiteness.
     ///
     /// # Errors
     /// [`Error::DimensionMismatch`] / [`Error::Numerical`].
@@ -77,18 +61,14 @@ impl HcMix {
             self.n * (self.n + 1)
         );
         ensure!(
-            self.pre
-                .iter()
-                .chain(self.post.iter())
-                .all(|v| v.is_finite()),
+            self.pre.iter().chain(self.post.iter()).all(|v| v.is_finite()),
             Numerical,
             "hc mix weights must be finite"
         );
         Ok(())
     }
 
-    /// The pre-layer readout `r = sum_m pre[n][m] * x[m]` for stream row
-    /// `n` over the `planes` (each `[len]`, fixed order m = 0..N).
+    /// The pre-layer readout `r = sum_m pre[n][m] * x[m]` for stream row `n` over the `planes` (each `[len]`, fixed order m = 0..N).
     ///
     /// # Errors
     /// [`Error::DimensionMismatch`] on a plane-count or length mismatch.
@@ -117,9 +97,7 @@ impl HcMix {
         Ok(r)
     }
 
-    /// The post-layer mix in place: for every stream `n`,
-    /// `x'[n] = sum_m post[n][m] * x[m] + post[n][N] * layer_out`.
-    /// Fixed (n-then-m) accumulation order — deterministic.
+    /// The post-layer mix in place: for every stream `n`, `x'[n] = sum_m post[n][m] * x[m] + post[n][N] * layer_out`. Fixed (n-then-m) accumulation order — deterministic.
     ///
     /// # Errors
     /// [`Error::DimensionMismatch`] on shape mismatches.
@@ -157,9 +135,7 @@ impl HcMix {
     }
 }
 
-/// The stored-layer mix mapping: virtual slot `v` uses the mix of
-/// [`LoopSpec::stored_layer`] — looped cores share the mixing weights
-/// exactly like every other per-layer tensor.
+/// The stored-layer mix mapping: virtual slot `v` uses the mix of [`LoopSpec::stored_layer`] — looped cores share the mixing weights exactly like every other per-layer tensor.
 pub fn stored_mix_index(ls: &LoopSpec, v: usize) -> usize {
     ls.stored_layer(v)
 }
@@ -203,11 +179,7 @@ mod tests {
         let r = mixed.readout(&planes, 0).unwrap();
         assert_eq!(r, vec![2.0f32, 2.0], "the mean of both streams");
         // Shape validation.
-        let bad = HcMix {
-            n: 2,
-            pre: vec![0.0; 3],
-            post: vec![0.0; 6],
-        };
+        let bad = HcMix { n: 2, pre: vec![0.0; 3], post: vec![0.0; 6] };
         assert!(bad.validate().is_err());
         let mut planes1 = vec![vec![0.0f32; 2]];
         assert!(mix.readout(&planes1, 0).is_err());
@@ -216,19 +188,12 @@ mod tests {
 
     #[test]
     fn stored_layer_mapping_covers_loop_slots() {
-        let ls = LoopSpec {
-            loop_pre: 1,
-            loop_core: 2,
-            loop_k: 2,
-            input_injection: false,
-        };
+        let ls = LoopSpec { loop_pre: 1, loop_core: 2, loop_k: 2, input_injection: false };
         // 6 stored layers -> the virtual sequence [0 | 1 2 | 1 2 | 3 4 5]
         // (n_virtual = 1 + 2*2 + 3 = 8); virtual -> stored mix index maps
         // exactly like the weights.
         assert_eq!(ls.n_virtual(6), 8);
-        let mapping: Vec<usize> = (0..ls.n_virtual(6))
-            .map(|v| stored_mix_index(&ls, v))
-            .collect();
+        let mapping: Vec<usize> = (0..ls.n_virtual(6)).map(|v| stored_mix_index(&ls, v)).collect();
         assert_eq!(mapping, vec![0, 1, 2, 1, 2, 3, 4, 5]);
     }
 }

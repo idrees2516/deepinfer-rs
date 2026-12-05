@@ -1,51 +1,22 @@
-//! Field-for-field configuration bridge from the DeepInfer V4.1-Flash
-//! [`ModelConfig`] to the tessera MLA model description (the
-//! `tessera-models/src/mla.rs` `Config` — DeepSeek-style decoders with
-//! low-rank attention, MoE and indexed keys).
+//! Field-for-field configuration bridge from the DeepInfer V4.1-Flash [`ModelConfig`] to the tessera MLA model description (the `tessera-models/src/mla.rs` `Config` — DeepSeek-style decoders with low-rank attention, MoE and indexed keys).
 //!
-//! Tessera (github.com/kindlingai/tessera) runs *any* model description
-//! on *any* hardware by tracing it to a typed graph (the v4 JSON form
-//! of `tessera-graph`), lowering the graph to kernel launches
-//! (`tessera-lower`, per-backend rule crates for CUDA, ROCm, Metal and
-//! the host) and running the plan (`tessera-run` / `tessera-run-device`
-//! / the CPU reference `tessera-interp`). The bridge below maps our
-//! model's *geometry* into that description family, so our checkpoints
-//! can be executed by the tessera backend stack on hardware our
-//! cudarc-based native path does not target (AMD GPUs, Apple Metal,
-//! plain CPUs).
+//! Tessera (github.com/kindlingai/tessera) runs *any* model description on *any* hardware by tracing it to a typed graph (the v4 JSON form of `tessera-graph`), lowering the graph to kernel launches (`tessera-lower`, per-backend rule crates for CUDA, ROCm, Metal and the host) and running the plan (`tessera-run` / `tessera-run-device` / the CPU reference `tessera-interp`). The bridge below maps our model's *geometry* into that description family, so our checkpoints can be executed by the tessera backend stack on hardware our cudarc-based native path does not target (AMD GPUs, Apple Metal, plain CPUs).
 //!
-//! What maps and what does not is recorded per feature by the
-//! [`CoverageReport`] the mapping returns — the report is the contract
-//! for [`crate::manifest`] (weights binding) and for the standalone
-//! bridge (`scripts/tessera-bridge`, which runs the real tessera tracer
-//! over the mapped description and emits the graph JSON).
+//! What maps and what does not is recorded per feature by the [`CoverageReport`] the mapping returns — the report is the contract for [`crate::manifest`] (weights binding) and for the standalone bridge (`scripts/tessera-bridge`, which runs the real tessera tracer over the mapped description and emits the graph JSON).
 //!
-//! Geometry note (why the numbers below are what they are): the
-//! tessera MLA description is a DeepSeek-V3-style stack — per head the
-//! key width is `nope + rope` and the value width is `head_dim`, with a
-//! token-level compressed KV width `latent`. Our V4.1-Flash absorbed
-//! form has a single per-head cache row of `head_dim` = 448 latent +
-//! 64 interleaved rope, so: `nope = head_dim - rope_dim` (448),
-//! `rope = rope_dim` (64), per-head value width `head_dim(V) =
-//! head_dim - rope_dim` (448, values come from the latent part only),
-//! and the token-level `latent = head_dim - rope_dim` (448). The
-//! q-LoRA rank maps directly (`q_latent = q_lora_rank`, 1536).
+//! Geometry note (why the numbers below are what they are): the tessera MLA description is a DeepSeek-V3-style stack — per head the key width is `nope + rope` and the value width is `head_dim`, with a token-level compressed KV width `latent`. Our V4.1-Flash absorbed form has a single per-head cache row of `head_dim` = 448 latent + 64 interleaved rope, so: `nope = head_dim - rope_dim` (448), `rope = rope_dim` (64), per-head value width `head_dim(V) = head_dim - rope_dim` (448, values come from the latent part only), and the token-level `latent = head_dim - rope_dim` (448). The q-LoRA rank maps directly (`q_latent = q_lora_rank`, 1536).
 
 use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_runtime::config::ModelConfig;
 
-/// Upper bound on the tessera-side `max_seqs` we accept in
-/// [`MapOptions`] (their launch batch bound; generous).
+/// Upper bound on the tessera-side `max_seqs` we accept in [`MapOptions`] (their launch batch bound; generous).
 pub const MAX_SEQS: u64 = 1 << 16;
 
-/// Upper bound on the tessera-side `max_context` we accept in
-/// [`MapOptions`].
+/// Upper bound on the tessera-side `max_context` we accept in [`MapOptions`].
 pub const MAX_CONTEXT: u64 = 1 << 22;
 
-/// Tessera launch bounds, taken from the serving configuration rather
-/// than the model: how many sequences one launch may span and the
-/// largest context the plans are lowered for.
+/// Tessera launch bounds, taken from the serving configuration rather than the model: how many sequences one launch may span and the largest context the plans are lowered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapOptions {
     /// Most sequences in one launch (tessera `Stack::max_seqs`).
@@ -56,31 +27,22 @@ pub struct MapOptions {
 
 impl Default for MapOptions {
     fn default() -> Self {
-        MapOptions {
-            max_seqs: 64,
-            max_context: 32 * 1024,
-        }
+        MapOptions { max_seqs: 64, max_context: 32 * 1024 }
     }
 }
 
-/// How faithfully one feature of our model is representable in the
-/// tessera MLA description today.
+/// How faithfully one feature of our model is representable in the tessera MLA description today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coverage {
     /// Same geometry and semantics; binds directly.
     Covered,
-    /// Runs on the tessera side with a documented approximation (a
-    /// folded weight, a capped analogue, or a parameter fixed at its
-    /// closest value).
+    /// Runs on the tessera side with a documented approximation (a folded weight, a capped analogue, or a parameter fixed at its closest value).
     Approximated,
-    /// Not expressible in the description family yet; the bridge
-    /// drops it and the native path keeps owning it. Each entry with
-    /// this status names the upstream piece that would close it.
+    /// Not expressible in the description family yet; the bridge drops it and the native path keeps owning it. Each entry with this status names the upstream piece that would close it.
     Pending,
 }
 
-/// One line of the mapping report: what was mapped, how, and what to
-/// watch out for.
+/// One line of the mapping report: what was mapped, how, and what to watch out for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoverageEntry {
     /// The feature of our model.
@@ -107,8 +69,7 @@ impl CoverageEntry {
     }
 }
 
-/// The full mapping report for one [`ModelConfig`]: one entry per
-/// feature of the YOCO stack, in model order.
+/// The full mapping report for one [`ModelConfig`]: one entry per feature of the YOCO stack, in model order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoverageReport {
     /// One entry per mapped feature, in model order.
@@ -138,16 +99,9 @@ impl CoverageReport {
     }
 }
 
-/// The tessera MLA model description our [`ModelConfig`] maps onto:
-/// a field-for-field mirror of `tessera-models/src/mla.rs::Config`
-/// (including its `Stack` sizes and optional lightning `Index`), in
-/// the spelling that crate uses, plus the launch bounds.
+/// The tessera MLA model description our [`ModelConfig`] maps onto: a field-for-field mirror of `tessera-models/src/mla.rs::Config` (including its `Stack` sizes and optional lightning `Index`), in the spelling that crate uses, plus the launch bounds.
 ///
-/// This is a *description contract*, not a copy of tessera code: the
-/// standalone bridge constructs the real `mla::Config` from this
-/// struct's JSON form and runs the real tracer, so any upstream field
-/// drift fails the bridge (`scripts/tessera-bridge.sh`) rather than
-/// silently misbinding weights.
+/// This is a *description contract*, not a copy of tessera code: the standalone bridge constructs the real `mla::Config` from this struct's JSON form and runs the real tracer, so any upstream field drift fails the bridge (`scripts/tessera-bridge.sh`) rather than silently misbinding weights.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TesseraMlaConfig {
     /// Vocabulary rows in the embedding and LM head.
@@ -160,8 +114,7 @@ pub struct TesseraMlaConfig {
     pub heads: u64,
     /// Per-head value width (see the module geometry note).
     pub head_dim: u64,
-    /// Per-expert FFN width (a routed expert's gate/up branch width;
-    /// `stack.ffn` in tessera).
+    /// Per-expert FFN width (a routed expert's gate/up branch width; `stack.ffn` in tessera).
     pub ffn: u64,
     /// Most sequences in one launch.
     pub max_seqs: u64,
@@ -185,23 +138,17 @@ pub struct TesseraMlaConfig {
     pub experts: u64,
     /// Activated experts per token.
     pub top_k: u64,
-    /// Expert routing score scale (1.0: our router renormalizes
-    /// bias-free sigmoid scores — see the coverage report).
+    /// Expert routing score scale (1.0: our router renormalizes bias-free sigmoid scores — see the coverage report).
     pub route_scale: f32,
-    /// The lightning-style indexed-keys configuration, when the model
-    /// runs one.
+    /// The lightning-style indexed-keys configuration, when the model runs one.
     pub index: Option<TesseraIndexConfig>,
     /// RMSNorm epsilon.
     pub eps: f32,
-    /// Whether the description exposes visual splice ports (never for
-    /// our text-only stack).
+    /// Whether the description exposes visual splice ports (never for our text-only stack).
     pub multimodal: bool,
 }
 
-/// The tessera indexed-keys description (their `mla::Index`): which
-/// layers run a cheap key-scorer so attention reads only the best
-/// keys. Same family as our DSA lightning indexer; the divergences are
-/// recorded by the coverage report.
+/// The tessera indexed-keys description (their `mla::Index`): which layers run a cheap key-scorer so attention reads only the best keys. Same family as our DSA lightning indexer; the divergences are recorded by the coverage report.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TesseraIndexConfig {
     /// Scoring heads.
@@ -210,17 +157,14 @@ pub struct TesseraIndexConfig {
     pub dim: u64,
     /// Keys kept per query (our `topk_tokens`).
     pub keep: u64,
-    /// Past the dense layers, every n-th layer indexes (1: every
-    /// layer, matching our per-layer indexers).
+    /// Past the dense layers, every n-th layer indexes (1: every layer, matching our per-layer indexers).
     pub every: u64,
     /// Interleaved RoPE pairs on indexer keys.
     pub rope_interleave: bool,
 }
 
 impl TesseraMlaConfig {
-    /// Validates the mapped description: geometry must be the one the
-    /// tessera tracer's `verify` accepts, so failures surface here
-    /// with a message naming the field instead of as a bridge crash.
+    /// Validates the mapped description: geometry must be the one the tessera tracer's `verify` accepts, so failures surface here with a message naming the field instead of as a bridge crash.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] on any zero or inconsistent field.
@@ -281,8 +225,7 @@ impl TesseraMlaConfig {
         Ok(())
     }
 
-    /// The description as JSON (the bridge input form; field names
-    /// match `mla::Config` where one exists).
+    /// The description as JSON (the bridge input form; field names match `mla::Config` where one exists).
     pub fn to_json(&self) -> Json {
         let mut obj = vec![
             ("vocab".to_string(), Json::U64(self.vocab)),
@@ -296,19 +239,13 @@ impl TesseraMlaConfig {
             ("dense_layers".to_string(), Json::U64(self.dense_layers)),
             ("nope".to_string(), Json::U64(self.nope)),
             ("rope".to_string(), Json::U64(self.rope)),
-            (
-                "rope_theta".to_string(),
-                Json::F64(f64::from(self.rope_theta)),
-            ),
+            ("rope_theta".to_string(), Json::F64(f64::from(self.rope_theta))),
             ("q_latent".to_string(), Json::U64(self.q_latent)),
             ("latent".to_string(), Json::U64(self.latent)),
             ("dense_ffn".to_string(), Json::U64(self.dense_ffn)),
             ("experts".to_string(), Json::U64(self.experts)),
             ("top_k".to_string(), Json::U64(self.top_k)),
-            (
-                "route_scale".to_string(),
-                Json::F64(f64::from(self.route_scale)),
-            ),
+            ("route_scale".to_string(), Json::F64(f64::from(self.route_scale))),
             ("eps".to_string(), Json::F64(f64::from(self.eps))),
             ("multimodal".to_string(), Json::Bool(self.multimodal)),
         ];
@@ -320,26 +257,20 @@ impl TesseraMlaConfig {
                     ("dim".to_string(), Json::U64(ix.dim)),
                     ("keep".to_string(), Json::U64(ix.keep)),
                     ("every".to_string(), Json::U64(ix.every)),
-                    (
-                        "rope_interleave".to_string(),
-                        Json::Bool(ix.rope_interleave),
-                    ),
+                    ("rope_interleave".to_string(), Json::Bool(ix.rope_interleave)),
                 ]),
             ));
         }
         Json::Obj(obj)
     }
 
-    /// Parses the bridge input form. Missing fields are an error — the
-    /// form is produced by [`map_model_config`], not written by hand.
+    /// Parses the bridge input form. Missing fields are an error — the form is produced by [`map_model_config`], not written by hand.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed values or a failed
-    /// [`TesseraMlaConfig::validate`].
+    /// [`Error::InvalidArgument`] on malformed values or a failed [`TesseraMlaConfig::validate`].
     pub fn from_json(json: &Json) -> Result<TesseraMlaConfig> {
         let u64_field = |name: &str| -> Result<u64> {
-            json.u64_field(name)
-                .ok_or_else(|| Error::invalid(format!("tessera mla config: missing field {name}")))
+            json.u64_field(name).ok_or_else(|| Error::invalid(format!("tessera mla config: missing field {name}")))
         };
         let cfg = TesseraMlaConfig {
             vocab: u64_field("vocab")?,
@@ -368,28 +299,17 @@ impl TesseraMlaConfig {
                 as f32,
             index: match json.get("index") {
                 Some(ix) => Some(TesseraIndexConfig {
-                    heads: ix
-                        .u64_field("heads")
-                        .ok_or_else(|| Error::invalid("tessera mla config: index.heads"))?,
-                    dim: ix
-                        .u64_field("dim")
-                        .ok_or_else(|| Error::invalid("tessera mla config: index.dim"))?,
-                    keep: ix
-                        .u64_field("keep")
-                        .ok_or_else(|| Error::invalid("tessera mla config: index.keep"))?,
-                    every: ix
-                        .u64_field("every")
-                        .ok_or_else(|| Error::invalid("tessera mla config: index.every"))?,
-                    rope_interleave: ix.bool_field("rope_interleave").ok_or_else(|| {
-                        Error::invalid("tessera mla config: index.rope_interleave")
-                    })?,
+                    heads: ix.u64_field("heads").ok_or_else(|| Error::invalid("tessera mla config: index.heads"))?,
+                    dim: ix.u64_field("dim").ok_or_else(|| Error::invalid("tessera mla config: index.dim"))?,
+                    keep: ix.u64_field("keep").ok_or_else(|| Error::invalid("tessera mla config: index.keep"))?,
+                    every: ix.u64_field("every").ok_or_else(|| Error::invalid("tessera mla config: index.every"))?,
+                    rope_interleave: ix
+                        .bool_field("rope_interleave")
+                        .ok_or_else(|| Error::invalid("tessera mla config: index.rope_interleave"))?,
                 }),
                 None => None,
             },
-            eps: json
-                .f64_field("eps")
-                .ok_or_else(|| Error::invalid("tessera mla config: missing field eps"))?
-                as f32,
+            eps: json.f64_field("eps").ok_or_else(|| Error::invalid("tessera mla config: missing field eps"))? as f32,
             multimodal: json
                 .bool_field("multimodal")
                 .ok_or_else(|| Error::invalid("tessera mla config: missing field multimodal"))?,
@@ -399,22 +319,13 @@ impl TesseraMlaConfig {
     }
 }
 
-/// Maps our [`ModelConfig`] onto the tessera MLA description plus a
-/// per-feature coverage report (see the module docs).
+/// Maps our [`ModelConfig`] onto the tessera MLA description plus a per-feature coverage report (see the module docs).
 ///
-/// The self-decoder stack maps; the YOCO cross-decoder does not (the
-/// description family has no cross-attention-into-earlier-layers
-/// form yet), so the mapped layer count is `n_self_layers` and the
-/// report records the cross stack as pending.
+/// The self-decoder stack maps; the YOCO cross-decoder does not (the description family has no cross-attention-into-earlier-layers form yet), so the mapped layer count is `n_self_layers` and the report records the cross stack as pending.
 ///
 /// # Errors
-/// [`Error::InvalidArgument`] when the mapped description fails
-/// [`TesseraMlaConfig::validate`] (e.g. a model with `head_dim <=
-/// rope_dim`, which has no V3-style key split).
-pub fn map_model_config(
-    cfg: &ModelConfig,
-    opts: &MapOptions,
-) -> Result<(TesseraMlaConfig, CoverageReport)> {
+/// [`Error::InvalidArgument`] when the mapped description fails [`TesseraMlaConfig::validate`] (e.g. a model with `head_dim <= rope_dim`, which has no V3-style key split).
+pub fn map_model_config(cfg: &ModelConfig, opts: &MapOptions) -> Result<(TesseraMlaConfig, CoverageReport)> {
     ensure!(
         opts.max_seqs > 0 && opts.max_seqs <= MAX_SEQS,
         InvalidArgument,
@@ -481,8 +392,7 @@ pub fn map_model_config(
 
 /// The per-feature mapping report (module docs list the divergences).
 fn coverage_report(cfg: &ModelConfig, mapped: &TesseraMlaConfig) -> CoverageReport {
-    let e =
-        |what: &'static str, status: Coverage, note: String| CoverageEntry { what, status, note };
+    let e = |what: &'static str, status: Coverage, note: String| CoverageEntry { what, status, note };
     let entries = vec![
         e(
             "embedding + final norm + lm head",
@@ -624,10 +534,7 @@ mod tests {
         assert_eq!(m.top_k, v41().moe.num_activated as u64);
         assert_eq!(m.ffn, v41().moe.intermediate as u64);
         // The YOCO cross stack is the pending line, not silently dropped.
-        assert!(report
-            .entries
-            .iter()
-            .any(|e| e.what.contains("YOCO") && e.status == Coverage::Pending));
+        assert!(report.entries.iter().any(|e| e.what.contains("YOCO") && e.status == Coverage::Pending));
         // Nothing else is pending in the default (bf16) configuration
         // beyond the four named: attn_sink, the YOCO cross stack, MTP
         // and the packed KV row formats.
@@ -673,24 +580,10 @@ mod tests {
     #[test]
     fn options_bounds_are_enforced() {
         for bad in [0u64, MAX_SEQS + 1] {
-            let err = map_model_config(
-                &v41(),
-                &MapOptions {
-                    max_seqs: bad,
-                    max_context: 1024,
-                },
-            )
-            .unwrap_err();
+            let err = map_model_config(&v41(), &MapOptions { max_seqs: bad, max_context: 1024 }).unwrap_err();
             assert!(err.to_string().contains("max_seqs"), "{err}");
         }
-        let err = map_model_config(
-            &v41(),
-            &MapOptions {
-                max_seqs: 8,
-                max_context: MAX_CONTEXT * 2,
-            },
-        )
-        .unwrap_err();
+        let err = map_model_config(&v41(), &MapOptions { max_seqs: 8, max_context: MAX_CONTEXT * 2 }).unwrap_err();
         assert!(err.to_string().contains("max_context"), "{err}");
     }
 
@@ -698,14 +591,7 @@ mod tests {
     fn max_context_is_capped_by_the_model_positions() {
         // Within the option bounds but past the model's position
         // limit: the mapped bound clamps to the model.
-        let (m, _) = map_model_config(
-            &v41(),
-            &MapOptions {
-                max_seqs: 8,
-                max_context: 1 << 20,
-            },
-        )
-        .unwrap();
+        let (m, _) = map_model_config(&v41(), &MapOptions { max_seqs: 8, max_context: 1 << 20 }).unwrap();
         assert_eq!(m.max_context, v41().max_position_embeddings as u64);
         assert!(m.max_context < (1 << 20));
     }
@@ -718,10 +604,7 @@ mod tests {
         assert_eq!(entries.len(), report.entries.len());
         for (item, entry) in entries.iter().zip(&report.entries) {
             assert_eq!(item.get("what").unwrap().as_str().unwrap(), entry.what);
-            assert_eq!(
-                item.get("status").unwrap().as_str().unwrap(),
-                entry.status_str()
-            );
+            assert_eq!(item.get("status").unwrap().as_str().unwrap(), entry.status_str());
         }
     }
 }

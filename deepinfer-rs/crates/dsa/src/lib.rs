@@ -1,12 +1,8 @@
 //! # deepinfer-dsa
 //!
-//! DeepSeek Sparse Attention (DSA) lightning indexer — the CPU-reference
-//! port of the indexer described in the DSA paper (arXiv:2509.07152) and
-//! shipped with DeepSeek-V3.2 (see also DeepGEMM's `fp8_fp4_mqa_logits`
-//! kernel semantics and FlashMLA's DSA sections).
+//! DeepSeek Sparse Attention (DSA) lightning indexer — the CPU-reference port of the indexer described in the DSA paper (arXiv:2509.07152) and shipped with DeepSeek-V3.2 (see also DeepGEMM's `fp8_fp4_mqa_logits` kernel semantics and FlashMLA's DSA sections).
 //!
-//! The indexer scores every (query, key) pair with two complementary
-//! branches and keeps only the top `topk_tokens` keys per query:
+//! The indexer scores every (query, key) pair with two complementary branches and keeps only the top `topk_tokens` keys per query:
 //!
 //! * **thunder** ([`thunder_scores`]) — the semantic branch with the exact
 //!   semantics of DeepGEMM's V3.2 MQA-logits kernel:
@@ -30,13 +26,7 @@
 //!   in-tree impl and the LSA neural-memory indexer shape reserved in
 //!   [`lsa`] (landing gated on FlashMLA LSA kernels);
 //!
-//! [`indexer_scores`] is the score stage (projections + branches + gate
-//! blend); [`indexer_forward`] chains scores + selection end-to-end (the
-//! `Dsa` layer-mode arm). The causal clip keeps keys `j <= p_i`, where
-//! `p_i = s_kv - s_q + i` is query `i`'s absolute position (the queries
-//! are the SUFFIX of the KV sequence — the runtime convention; the
-//! V3.2 "current token" fix keeps `j == p_i`); masked entries carry the
-//! `-inf` score sentinel and are never selected.
+//! [`indexer_scores`] is the score stage (projections + branches + gate blend); [`indexer_forward`] chains scores + selection end-to-end (the `Dsa` layer-mode arm). The causal clip keeps keys `j <= p_i`, where `p_i = s_kv - s_q + i` is query `i`'s absolute position (the queries are the SUFFIX of the KV sequence — the runtime convention; the V3.2 "current token" fix keeps `j == p_i`); masked entries carry the `-inf` score sentinel and are never selected.
 //!
 //! ## Fidelity notes / modeling choices
 //!
@@ -77,16 +67,14 @@ use deepinfer_core::{ensure, Error, Result};
 pub use gate::{gate_and_combine, gate_and_combine_exponent};
 pub use lsa::NeuralMemoryIndexer;
 pub use mode::{
-    narrow_extrapolation, LayerMode, LayerPlan, ModeDefaults, CASCADE_MIX_EXPONENT, MAX_MODES,
-    MAX_MODE_PARAM,
+    narrow_extrapolation, LayerMode, LayerPlan, ModeDefaults, CASCADE_MIX_EXPONENT, MAX_MODES, MAX_MODE_PARAM,
 };
 pub use select::{block_gate_indices, mode_select, mscale, select_top_k};
 pub use state::{IndexerKeyParts, IndexerKeyState};
 pub use thunder::thunder_scores;
 pub use weights::{conv_norm_gain_from_wk, LightningIndexerWeights};
 
-/// RMSNorm epsilon shared by the indexer normalizations (the thunder
-/// per-head norm and the conv branch's gated RMSNorm).
+/// RMSNorm epsilon shared by the indexer normalizations (the thunder per-head norm and the conv branch's gated RMSNorm).
 pub(crate) const NORM_EPS: f32 = 1e-6;
 
 /// Numerically stable logistic function.
@@ -96,8 +84,7 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 
 /// Checked multiplication for allocation-size math (DoS guard).
 pub(crate) fn checked_dim(a: usize, b: usize, what: &str) -> Result<usize> {
-    a.checked_mul(b)
-        .ok_or_else(|| Error::CapacityExceeded(format!("{what}: {a} * {b} overflows usize")))
+    a.checked_mul(b).ok_or_else(|| Error::CapacityExceeded(format!("{what}: {a} * {b} overflows usize")))
 }
 
 /// Ensures every element of `x` is finite.
@@ -108,15 +95,9 @@ pub(crate) fn ensure_finite(x: &[f32], name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Row-major `X @ W^T` projection: `out[t*rows + r] =
-/// dot(&W[r*cols..r*cols+cols], &X[t*cols..t*cols+cols])` — the
-/// score-stage projection loop (queries, keys, per-query head weights).
+/// Row-major `X @ W^T` projection: `out[t*rows + r] = dot(&W[r*cols..r*cols+cols], &X[t*cols..t*cols+cols])` — the score-stage projection loop (queries, keys, per-query head weights).
 ///
-/// The naive one-`dot`-per-element form is latency-bound on its single
-/// serial f32 accumulator chain; this form keeps four accumulators in
-/// flight per token. Every output element still accumulates strictly
-/// `u`-ascending, so the result is bit-identical to the sequential-order
-/// determinism contract (the 4-row block is ILP, not reassociation).
+/// The naive one-`dot`-per-element form is latency-bound on its single serial f32 accumulator chain; this form keeps four accumulators in flight per token. Every output element still accumulates strictly `u`-ascending, so the result is bit-identical to the sequential-order determinism contract (the 4-row block is ILP, not reassociation).
 fn project_xwt(out: &mut [f32], w: &[f32], x: &[f32], n: usize, cols: usize, rows: usize) {
     for t in 0..n {
         let xr = &x[t * cols..t * cols + cols];
@@ -150,34 +131,19 @@ fn project_xwt(out: &mut [f32], w: &[f32], x: &[f32], n: usize, cols: usize, row
     }
 }
 
-/// Ensures every element is finite or exactly `-inf` (the causal-mask
-/// sentinel).
+/// Ensures every element is finite or exactly `-inf` (the causal-mask sentinel).
 pub(crate) fn ensure_scores_valid(x: &[f32], name: &str) -> Result<()> {
     for (i, &v) in x.iter().enumerate() {
-        ensure!(
-            v.is_finite() || v == f32::NEG_INFINITY,
-            Numerical,
-            "{name}[{i}] must be finite or -inf (got {v})"
-        );
+        ensure!(v.is_finite() || v == f32::NEG_INFINITY, Numerical, "{name}[{i}] must be finite or -inf (got {v})");
     }
     Ok(())
 }
 
-/// The lightning-indexer **score stage** (the LSA seam's lightning arm and
-/// the runtime's layer-mode step 4): projects `q_hidden` (`[s_q, hidden]`)
-/// and `k_hidden` (`[s_kv, hidden]`) through `wq`/`wk` into index-dim
-/// vectors, computes the per-query head weights `w_i = weights_proj @ q_i`,
-/// scores with the thunder and conv branches (both causally clipped), and
-/// blends them with coefficient gating (driven by the RAW hidden queries
-/// and their sequence mean).
+/// The lightning-indexer **score stage** (the LSA seam's lightning arm and the runtime's layer-mode step 4): projects `q_hidden` (`[s_q, hidden]`) and `k_hidden` (`[s_kv, hidden]`) through `wq`/`wk` into index-dim vectors, computes the per-query head weights `w_i = weights_proj @ q_i`, scores with the thunder and conv branches (both causally clipped), and blends them with coefficient gating (driven by the RAW hidden queries and their sequence mean).
 ///
-/// `mix_exponent == 1.0` is the neutral blend (bit-identical to the
-/// historical DSA path); the [`LayerMode::Cascade`] arm passes
-/// [`CASCADE_MIX_EXPONENT`] — see [`gate_and_combine_exponent`].
+/// `mix_exponent == 1.0` is the neutral blend (bit-identical to the historical DSA path); the [`LayerMode::Cascade`] arm passes [`CASCADE_MIX_EXPONENT`] — see [`gate_and_combine_exponent`].
 ///
-/// Returns the blended `[s_q, s_kv]` score matrix: the `-inf` causal
-/// sentinel is preserved, never selected by [`select_top_k`] /
-/// [`mode_select`].
+/// Returns the blended `[s_q, s_kv]` score matrix: the `-inf` causal sentinel is preserved, never selected by [`select_top_k`] / [`mode_select`].
 ///
 /// # Errors
 /// See [`indexer_forward`] (both share the validation set).
@@ -206,19 +172,10 @@ pub fn indexer_scores(
     score_stage(w, cfg, q_hidden, &k, s_q, s_kv, mix_exponent)
 }
 
-/// The score stage over the **incremental key state** — the runtime's
-/// decode hot path (A2-incremental): [`IndexerKeyState`] has already
-/// materialized every per-row form the score stage consumes (the
-/// per-(token, head) RMSNorm, the lightning-quantized complete blocks,
-/// the conv features), so a decode step costs one `O(index_dim)` append
-/// per new token plus the inherent `O(rows · index_dim)` scoring — no
-/// per-step re-norm, re-quantization or re-convolution of the whole
-/// history. Bit-identical to [`indexer_scores`] on the same rows (the
-/// golden in [`state`] checks it at every prefix length).
+/// The score stage over the **incremental key state** — the runtime's decode hot path (A2-incremental): [`IndexerKeyState`] has already materialized every per-row form the score stage consumes (the per-(token, head) RMSNorm, the lightning-quantized complete blocks, the conv features), so a decode step costs one `O(index_dim)` append per new token plus the inherent `O(rows · index_dim)` scoring — no per-step re-norm, re-quantization or re-convolution of the whole history. Bit-identical to [`indexer_scores`] on the same rows (the golden in [`state`] checks it at every prefix length).
 ///
 /// # Errors
-/// See [`indexer_forward`] (the shared validation set, with the k side
-/// given by the state).
+/// See [`indexer_forward`] (the shared validation set, with the k side given by the state).
 pub fn indexer_scores_prepared(
     w: &LightningIndexerWeights,
     cfg: &LightningIndexerConfig,
@@ -242,40 +199,19 @@ pub fn indexer_scores_prepared(
     // Thunder over the two-segment key state (quantized complete
     // blocks, then the RMSNormed trailing block).
     let q_rows = state.quantized_rows();
-    let kt = thunder::KeyRows::split(
-        state.quantized(),
-        q_rows,
-        &state.normed()[q_rows * index_dim..],
-    );
-    let mut thunder =
-        thunder::thunder_scoring_core(&qt, &kt, &hw, s_q, s_kv, cfg.num_heads, cfg.head_dim, true);
+    let kt = thunder::KeyRows::split(state.quantized(), q_rows, &state.normed()[q_rows * index_dim..]);
+    let mut thunder = thunder::thunder_scoring_core(&qt, &kt, &hw, s_q, s_kv, cfg.num_heads, cfg.head_dim, true);
     // Conv over the prepared features, then the coefficient gate blend.
     let mut conv = vec![0.0f32; checked_dim(s_q, s_kv, "conv score length")?];
     conv::conv_scoring_core(&q, state.cfeat(), s_q, s_kv, index_dim, true, &mut conv);
-    gate_and_combine_exponent(
-        q_hidden,
-        s_q,
-        hidden,
-        &w.gate_proj,
-        &mut thunder,
-        &conv,
-        mix_exponent,
-    )?;
+    gate_and_combine_exponent(q_hidden, s_q, hidden, &w.gate_proj, &mut thunder, &conv, mix_exponent)?;
     Ok(thunder)
 }
 
-/// Appends the key projection of `k_hidden` (`[n, hidden]` — the new
-/// tokens' raw residual rows) through `wk` to `k_proj`: the projection
-/// half of [`IndexerKeyState::append`] (exposed separately for callers
-/// that keep the raw rows themselves). Each row projects independently
-/// with the same sequential-`u` accumulation the per-call projection
-/// uses, so the appended rows are bit-identical to a fresh full
-/// projection on every call.
+/// Appends the key projection of `k_hidden` (`[n, hidden]` — the new tokens' raw residual rows) through `wk` to `k_proj`: the projection half of [`IndexerKeyState::append`] (exposed separately for callers that keep the raw rows themselves). Each row projects independently with the same sequential-`u` accumulation the per-call projection uses, so the appended rows are bit-identical to a fresh full projection on every call.
 ///
 /// # Errors
-/// [`Error::DimensionMismatch`] on shape disagreement;
-/// [`Error::CapacityExceeded`] on size overflow; [`Error::Numerical`] on
-/// non-finite inputs.
+/// [`Error::DimensionMismatch`] on shape disagreement; [`Error::CapacityExceeded`] on size overflow; [`Error::Numerical`] on non-finite inputs.
 pub fn project_k_rows_append(
     wk: &[f32],
     k_hidden: &[f32],
@@ -285,12 +221,7 @@ pub fn project_k_rows_append(
     k_proj: &mut Vec<f32>,
 ) -> Result<()> {
     let w_len = checked_dim(index_dim, hidden, "wk length")?;
-    ensure!(
-        wk.len() == w_len,
-        DimensionMismatch,
-        "wk has {} elements, expected index_dim*hidden = {w_len}",
-        wk.len()
-    );
+    ensure!(wk.len() == w_len, DimensionMismatch, "wk has {} elements, expected index_dim*hidden = {w_len}", wk.len());
     let x_len = checked_dim(n, hidden, "k_hidden length")?;
     ensure!(
         k_hidden.len() == x_len,
@@ -306,9 +237,7 @@ pub fn project_k_rows_append(
     Ok(())
 }
 
-/// Shared score-stage validation: config fields, weight shapes, the
-/// query-block shape and the suffix ordering. Returns
-/// `(hidden, index_dim)`.
+/// Shared score-stage validation: config fields, weight shapes, the query-block shape and the suffix ordering. Returns `(hidden, index_dim)`.
 fn indexer_common_checks(
     w: &LightningIndexerWeights,
     cfg: &LightningIndexerConfig,
@@ -316,28 +245,12 @@ fn indexer_common_checks(
     s_q: usize,
     s_kv: usize,
 ) -> Result<(usize, usize)> {
-    ensure!(
-        cfg.hidden_size >= 1,
-        InvalidArgument,
-        "hidden_size must be >= 1"
-    );
-    ensure!(
-        cfg.num_heads >= 1,
-        InvalidArgument,
-        "num_heads must be >= 1"
-    );
+    ensure!(cfg.hidden_size >= 1, InvalidArgument, "hidden_size must be >= 1");
+    ensure!(cfg.num_heads >= 1, InvalidArgument, "num_heads must be >= 1");
     ensure!(cfg.head_dim >= 1, InvalidArgument, "head_dim must be >= 1");
-    ensure!(
-        cfg.quant_block >= 1,
-        InvalidArgument,
-        "quant_block must be >= 1"
-    );
+    ensure!(cfg.quant_block >= 1, InvalidArgument, "quant_block must be >= 1");
     if let Some(xw) = cfg.extrapolation_window {
-        ensure!(
-            xw >= 1,
-            InvalidArgument,
-            "extrapolation_window must be >= 1"
-        );
+        ensure!(xw >= 1, InvalidArgument, "extrapolation_window must be >= 1");
     }
     let hidden = cfg.hidden_size;
     let index_dim = checked_dim(cfg.num_heads, cfg.head_dim, "index dim")?;
@@ -406,9 +319,7 @@ fn indexer_common_checks(
     Ok((hidden, index_dim))
 }
 
-/// The shared score stage: query projection, per-query head weights, the
-/// two causally-clipped branches and the coefficient gate blend, over a
-/// pre-projected key matrix.
+/// The shared score stage: query projection, per-query head weights, the two causally-clipped branches and the coefficient gate blend, over a pre-projected key matrix.
 fn score_stage(
     w: &LightningIndexerWeights,
     cfg: &LightningIndexerConfig,
@@ -430,43 +341,20 @@ fn score_stage(
     project_xwt(&mut hw, &w.weights_proj, &q, s_q, index_dim, cfg.num_heads);
 
     // Thunder + conv branches (causally clipped), then coefficient gating.
-    let mut thunder = thunder_scores(
-        &q,
-        k,
-        &hw,
-        s_q,
-        s_kv,
-        cfg.num_heads,
-        cfg.head_dim,
-        cfg.quant_block,
-        true,
-    )?;
+    let mut thunder = thunder_scores(&q, k, &hw, s_q, s_kv, cfg.num_heads, cfg.head_dim, cfg.quant_block, true)?;
     let gain = weights::conv_norm_gain_from_wk(&w.wk, index_dim, hidden);
     let conv = conv_scores(&q, k, s_q, s_kv, index_dim, &w.conv_weights, &gain, true)?;
-    gate_and_combine_exponent(
-        q_hidden,
-        s_q,
-        hidden,
-        &w.gate_proj,
-        &mut thunder,
-        &conv,
-        mix_exponent,
-    )?;
+    gate_and_combine_exponent(q_hidden, s_q, hidden, &w.gate_proj, &mut thunder, &conv, mix_exponent)?;
 
     Ok(thunder)
 }
 
-/// End-to-end lightning-indexer forward pass (the `Dsa` layer-mode arm):
-/// [`indexer_scores`] with the neutral blend, then [`select_top_k`].
+/// End-to-end lightning-indexer forward pass (the `Dsa` layer-mode arm): [`indexer_scores`] with the neutral blend, then [`select_top_k`].
 ///
-/// Returns `[s_q, K]` with `K = min(topk_tokens, s_kv)`: per query, the
-/// selected key positions sorted ascending, padded with `-1`.
+/// Returns `[s_q, K]` with `K = min(topk_tokens, s_kv)`: per query, the selected key positions sorted ascending, padded with `-1`.
 ///
 /// # Errors
-/// [`Error::InvalidArgument`] / [`Error::OutOfRange`] on non-positive
-/// config fields; [`Error::DimensionMismatch`] on any weight- or
-/// input-shape disagreement; [`Error::CapacityExceeded`] on size
-/// overflow; [`Error::Numerical`] on non-finite inputs or scores.
+/// [`Error::InvalidArgument`] / [`Error::OutOfRange`] on non-positive config fields; [`Error::DimensionMismatch`] on any weight- or input-shape disagreement; [`Error::CapacityExceeded`] on size overflow; [`Error::Numerical`] on non-finite inputs or scores.
 pub fn indexer_forward(
     w: &LightningIndexerWeights,
     cfg: &LightningIndexerConfig,
@@ -479,21 +367,12 @@ pub fn indexer_forward(
     select_top_k(&scores, s_q, s_kv, cfg)
 }
 
-/// The A2 LSA seam: the indexer abstraction the runtime's step-4 call
-/// site goes through. The lightning indexer (thunder + conv + gate +
-/// select, unchanged math) is the only in-tree implementation; the LSA
-/// neural-memory indexer shape (FlashMemory-DeepSeek-V4,
-/// arXiv:2606.09079 — a *neural memory* state scored proactively,
-/// returning positions before they are paged in) lands behind this trait
-/// once FlashMLA ships the kernels (P2-12). See [`lsa`].
+/// The A2 LSA seam: the indexer abstraction the runtime's step-4 call site goes through. The lightning indexer (thunder + conv + gate + select, unchanged math) is the only in-tree implementation; the LSA neural-memory indexer shape (FlashMemory-DeepSeek-V4, arXiv:2606.09079 — a *neural memory* state scored proactively, returning positions before they are paged in) lands behind this trait once FlashMLA ships the kernels (P2-12). See [`lsa`].
 pub trait TopKIndexer {
-    /// The blended `[s_q, s_kv]` score matrix (`-inf` sentinel preserved);
-    /// `mix_exponent == 1.0` is the neutral blend (see
-    /// [`gate_and_combine_exponent`]).
+    /// The blended `[s_q, s_kv]` score matrix (`-inf` sentinel preserved); `mix_exponent == 1.0` is the neutral blend (see [`gate_and_combine_exponent`]).
     ///
     /// # Errors
-    /// Implementation-defined; the lightning arm mirrors
-    /// [`indexer_scores`].
+    /// Implementation-defined; the lightning arm mirrors [`indexer_scores`].
     fn scores_ex(
         &self,
         cfg: &LightningIndexerConfig,
@@ -504,17 +383,10 @@ pub trait TopKIndexer {
         mix_exponent: f32,
     ) -> Result<Vec<f32>>;
 
-    /// The incremental-path twin of [`TopKIndexer::scores_ex`]: the
-    /// per-layer [`IndexerKeyState`] has already materialized every
-    /// per-row form the score stage consumes (norm, quantized complete
-    /// blocks, conv features), so the decode hot path pays an
-    /// `O(index_dim)` append per token plus the inherent scoring — no
-    /// per-step re-derivation of the history. Bit-identical to
-    /// [`scores_ex`] on the same rows.
+    /// The incremental-path twin of [`TopKIndexer::scores_ex`]: the per-layer [`IndexerKeyState`] has already materialized every per-row form the score stage consumes (norm, quantized complete blocks, conv features), so the decode hot path pays an `O(index_dim)` append per token plus the inherent scoring — no per-step re-derivation of the history. Bit-identical to [`scores_ex`] on the same rows.
     ///
     /// # Errors
-    /// Implementation-defined; the lightning arm mirrors
-    /// [`indexer_scores_prepared`].
+    /// Implementation-defined; the lightning arm mirrors [`indexer_scores_prepared`].
     fn scores_ex_prepared(
         &self,
         cfg: &LightningIndexerConfig,
@@ -524,12 +396,10 @@ pub trait TopKIndexer {
         mix_exponent: f32,
     ) -> Result<Vec<f32>>;
 
-    /// Selection over the neutral-blend scores (the default `Dsa` arm:
-    /// [`select_top_k`]).
+    /// Selection over the neutral-blend scores (the default `Dsa` arm: [`select_top_k`]).
     ///
     /// # Errors
-    /// Implementation-defined; the lightning arm mirrors
-    /// [`indexer_forward`].
+    /// Implementation-defined; the lightning arm mirrors [`indexer_forward`].
     fn select(
         &self,
         cfg: &LightningIndexerConfig,
@@ -604,40 +474,23 @@ mod tests {
         let mut q = vec![0.0f32; s_q * d];
         for i in 0..s_q {
             for r in 0..d {
-                q[i * d + r] = dot(
-                    &w.wq[r * hidden..r * hidden + hidden],
-                    &qh[i * hidden..(i + 1) * hidden],
-                );
+                q[i * d + r] = dot(&w.wq[r * hidden..r * hidden + hidden], &qh[i * hidden..(i + 1) * hidden]);
             }
         }
         let mut k = vec![0.0f32; s_kv * d];
         for j in 0..s_kv {
             for r in 0..d {
-                k[j * d + r] = dot(
-                    &w.wk[r * hidden..r * hidden + hidden],
-                    &kh[j * hidden..(j + 1) * hidden],
-                );
+                k[j * d + r] = dot(&w.wk[r * hidden..r * hidden + hidden], &kh[j * hidden..(j + 1) * hidden]);
             }
         }
         let mut hw = vec![0.0f32; s_q * cfg.num_heads];
         for i in 0..s_q {
             for h in 0..cfg.num_heads {
-                hw[i * cfg.num_heads + h] =
-                    dot(&w.weights_proj[h * d..h * d + d], &q[i * d..(i + 1) * d]);
+                hw[i * cfg.num_heads + h] = dot(&w.weights_proj[h * d..h * d + d], &q[i * d..(i + 1) * d]);
             }
         }
-        let mut thunder = thunder_scores(
-            &q,
-            &k,
-            &hw,
-            s_q,
-            s_kv,
-            cfg.num_heads,
-            cfg.head_dim,
-            cfg.quant_block,
-            true,
-        )
-        .unwrap();
+        let mut thunder =
+            thunder_scores(&q, &k, &hw, s_q, s_kv, cfg.num_heads, cfg.head_dim, cfg.quant_block, true).unwrap();
         let gain = weights::conv_norm_gain_from_wk(&w.wk, d, hidden);
         let conv = conv_scores(&q, &k, s_q, s_kv, d, &w.conv_weights, &gain, true).unwrap();
         gate_and_combine(&qh, s_q, hidden, &w.gate_proj, &mut thunder, &conv).unwrap();
@@ -802,8 +655,7 @@ mod tests {
                 let classic = indexer_scores(&w, &cfg, &qh, &kh, s_q, s_kv, mix).unwrap();
                 let fast = indexer_scores_prepared(&w, &cfg, &qh, &st, s_q, mix).unwrap();
                 assert_eq!(classic, fast, "seed {seed:#x}, mix {mix}");
-                let via_trait =
-                    TopKIndexer::scores_ex_prepared(&w, &cfg, &qh, &st, s_q, mix).unwrap();
+                let via_trait = TopKIndexer::scores_ex_prepared(&w, &cfg, &qh, &st, s_q, mix).unwrap();
                 assert_eq!(classic, via_trait, "trait twin, seed {seed:#x}");
             }
         }
@@ -822,11 +674,7 @@ mod tests {
                 preselect_per_block: rng.uniform_usize(1, 4),
                 quant_block: rng.uniform_usize(1, 4),
                 conv_kernels: vec![rng.uniform_usize(1, 4), rng.uniform_usize(1, 4)],
-                extrapolation_window: if rng.next_f32() < 0.5 {
-                    Some(rng.uniform_usize(1, 8))
-                } else {
-                    None
-                },
+                extrapolation_window: if rng.next_f32() < 0.5 { Some(rng.uniform_usize(1, 8)) } else { None },
             };
             let mut wrng = Philox::new(0xD00D, _i as u64);
             let w = LightningIndexerWeights::from_config(&cfg, &mut wrng);
@@ -843,11 +691,7 @@ mod tests {
                 let p_i = s_kv - s_q + i;
                 let row = &a[i * k_out..(i + 1) * k_out];
                 let split = row.iter().position(|&v| v == -1).unwrap_or(row.len());
-                ensure!(
-                    row[..split].windows(2).all(|w| w[0] < w[1]),
-                    Internal,
-                    "row {i} not ascending"
-                );
+                ensure!(row[..split].windows(2).all(|w| w[0] < w[1]), Internal, "row {i} not ascending");
                 ensure!(row[split..].iter().all(|&v| v == -1), Internal, "pad");
                 for &p in &row[..split] {
                     ensure!(p >= 0 && (p as usize) < s_kv, Internal, "range");

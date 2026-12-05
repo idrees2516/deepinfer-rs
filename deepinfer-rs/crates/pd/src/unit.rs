@@ -1,10 +1,6 @@
-//! The KV payload units a prefill worker ships to a decode worker —
-//! the page-granular transfer currency of the P/D link (the shape
-//! NIXL/Mooncake move between disagg peers, specialized to this
-//! engine's two cache layouts).
+//! The KV payload units a prefill worker ships to a decode worker — the page-granular transfer currency of the P/D link (the shape NIXL/Mooncake move between disagg peers, specialized to this engine's two cache layouts).
 //!
-//! Two variants exist because the two engine families cache KV
-//! differently:
+//! Two variants exist because the two engine families cache KV differently:
 //!
 //! * [`KvUnit::PagedBlock`] — one `page_tokens` block of the GPU
 //!   paged-serve engine: the five pool byte-slices for every self
@@ -15,18 +11,14 @@
 //!   snapshot: exact f32 KV shadow rows, DSA indexer-key rows and SWA
 //!   rings, encoded by `deepinfer-runtime`'s prefix-state wire codec.
 //!
-//! Both are plain bytes on the wire (little-endian floats), validated
-//! against the negotiated [`EngineGeometry`] on decode — a unit that
-//! does not match the geometry is a protocol error, never a silent
-//! cache corruption.
+//! Both are plain bytes on the wire (little-endian floats), validated against the negotiated [`EngineGeometry`] on decode — a unit that does not match the geometry is a protocol error, never a silent cache corruption.
 
 use deepinfer_core::{ensure, Error, Result};
 
 use crate::codec::{Dec, Enc};
 use crate::geometry::EngineGeometry;
 
-/// Cap on one unit's inner byte-vector count (5 pools x 4096 layers is
-/// the generous bound; anything beyond is hostile).
+/// Cap on one unit's inner byte-vector count (5 pools x 4096 layers is the generous bound; anything beyond is hostile).
 const MAX_SECTIONS: usize = 5 * 4096;
 /// Cap on one unit's tokens (one block: 64 in production, generous here).
 const MAX_BLOCK_TOKENS: usize = 1 << 16;
@@ -36,16 +28,13 @@ const MAX_BLOCK_TOKENS: usize = 1 << 16;
 pub enum KvUnit {
     /// One block of the GPU paged pools.
     PagedBlock {
-        /// The block's tokens (the collision guard against the chained
-        /// hash keying the radix tree).
+        /// The block's tokens (the collision guard against the chained hash keying the radix tree).
         block: Vec<u32>,
         /// Scale bytes completing inside this block.
         k_sf: Vec<u8>,
-        /// Pool content, layer-major: `[layer][kind]` with `kind` in
-        /// `{kv, k_raw, k_norm, k_u8, feat}` order.
+        /// Pool content, layer-major: `[layer][kind]` with `kind` in `{kv, k_raw, k_norm, k_u8, feat}` order.
         pools: Vec<Vec<u8>>,
-        /// SWA-ring snapshot bytes per cross layer; `Some` only on a
-        /// transfer's final block (the restore endpoint).
+        /// SWA-ring snapshot bytes per cross layer; `Some` only on a transfer's final block (the restore endpoint).
         rings: Option<Vec<Vec<u8>>>,
     },
     /// A whole-prefix CPU snapshot (runtime-encoded bytes).
@@ -62,12 +51,7 @@ impl KvUnit {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
         match self {
-            KvUnit::PagedBlock {
-                block,
-                k_sf,
-                pools,
-                rings,
-            } => {
+            KvUnit::PagedBlock { block, k_sf, pools, rings } => {
                 e.u8(0);
                 e.u32s(block);
                 e.bytes(k_sf);
@@ -95,15 +79,10 @@ impl KvUnit {
         e.into_vec()
     }
 
-    /// Decodes a unit **and validates it against the negotiated
-    /// geometry** (a paged block must carry exactly `5 * layers`
-    /// pool sections of `page_tokens * row_bytes` bytes, a snapshot
-    /// must be non-empty; deep snapshot validation lives in the
-    /// runtime codec that produced the bytes).
+    /// Decodes a unit **and validates it against the negotiated geometry** (a paged block must carry exactly `5 * layers` pool sections of `page_tokens * row_bytes` bytes, a snapshot must be non-empty; deep snapshot validation lives in the runtime codec that produced the bytes).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on any mismatch;
-    /// [`deepinfer_core::Error::CapacityExceeded`] past the caps.
+    /// [`deepinfer_core::Error::InvalidArgument`] on any mismatch; [`deepinfer_core::Error::CapacityExceeded`] past the caps.
     pub fn decode(buf: &[u8], geom: &EngineGeometry) -> Result<KvUnit> {
         let mut d = Dec::new(buf);
         let unit = match d.u8()? {
@@ -111,11 +90,7 @@ impl KvUnit {
                 let block = d.u32s(MAX_BLOCK_TOKENS, "block tokens")?;
                 let k_sf = d.bytes(1 << 24, "k_sf")?;
                 let n_pools = d.usize()?;
-                ensure!(
-                    n_pools <= MAX_SECTIONS,
-                    CapacityExceeded,
-                    "paged block pool sections out of range"
-                );
+                ensure!(n_pools <= MAX_SECTIONS, CapacityExceeded, "paged block pool sections out of range");
                 let mut pools = Vec::with_capacity(n_pools);
                 for _ in 0..n_pools {
                     pools.push(d.bytes(1 << 30, "pool section")?);
@@ -134,13 +109,7 @@ impl KvUnit {
                 };
                 // Geometry validation.
                 match geom {
-                    EngineGeometry::Paged {
-                        page_tokens,
-                        layers,
-                        row_bytes,
-                        ring_bytes,
-                        ..
-                    } => {
+                    EngineGeometry::Paged { page_tokens, layers, row_bytes, ring_bytes, .. } => {
                         ensure!(
                             block.len() == *page_tokens,
                             InvalidArgument,
@@ -176,18 +145,9 @@ impl KvUnit {
                             }
                         }
                     }
-                    other => {
-                        return Err(Error::invalid(format!(
-                            "paged block unit against {other:?} geometry"
-                        )))
-                    }
+                    other => return Err(Error::invalid(format!("paged block unit against {other:?} geometry"))),
                 }
-                KvUnit::PagedBlock {
-                    block,
-                    k_sf,
-                    pools,
-                    rings,
-                }
+                KvUnit::PagedBlock { block, k_sf, pools, rings }
             }
             1 => {
                 let len = d.usize()?;
@@ -196,11 +156,7 @@ impl KvUnit {
                 let bytes = d.bytes(1usize << 31, "snapshot")?;
                 match geom {
                     EngineGeometry::Snapshot { .. } => {}
-                    other => {
-                        return Err(Error::invalid(format!(
-                            "snapshot unit against {other:?} geometry"
-                        )))
-                    }
+                    other => return Err(Error::invalid(format!("snapshot unit against {other:?} geometry"))),
                 }
                 KvUnit::Snapshot { len, bytes }
             }
@@ -213,21 +169,13 @@ impl KvUnit {
     /// Approximate wire size (metrics + backpressure accounting).
     pub fn wire_bytes(&self) -> usize {
         match self {
-            KvUnit::PagedBlock {
-                block,
-                k_sf,
-                pools,
-                rings,
-            } => {
+            KvUnit::PagedBlock { block, k_sf, pools, rings } => {
                 1 + 8
                     + block.len() * 4
                     + 8
                     + k_sf.len()
                     + pools.iter().map(|p| 8 + p.len()).sum::<usize>()
-                    + rings
-                        .as_ref()
-                        .map(|rs| 1 + 8 + rs.iter().map(|r| 8 + r.len()).sum::<usize>())
-                        .unwrap_or(1)
+                    + rings.as_ref().map(|rs| 1 + 8 + rs.iter().map(|r| 8 + r.len()).sum::<usize>()).unwrap_or(1)
             }
             KvUnit::Snapshot { bytes, .. } => 1 + 8 + 8 + bytes.len(),
         }
@@ -283,14 +231,8 @@ mod tests {
         }
         assert!(KvUnit::decode(&wrong.encode(), &g).is_err());
         // Snapshot geometry refuses a paged unit.
-        let snap_geom = EngineGeometry::Snapshot {
-            n_self: 1,
-            n_cross: 1,
-            head_dim: 4,
-            hidden: 8,
-            index_dim: 8,
-            swa_window: 4,
-        };
+        let snap_geom =
+            EngineGeometry::Snapshot { n_self: 1, n_cross: 1, head_dim: 4, hidden: 8, index_dim: 8, swa_window: 4 };
         assert!(KvUnit::decode(&raw, &snap_geom).is_err());
         // Truncation refused.
         assert!(KvUnit::decode(&raw[..raw.len() / 2], &g).is_err());
@@ -298,29 +240,11 @@ mod tests {
 
     #[test]
     fn snapshot_roundtrip_and_validation() {
-        let g = EngineGeometry::Snapshot {
-            n_self: 2,
-            n_cross: 1,
-            head_dim: 4,
-            hidden: 8,
-            index_dim: 8,
-            swa_window: 4,
-        };
-        let u = KvUnit::Snapshot {
-            len: 10,
-            bytes: vec![0xab; 64],
-        };
+        let g = EngineGeometry::Snapshot { n_self: 2, n_cross: 1, head_dim: 4, hidden: 8, index_dim: 8, swa_window: 4 };
+        let u = KvUnit::Snapshot { len: 10, bytes: vec![0xab; 64] };
         assert_eq!(KvUnit::decode(&u.encode(), &g).unwrap(), u);
         // Zero-length snapshot refused.
-        assert!(KvUnit::decode(
-            &KvUnit::Snapshot {
-                len: 0,
-                bytes: vec![]
-            }
-            .encode(),
-            &g
-        )
-        .is_err());
+        assert!(KvUnit::decode(&KvUnit::Snapshot { len: 0, bytes: vec![] }.encode(), &g).is_err());
         // Paged geometry refuses a snapshot.
         assert!(KvUnit::decode(&u.encode(), &paged_geom()).is_err());
         // Unknown tag.

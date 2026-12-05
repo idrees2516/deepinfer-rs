@@ -1,13 +1,6 @@
-//! Dense NT GEMMs: FP8 with fine-grained scaling, BF16, and the sequential
-//! f32 golden reference.
+//! Dense NT GEMMs: FP8 with fine-grained scaling, BF16, and the sequential f32 golden reference.
 //!
-//! All follow `D = C + A @ B^T` with `A: [m, k]`, `B: [n, k]` row-major
-//! (DeepGEMM NT layout). FP8 scaling semantics: `a_sf` is
-//! `[m, k/128]` e8m0 (per-token-group recipe), `b_sf` is
-//! `[ceil(n/128), k/128]` e8m0 (per-128x128-block weight recipe), and for
-//! output `(i, j)` each 128-wide K block contributes
-//! `sf_a(i, kb) * sf_b(j/128, kb) * sum_{kk in block} deq(a)*deq(b)`
-//! accumulated in f32 (see [`crate::util::scaled_row_dot`]).
+//! All follow `D = C + A @ B^T` with `A: [m, k]`, `B: [n, k]` row-major (DeepGEMM NT layout). FP8 scaling semantics: `a_sf` is `[m, k/128]` e8m0 (per-token-group recipe), `b_sf` is `[ceil(n/128), k/128]` e8m0 (per-128x128-block weight recipe), and for output `(i, j)` each 128-wide K block contributes `sf_a(i, kb) * sf_b(j/128, kb) * sum_{kk in block} deq(a)*deq(b)` accumulated in f32 (see [`crate::util::scaled_row_dot`]).
 
 use crate::util::{dequant_e4m3, k_blocks, par_rows, prod, scaled_row_dot, SF_GROUP_K};
 use deepinfer_core::format::{bf16_to_f32, e8m0_to_f32};
@@ -16,10 +9,7 @@ use std::sync::Arc;
 
 /// Dense FP8 NT GEMM (DeepGEMM fine-grained scaling).
 ///
-/// `a`: `[m, k]` e4m3 bytes; `a_sf`: `[m, k/128]` e8m0 bytes;
-/// `b`: `[n, k]` e4m3 bytes; `b_sf`: `[ceil(n/128), k/128]` e8m0 bytes
-/// (ceil semantics over `n` match `deepinfer_fp8::quantize_weight_per_block`);
-/// `c`: optional `[m, n]` f32 addend. Returns the `[m, n]` f32 output.
+/// `a`: `[m, k]` e4m3 bytes; `a_sf`: `[m, k/128]` e8m0 bytes; `b`: `[n, k]` e4m3 bytes; `b_sf`: `[ceil(n/128), k/128]` e8m0 bytes (ceil semantics over `n` match `deepinfer_fp8::quantize_weight_per_block`); `c`: optional `[m, n]` f32 addend. Returns the `[m, n]` f32 output.
 ///
 /// `out\[i\]\[j\] = c\[i\]\[j\] + sum over k-blocks of sf_a(i,kb) * sf_b(j/128,kb)
 /// * sum_{kk in block} deq(a)\[i,kk\] * deq(b)\[j,kk\]`,
@@ -49,24 +39,9 @@ pub fn fp8_gemm_nt(
     let asf_len = prod(m, kb, "m*k_blocks")?;
     let bsf_len = prod(nb, kb, "n_blocks*k_blocks")?;
     let mn = prod(m, n, "m*n")?;
-    ensure!(
-        a.len() == mk,
-        DimensionMismatch,
-        "a has {} bytes, expected m*k = {mk}",
-        a.len()
-    );
-    ensure!(
-        b.len() == nk,
-        DimensionMismatch,
-        "b has {} bytes, expected n*k = {nk}",
-        b.len()
-    );
-    ensure!(
-        a_sf.len() == asf_len,
-        DimensionMismatch,
-        "a_sf has {} scales, expected m*(k/128) = {asf_len}",
-        a_sf.len()
-    );
+    ensure!(a.len() == mk, DimensionMismatch, "a has {} bytes, expected m*k = {mk}", a.len());
+    ensure!(b.len() == nk, DimensionMismatch, "b has {} bytes, expected n*k = {nk}", b.len());
+    ensure!(a_sf.len() == asf_len, DimensionMismatch, "a_sf has {} scales, expected m*(k/128) = {asf_len}", a_sf.len());
     ensure!(
         b_sf.len() == bsf_len,
         DimensionMismatch,
@@ -74,12 +49,7 @@ pub fn fp8_gemm_nt(
         b_sf.len()
     );
     if let Some(cv) = c {
-        ensure!(
-            cv.len() == mn,
-            DimensionMismatch,
-            "c has {} elements, expected m*n = {mn}",
-            cv.len()
-        );
+        ensure!(cv.len() == mn, DimensionMismatch, "c has {} elements, expected m*n = {mn}", cv.len());
     }
 
     // Pre-dequantize to f32 (exact, order-preserving): the parallel row
@@ -111,45 +81,19 @@ pub fn fp8_gemm_nt(
 
 /// BF16 NT GEMM with f32 accumulation (reference path).
 ///
-/// `a`/`b` are `[m, k]` / `[n, k]` BF16 bit patterns converted exactly via
-/// `deepinfer_core::format::bf16_to_f32`; `c` is an optional `[m, n]` f32
-/// addend. Output rows are computed on the global thread pool over disjoint
-/// rows; each output element accumulates sequentially over `k` in f32.
+/// `a`/`b` are `[m, k]` / `[n, k]` BF16 bit patterns converted exactly via `deepinfer_core::format::bf16_to_f32`; `c` is an optional `[m, n]` f32 addend. Output rows are computed on the global thread pool over disjoint rows; each output element accumulates sequentially over `k` in f32.
 ///
 /// # Errors
 ///
-/// Length mismatches (`a = m*k`, `b = n*k`, `c = m*n`) or an overflowing
-/// dimension product.
-pub fn bf16_gemm_nt(
-    a: &[u16],
-    b: &[u16],
-    m: usize,
-    n: usize,
-    k: usize,
-    c: Option<&[f32]>,
-) -> Result<Vec<f32>> {
+/// Length mismatches (`a = m*k`, `b = n*k`, `c = m*n`) or an overflowing dimension product.
+pub fn bf16_gemm_nt(a: &[u16], b: &[u16], m: usize, n: usize, k: usize, c: Option<&[f32]>) -> Result<Vec<f32>> {
     let mk = prod(m, k, "m*k")?;
     let nk = prod(n, k, "n*k")?;
     let mn = prod(m, n, "m*n")?;
-    ensure!(
-        a.len() == mk,
-        DimensionMismatch,
-        "a has {} elements, expected m*k = {mk}",
-        a.len()
-    );
-    ensure!(
-        b.len() == nk,
-        DimensionMismatch,
-        "b has {} elements, expected n*k = {nk}",
-        b.len()
-    );
+    ensure!(a.len() == mk, DimensionMismatch, "a has {} elements, expected m*k = {mk}", a.len());
+    ensure!(b.len() == nk, DimensionMismatch, "b has {} elements, expected n*k = {nk}", b.len());
     if let Some(cv) = c {
-        ensure!(
-            cv.len() == mn,
-            DimensionMismatch,
-            "c has {} elements, expected m*n = {mn}",
-            cv.len()
-        );
+        ensure!(cv.len() == mn, DimensionMismatch, "c has {} elements, expected m*n = {mn}", cv.len());
     }
 
     let a_f = Arc::new(a.iter().map(|&v| bf16_to_f32(v)).collect::<Vec<f32>>());
@@ -175,32 +119,86 @@ pub fn bf16_gemm_nt(
 
 /// F32 NT GEMM: naive sequential triple loop — the golden reference.
 ///
-/// `out[i][j] = sum_k a[i][k] * b[j][k]` accumulated in f32 in ascending
-/// `k` order. Entirely single-threaded by design (determinism reference
-/// for the parallel kernels).
+/// `out[i][j] = sum_k a[i][k] * b[j][k]` accumulated in f32 in ascending `k` order. Entirely single-threaded by design (determinism reference for the parallel kernels).
 ///
 /// # Errors
 ///
-/// Length mismatches (`a = m*k`, `b = n*k`) or an overflowing dimension
-/// product.
+/// Length mismatches (`a = m*k`, `b = n*k`) or an overflowing dimension product.
 pub fn f32_gemm_nt(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
     let mk = prod(m, k, "m*k")?;
     let nk = prod(n, k, "n*k")?;
     let mn = prod(m, n, "m*n")?;
-    ensure!(
-        a.len() == mk,
-        DimensionMismatch,
-        "a has {} elements, expected m*k = {mk}",
-        a.len()
-    );
-    ensure!(
-        b.len() == nk,
-        DimensionMismatch,
-        "b has {} elements, expected n*k = {nk}",
-        b.len()
-    );
+    ensure!(a.len() == mk, DimensionMismatch, "a has {} elements, expected m*k = {mk}", a.len());
+    ensure!(b.len() == nk, DimensionMismatch, "b has {} elements, expected n*k = {nk}", b.len());
     let mut out = vec![0.0f32; mn];
-    for i in 0..m {
+    // 4x4 register-blocked sweep (the classic blocked GEMM). Every output
+    // element keeps the SAME ascending-`k` sequential accumulation as the
+    // naive triple loop — the blocking only widens the number of
+    // independent FMA chains in flight, so each element is bit-identical
+    // to the sequential reference while removing the single-accumulator
+    // latency bottleneck (~3-4x on the token-parallel GEMM shapes the
+    // CPU serving path runs).
+    let mut i = 0usize;
+    while i + 4 <= m {
+        let mut j = 0usize;
+        while j + 4 <= n {
+            let (mut a00, mut a01, mut a02, mut a03) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut a10, mut a11, mut a12, mut a13) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut a20, mut a21, mut a22, mut a23) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut a30, mut a31, mut a32, mut a33) = (0.0f32, 0.0, 0.0, 0.0);
+            for kk in 0..k {
+                let (x0, x1, x2, x3) = (a[i * k + kk], a[(i + 1) * k + kk], a[(i + 2) * k + kk], a[(i + 3) * k + kk]);
+                let (y0, y1, y2, y3) = (b[j * k + kk], b[(j + 1) * k + kk], b[(j + 2) * k + kk], b[(j + 3) * k + kk]);
+                a00 += x0 * y0;
+                a01 += x0 * y1;
+                a02 += x0 * y2;
+                a03 += x0 * y3;
+                a10 += x1 * y0;
+                a11 += x1 * y1;
+                a12 += x1 * y2;
+                a13 += x1 * y3;
+                a20 += x2 * y0;
+                a21 += x2 * y1;
+                a22 += x2 * y2;
+                a23 += x2 * y3;
+                a30 += x3 * y0;
+                a31 += x3 * y1;
+                a32 += x3 * y2;
+                a33 += x3 * y3;
+            }
+            out[i * n + j] = a00;
+            out[i * n + j + 1] = a01;
+            out[i * n + j + 2] = a02;
+            out[i * n + j + 3] = a03;
+            out[(i + 1) * n + j] = a10;
+            out[(i + 1) * n + j + 1] = a11;
+            out[(i + 1) * n + j + 2] = a12;
+            out[(i + 1) * n + j + 3] = a13;
+            out[(i + 2) * n + j] = a20;
+            out[(i + 2) * n + j + 1] = a21;
+            out[(i + 2) * n + j + 2] = a22;
+            out[(i + 2) * n + j + 3] = a23;
+            out[(i + 3) * n + j] = a30;
+            out[(i + 3) * n + j + 1] = a31;
+            out[(i + 3) * n + j + 2] = a32;
+            out[(i + 3) * n + j + 3] = a33;
+            j += 4;
+        }
+        while j < n {
+            for r in 0..4 {
+                let mut acc = 0.0f32;
+                let a_row = &a[(i + r) * k..(i + r + 1) * k];
+                let b_row = &b[j * k..(j + 1) * k];
+                for kk in 0..k {
+                    acc += a_row[kk] * b_row[kk];
+                }
+                out[(i + r) * n + j] = acc;
+            }
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
         for j in 0..n {
             let mut acc = 0.0f32;
             let a_row = &a[i * k..(i + 1) * k];
@@ -210,6 +208,7 @@ pub fn f32_gemm_nt(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Result
             }
             out[i * n + j] = acc;
         }
+        i += 1;
     }
     Ok(out)
 }
@@ -222,8 +221,7 @@ mod tests {
     use deepinfer_core::rng::Philox;
     use deepinfer_core::Result;
     use deepinfer_fp8::{
-        dequantize_per_token_group, dequantize_weight_per_block, quantize_per_token_group,
-        quantize_weight_per_block,
+        dequantize_per_token_group, dequantize_weight_per_block, quantize_per_token_group, quantize_weight_per_block,
     };
 
     /// Checks `out` against `reference` with a relative tolerance.
@@ -275,13 +273,8 @@ mod tests {
     fn fp8_gemm_nt_matches_dequantized_reference() -> Result<()> {
         // m, n in {8, 16, 130} (130 exercises the ceil(n/128) b-scale path),
         // k a multiple of 128.
-        let cases: [(usize, usize, usize); 5] = [
-            (8, 8, 128),
-            (16, 16, 128),
-            (130, 16, 128),
-            (16, 130, 256),
-            (8, 16, 384),
-        ];
+        let cases: [(usize, usize, usize); 5] =
+            [(8, 8, 128), (16, 16, 128), (130, 16, 128), (16, 130, 256), (8, 16, 384)];
         for &(m, n, k) in &cases {
             let mut rng = Philox::new(0xC0FFEE, (m * 131 + n * 7 + k) as u64);
             let a = random_matrix(&mut rng, m, k, 1.0);
@@ -331,10 +324,7 @@ mod tests {
         let without_c = fp8_gemm_nt(&aq, &asf, &bq, &bsf, m, n, k, None)?;
         for idx in 0..m * n {
             let tol = 1e-3 * (1.0 + with_c[idx].abs());
-            assert!(
-                ((with_c[idx] - without_c[idx]) - c[idx]).abs() <= tol,
-                "C addend wrong at {idx}"
-            );
+            assert!(((with_c[idx] - without_c[idx]) - c[idx]).abs() <= tol, "C addend wrong at {idx}");
         }
         // Wrong c length.
         assert!(fp8_gemm_nt(&aq, &asf, &bq, &bsf, m, n, k, Some(&c[..m * n - 1])).is_err());

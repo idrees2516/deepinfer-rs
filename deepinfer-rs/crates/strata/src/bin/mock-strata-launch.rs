@@ -1,21 +1,8 @@
-//! A mock `strata` CLI for the sidecar tests: the same launch
-//! subcommand, the same flags (`--family`, `--model`, `--plan`,
-//! `--yes`, `--no-tui`, `--port`, `--output json`, `--api-key-env`,
-//! `--status`, `--stop`) and the same machine-mode JSON replies as
-//! the real Terminal (v0.2.28, `terminal/strata_cli/launch/cmd.py`),
-//! with a canned OpenAI-shaped HTTP server standing in for the
-//! engine — no model, no download. It exists so
-//! [`deepinfer_strata::sidecar`] is exercised end-to-end (plan,
-//! spawn, health, chat, stream, status, stop, the failure shapes)
-//! without installing Strata.
+//! A mock `strata` CLI for the sidecar tests: the same launch subcommand, the same flags (`--family`, `--model`, `--plan`, `--yes`, `--no-tui`, `--port`, `--output json`, `--api-key-env`, `--status`, `--stop`) and the same machine-mode JSON replies as the real Terminal (v0.2.28, `terminal/strata_cli/launch/cmd.py`), with a canned OpenAI-shaped HTTP server standing in for the engine — no model, no download. It exists so [`deepinfer_strata::sidecar`] is exercised end-to-end (plan, spawn, health, chat, stream, status, stop, the failure shapes) without installing Strata.
 //!
-//! Mock-only state: serve mode writes a tiny run-config line to the
-//! file `$MOCK_STRATA_STATE` (the mock honors this env var), which
-//! `--status --output json` reads back and `--stop` deletes — the
-//! same lifecycles the real Terminal keeps in its store.
+//! Mock-only state: serve mode writes a tiny run-config line to the file `$MOCK_STRATA_STATE` (the mock honors this env var), which `--status --output json` reads back and `--stop` deletes — the same lifecycles the real Terminal keeps in its store.
 //!
-//! `--family fail` answers the failure shape (`ok: false` with a
-//! code and a message, exit code 2) for the error-path tests.
+//! `--family fail` answers the failure shape (`ok: false` with a code and a message, exit code 2) for the error-path tests.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -101,18 +88,12 @@ fn launch(family: &str, model: &str, plan: bool, port: Option<u16>, api_key_env:
                     ),
                     (
                         "download".into(),
-                        Json::Obj(vec![(
-                            "text".into(),
-                            Json::Str("mock download 12.0 GB".to_string()),
-                        )]),
+                        Json::Obj(vec![("text".into(), Json::Str("mock download 12.0 GB".to_string()))]),
                     ),
                     ("drafting".into(), Json::Str("Drafting: Auto".to_string())),
                 ]),
             ),
-            (
-                "warnings".into(),
-                Json::Arr(vec![Json::Str("this is the mock plan".to_string())]),
-            ),
+            ("warnings".into(), Json::Arr(vec![Json::Str("this is the mock plan".to_string())])),
         ]);
         println!("{}", plan.to_json_string());
         return;
@@ -172,10 +153,7 @@ fn status() {
             }
         }
     }
-    println!(
-        r#"{{"schema_version":1,"ok":true,"running":[{}]}}"#,
-        running.join(",")
-    );
+    println!(r#"{{"schema_version":1,"ok":true,"running":[{}]}}"#, running.join(","));
 }
 
 fn stop() {
@@ -230,9 +208,8 @@ fn serve(mut stream: TcpStream, model: &str) -> std::io::Result<()> {
             )
         }
         ("GET", "/v1/models") => {
-            let payload = format!(
-                r#"{{"object":"list","data":[{{"id":"{model}","object":"model","owned_by":"strata"}}]}}"#
-            );
+            let payload =
+                format!(r#"{{"object":"list","data":[{{"id":"{model}","object":"model","owned_by":"strata"}}]}}"#);
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -240,10 +217,7 @@ fn serve(mut stream: TcpStream, model: &str) -> std::io::Result<()> {
             )
         }
         ("POST", "/v1/chat/completions") if body.contains("\"stream\":true") => {
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-            )?;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?;
             for i in 0..3 {
                 let chunk = format!(
                     r#"{{"id":"chatcmpl-mock","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"content":"mock strata chunk {i} from {model}"}},"finish_reason":null}}]}}"#

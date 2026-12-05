@@ -1,18 +1,6 @@
-//! The portable KV hand-off format: the interop encoding that moves
-//! prefilled KV cache pages between our paged pools and a tessera
-//! decode peer, for heterogeneous prefill/decode (our CUDA prefill,
-//! decode on a tessera Metal/ROCm/CPU backend — see
-//! [`crate::route::Route::HybridPd`]).
+//! The portable KV hand-off format: the interop encoding that moves prefilled KV cache pages between our paged pools and a tessera decode peer, for heterogeneous prefill/decode (our CUDA prefill, decode on a tessera Metal/ROCm/CPU backend — see [`crate::route::Route::HybridPd`]).
 //!
-//! Our `deepinfer-pd` wire already streams pages between *our*
-//! engines ([`KvUnit`] frames over the P/D link); that wire assumes
-//! both sides run the same runtime and its internal row encodings.
-//! This module wraps one page in a **self-describing** frame — every
-//! section carries its geometry, so a peer that never linked our
-//! kernels can still lay the bytes out — and maps the page onto the
-//! tessera kept-row geometry (`tessera-kv`: "pages of kept rows",
-//! per-layer `[Seqs, Context, ..]` kept tensors, our `kv` pool being
-//! the absorbed `latent + rope` rows of width `head_dim`).
+//! Our `deepinfer-pd` wire already streams pages between *our* engines ([`KvUnit`] frames over the P/D link); that wire assumes both sides run the same runtime and its internal row encodings. This module wraps one page in a **self-describing** frame — every section carries its geometry, so a peer that never linked our kernels can still lay the bytes out — and maps the page onto the tessera kept-row geometry (`tessera-kv`: "pages of kept rows", per-layer `[Seqs, Context, ..]` kept tensors, our `kv` pool being the absorbed `latent + rope` rows of width `head_dim`).
 //!
 //! Layout of one frame (little-endian):
 //!
@@ -23,11 +11,7 @@
 //!   final-block flag: ring-snapshots... (cross layers, bytes each)
 //! ```
 //!
-//! The `k_raw`/`k_norm`/`k_u8`/`feat` pools are the DSA indexer
-//! caches; they ride along for native peers, and the tessera-side
-//! descriptor marks them pending (a tessera decode peer today consumes
-//! the `kv` pool of each layer; indexed keys wait on an upstream
-//! description that runs our indexer — see `docs/TESSERA.md`).
+//! The `k_raw`/`k_norm`/`k_u8`/`feat` pools are the DSA indexer caches; they ride along for native peers, and the tessera-side descriptor marks them pending (a tessera decode peer today consumes the `kv` pool of each layer; indexed keys wait on an upstream description that runs our indexer — see `docs/TESSERA.md`).
 
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_pd::geometry::EngineGeometry;
@@ -42,12 +26,10 @@ pub const VERSION: u8 = 1;
 /// Hard cap on one page's tokens (matches the P/D unit cap).
 pub const MAX_PAGE_TOKENS: usize = 1 << 16;
 
-/// Hard cap on the pool sections in one page (`5 * layers` generous
-/// bound, as the P/D unit decoder allows).
+/// Hard cap on the pool sections in one page (`5 * layers` generous bound, as the P/D unit decoder allows).
 pub const MAX_POOLS: usize = 5 * 4096;
 
-/// One pool of a page: the byte width of one token's row, and the
-/// bytes themselves (`tokens * row_bytes` long).
+/// One pool of a page: the byte width of one token's row, and the bytes themselves (`tokens * row_bytes` long).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSection {
     /// Which pool this section carries.
@@ -58,12 +40,10 @@ pub struct PoolSection {
     pub bytes: Vec<u8>,
 }
 
-/// The five per-layer pools of our paged runtime (the P/D geometry
-/// order `{kv, k_raw, k_norm, k_u8, feat}`).
+/// The five per-layer pools of our paged runtime (the P/D geometry order `{kv, k_raw, k_norm, k_u8, feat}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolKind {
-    /// The absorbed MLA cache rows (`latent + rope`, width
-    /// `head_dim`) — the pool a tessera kept-rows peer consumes.
+    /// The absorbed MLA cache rows (`latent + rope`, width `head_dim`) — the pool a tessera kept-rows peer consumes.
     Kv,
     /// DSA indexer raw keys (`k_raw`).
     KRaw,
@@ -94,11 +74,7 @@ impl PoolKind {
             2 => PoolKind::KNorm,
             3 => PoolKind::KU8,
             4 => PoolKind::Feat,
-            _ => {
-                return Err(Error::invalid(format!(
-                    "kv handoff: pool tag {tag} outside 0..=4"
-                )))
-            }
+            _ => return Err(Error::invalid(format!("kv handoff: pool tag {tag} outside 0..=4"))),
         })
     }
 
@@ -117,8 +93,7 @@ impl PoolKind {
 /// One layer's pools of a hand-off page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerHandoff {
-    /// The pools in geometry order; section `i` is pool kind
-    /// `PoolKind` number `i` of the layer.
+    /// The pools in geometry order; section `i` is pool kind `PoolKind` number `i` of the layer.
     pub pools: Vec<PoolSection>,
 }
 
@@ -127,57 +102,41 @@ pub struct LayerHandoff {
 pub struct HandoffPage {
     /// Tokens in the page.
     pub page_tokens: usize,
-    /// The page's token ids (the radix collision guard, as in
-    /// [`KvUnit::PagedBlock::block`]).
+    /// The page's token ids (the radix collision guard, as in [`KvUnit::PagedBlock::block`]).
     pub tokens: Vec<u32>,
     /// Per-layer pools, layer-major.
     pub layers: Vec<LayerHandoff>,
-    /// Cross-layer SWA ring snapshots; `Some` only on a transfer's
-    /// final page (the restore endpoint), as in [`KvUnit`].
+    /// Cross-layer SWA ring snapshots; `Some` only on a transfer's final page (the restore endpoint), as in [`KvUnit`].
     pub rings: Option<Vec<Vec<u8>>>,
 }
 
-/// The tessera-side kept-rows geometry a [`HandoffPage`] maps onto:
-/// what a tessera decode peer must declare to ingest the pages.
+/// The tessera-side kept-rows geometry a [`HandoffPage`] maps onto: what a tessera decode peer must declare to ingest the pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TesseraKeptDescriptor {
     /// Self-attention layers with kept rows.
     pub layers: usize,
     /// Rows per page (the kept page length).
     pub rows_per_page: usize,
-    /// The kept row width **in elements**: the absorbed
-    /// `latent + rope` width (our `head_dim`).
+    /// The kept row width **in elements**: the absorbed `latent + rope` width (our `head_dim`).
     pub row_width: usize,
-    /// The kept row width in bytes — the element packing of the row
-    /// (1024 for bf16; the V4.1 FlashMLA packed rows: 528 FP8, 288
-    /// FP4; see `deepinfer_mla::CacheFormat`).
+    /// The kept row width in bytes — the element packing of the row (1024 for bf16; the V4.1 FlashMLA packed rows: 528 FP8, 288 FP4; see `deepinfer_mla::CacheFormat`).
     pub row_bytes: usize,
-    /// How many of the five pools a native peer consumes and a
-    /// tessera peer leaves pending (the DSA indexer caches).
+    /// How many of the five pools a native peer consumes and a tessera peer leaves pending (the DSA indexer caches).
     pub pending_pools: Vec<&'static str>,
 }
 
 impl TesseraKeptDescriptor {
-    /// The descriptor as JSON (one object; consumed by the tessera
-    /// side's page ingestion plan).
+    /// The descriptor as JSON (one object; consumed by the tessera side's page ingestion plan).
     pub fn to_json(&self) -> deepinfer_core::json::Json {
         use deepinfer_core::json::Json;
         Json::Obj(vec![
             ("layers".to_string(), Json::U64(self.layers as u64)),
-            (
-                "rows_per_page".to_string(),
-                Json::U64(self.rows_per_page as u64),
-            ),
+            ("rows_per_page".to_string(), Json::U64(self.rows_per_page as u64)),
             ("row_width".to_string(), Json::U64(self.row_width as u64)),
             ("row_bytes".to_string(), Json::U64(self.row_bytes as u64)),
             (
                 "pending_pools".to_string(),
-                Json::Arr(
-                    self.pending_pools
-                        .iter()
-                        .map(|p| Json::Str((*p).to_string()))
-                        .collect(),
-                ),
+                Json::Arr(self.pending_pools.iter().map(|p| Json::Str((*p).to_string())).collect()),
             ),
         ])
     }
@@ -190,60 +149,37 @@ fn write_usize(out: &mut Vec<u8>, v: usize) {
 fn read_usize(cur: &mut std::io::Cursor<&[u8]>) -> Result<usize> {
     use std::io::Read;
     let mut buf = [0u8; 8];
-    cur.read_exact(&mut buf)
-        .map_err(|e| Error::invalid(format!("kv handoff: truncated usize: {e}")))?;
-    usize::try_from(u64::from_le_bytes(buf))
-        .map_err(|e| Error::invalid(format!("kv handoff: usize overflows: {e}")))
+    cur.read_exact(&mut buf).map_err(|e| Error::invalid(format!("kv handoff: truncated usize: {e}")))?;
+    usize::try_from(u64::from_le_bytes(buf)).map_err(|e| Error::invalid(format!("kv handoff: usize overflows: {e}")))
 }
 
 fn read_exact_vec(cur: &mut std::io::Cursor<&[u8]>, len: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut buf = vec![0u8; len];
-    cur.read_exact(&mut buf)
-        .map_err(|e| Error::invalid(format!("kv handoff: truncated bytes: {e}")))?;
+    cur.read_exact(&mut buf).map_err(|e| Error::invalid(format!("kv handoff: truncated bytes: {e}")))?;
     Ok(buf)
 }
 
 impl HandoffPage {
-    /// Wraps one [`KvUnit::PagedBlock`] (already validated against
-    /// `geom` by the P/D decoder) in the self-describing frame.
+    /// Wraps one [`KvUnit::PagedBlock`] (already validated against `geom` by the P/D decoder) in the self-describing frame.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the unit is not a paged block
-    /// or its sections disagree with the geometry.
+    /// [`Error::InvalidArgument`] when the unit is not a paged block or its sections disagree with the geometry.
     pub fn from_kv_unit(unit: &KvUnit, geom: &EngineGeometry) -> Result<HandoffPage> {
         let (page_tokens, layers, row_bytes) = match geom {
-            EngineGeometry::Paged {
-                page_tokens,
-                layers,
-                row_bytes,
-                ..
-            } => (*page_tokens, *layers, row_bytes.as_slice()),
+            EngineGeometry::Paged { page_tokens, layers, row_bytes, .. } => {
+                (*page_tokens, *layers, row_bytes.as_slice())
+            }
             EngineGeometry::Snapshot { .. } => {
-                return Err(Error::invalid(
-                    "kv handoff: snapshot engines have no pages to wrap",
-                ))
+                return Err(Error::invalid("kv handoff: snapshot engines have no pages to wrap"))
             }
         };
         let (tokens, pools, rings) = match unit {
-            KvUnit::PagedBlock {
-                block,
-                k_sf,
-                pools,
-                rings,
-            } => {
-                ensure!(
-                    k_sf.is_empty(),
-                    InvalidArgument,
-                    "kv handoff: scale bytes must ride inside the pool sections"
-                );
+            KvUnit::PagedBlock { block, k_sf, pools, rings } => {
+                ensure!(k_sf.is_empty(), InvalidArgument, "kv handoff: scale bytes must ride inside the pool sections");
                 (block, pools, rings)
             }
-            KvUnit::Snapshot { .. } => {
-                return Err(Error::invalid(
-                    "kv handoff: snapshot units have no pages to wrap",
-                ))
-            }
+            KvUnit::Snapshot { .. } => return Err(Error::invalid("kv handoff: snapshot units have no pages to wrap")),
         };
         ensure!(
             pools.len() == 5 * layers,
@@ -262,9 +198,9 @@ impl HandoffPage {
         for (l, chunk) in pools.chunks(5).enumerate() {
             let mut pools = Vec::with_capacity(5);
             for (i, bytes) in chunk.iter().enumerate() {
-                let row = row_bytes.get(5 * l + i).ok_or_else(|| {
-                    Error::invalid(format!("kv handoff: geometry lacks pool {l}.{i}"))
-                })?;
+                let row = row_bytes
+                    .get(5 * l + i)
+                    .ok_or_else(|| Error::invalid(format!("kv handoff: geometry lacks pool {l}.{i}")))?;
                 ensure!(
                     bytes.len() == page_tokens * row,
                     InvalidArgument,
@@ -272,39 +208,24 @@ impl HandoffPage {
                     PoolKind::from_tag(i as u8)?.as_str(),
                     bytes.len()
                 );
-                pools.push(PoolSection {
-                    kind: PoolKind::from_tag(i as u8)?,
-                    row_bytes: *row,
-                    bytes: bytes.clone(),
-                });
+                pools.push(PoolSection { kind: PoolKind::from_tag(i as u8)?, row_bytes: *row, bytes: bytes.clone() });
             }
             layer_sections.push(LayerHandoff { pools });
         }
-        Ok(HandoffPage {
-            page_tokens,
-            tokens: tokens.clone(),
-            layers: layer_sections,
-            rings: rings.clone(),
-        })
+        Ok(HandoffPage { page_tokens, tokens: tokens.clone(), layers: layer_sections, rings: rings.clone() })
     }
 
-    /// Unwraps back to a native [`KvUnit`] (validated against
-    /// `geom` exactly as the P/D decoder would).
+    /// Unwraps back to a native [`KvUnit`] (validated against `geom` exactly as the P/D decoder would).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] on any geometry disagreement.
     pub fn to_kv_unit(&self, geom: &EngineGeometry) -> Result<KvUnit> {
         let (page_tokens, layers, row_bytes) = match geom {
-            EngineGeometry::Paged {
-                page_tokens,
-                layers,
-                row_bytes,
-                ..
-            } => (*page_tokens, *layers, row_bytes.as_slice()),
+            EngineGeometry::Paged { page_tokens, layers, row_bytes, .. } => {
+                (*page_tokens, *layers, row_bytes.as_slice())
+            }
             EngineGeometry::Snapshot { .. } => {
-                return Err(Error::invalid(
-                    "kv handoff: snapshot engines cannot take pages",
-                ))
+                return Err(Error::invalid("kv handoff: snapshot engines cannot take pages"))
             }
         };
         ensure!(
@@ -335,9 +256,9 @@ impl HandoffPage {
                     pool.kind.as_str(),
                     PoolKind::from_tag(i as u8)?.as_str()
                 );
-                let row = row_bytes.get(5 * l + i).ok_or_else(|| {
-                    Error::invalid(format!("kv handoff: geometry lacks pool {l}.{i}"))
-                })?;
+                let row = row_bytes
+                    .get(5 * l + i)
+                    .ok_or_else(|| Error::invalid(format!("kv handoff: geometry lacks pool {l}.{i}")))?;
                 ensure!(
                     pool.row_bytes == *row && pool.bytes.len() == page_tokens * row,
                     InvalidArgument,
@@ -348,23 +269,13 @@ impl HandoffPage {
                 pools.push(pool.bytes.clone());
             }
         }
-        Ok(KvUnit::PagedBlock {
-            block: self.tokens.clone(),
-            k_sf: Vec::new(),
-            pools,
-            rings: self.rings.clone(),
-        })
+        Ok(KvUnit::PagedBlock { block: self.tokens.clone(), k_sf: Vec::new(), pools, rings: self.rings.clone() })
     }
 
-    /// The tessera-side kept-rows descriptor (see the module docs):
-    /// the `kv` pool of each layer is the kept row source. `head_dim`
-    /// is the absorbed per-head row width in elements (the model's
-    /// `head_dim`, which the byte width alone cannot reveal: the V4.1
-    /// packed rows carry scale bytes inside the row).
+    /// The tessera-side kept-rows descriptor (see the module docs): the `kv` pool of each layer is the kept row source. `head_dim` is the absorbed per-head row width in elements (the model's `head_dim`, which the byte width alone cannot reveal: the V4.1 packed rows carry scale bytes inside the row).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the pages carry no `kv` pools
-    /// (nothing to map).
+    /// [`Error::InvalidArgument`] when the pages carry no `kv` pools (nothing to map).
     pub fn kept_descriptor(&self, head_dim: usize) -> Result<TesseraKeptDescriptor> {
         let Some(first) = self.layers.first() else {
             return Err(Error::invalid("kv handoff: no layers to describe"));
@@ -374,11 +285,7 @@ impl HandoffPage {
             .iter()
             .find(|p| p.kind == PoolKind::Kv)
             .ok_or_else(|| Error::invalid("kv handoff: layer 0 carries no kv pool"))?;
-        ensure!(
-            head_dim > 0,
-            InvalidArgument,
-            "kv handoff: head_dim is zero"
-        );
+        ensure!(head_dim > 0, InvalidArgument, "kv handoff: head_dim is zero");
         Ok(TesseraKeptDescriptor {
             layers: self.layers.len(),
             rows_per_page: self.page_tokens,
@@ -425,34 +332,22 @@ impl HandoffPage {
     /// Parses the portable frame.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on bad magic/version, truncated
-    /// frames, or a frame past the caps.
+    /// [`Error::InvalidArgument`] on bad magic/version, truncated frames, or a frame past the caps.
     pub fn decode(buf: &[u8]) -> Result<HandoffPage> {
         let mut cur = std::io::Cursor::new(buf);
         let mut magic = [0u8; 4];
         {
             use std::io::Read;
-            cur.read_exact(&mut magic)
-                .map_err(|e| Error::invalid(format!("kv handoff: no magic: {e}")))?;
+            cur.read_exact(&mut magic).map_err(|e| Error::invalid(format!("kv handoff: no magic: {e}")))?;
         }
-        ensure!(
-            magic == MAGIC,
-            InvalidArgument,
-            "kv handoff: bad magic {:?}",
-            String::from_utf8_lossy(&magic)
-        );
+        ensure!(magic == MAGIC, InvalidArgument, "kv handoff: bad magic {:?}", String::from_utf8_lossy(&magic));
         let version = {
             use std::io::Read;
             let mut v = [0u8; 1];
-            cur.read_exact(&mut v)
-                .map_err(|e| Error::invalid(format!("kv handoff: no version: {e}")))?;
+            cur.read_exact(&mut v).map_err(|e| Error::invalid(format!("kv handoff: no version: {e}")))?;
             v[0]
         };
-        ensure!(
-            version == VERSION,
-            InvalidArgument,
-            "kv handoff: version {version}, this build reads {VERSION}"
-        );
+        ensure!(version == VERSION, InvalidArgument, "kv handoff: version {version}, this build reads {VERSION}");
         let page_tokens = read_usize(&mut cur)?;
         ensure!(
             page_tokens > 0 && page_tokens <= MAX_PAGE_TOKENS,
@@ -470,8 +365,7 @@ impl HandoffPage {
             let mut b = [0u8; 4];
             {
                 use std::io::Read;
-                cur.read_exact(&mut b)
-                    .map_err(|e| Error::invalid(format!("kv handoff: token ids: {e}")))?;
+                cur.read_exact(&mut b).map_err(|e| Error::invalid(format!("kv handoff: token ids: {e}")))?;
             }
             tokens.push(u32::from_le_bytes(b));
         }
@@ -486,23 +380,14 @@ impl HandoffPage {
         for _ in 0..n_layers {
             let n_pools = read_usize(&mut cur)?;
             seen += n_pools;
-            ensure!(
-                seen <= MAX_POOLS,
-                InvalidArgument,
-                "kv handoff: pool count past the cap"
-            );
-            ensure!(
-                n_pools == 5,
-                InvalidArgument,
-                "kv handoff: {n_pools} pools in a layer (want 5)"
-            );
+            ensure!(seen <= MAX_POOLS, InvalidArgument, "kv handoff: pool count past the cap");
+            ensure!(n_pools == 5, InvalidArgument, "kv handoff: {n_pools} pools in a layer (want 5)");
             let mut pools = Vec::with_capacity(n_pools);
             for _ in 0..n_pools {
                 let tag = {
                     use std::io::Read;
                     let mut b = [0u8; 1];
-                    cur.read_exact(&mut b)
-                        .map_err(|e| Error::invalid(format!("kv handoff: pool tag: {e}")))?;
+                    cur.read_exact(&mut b).map_err(|e| Error::invalid(format!("kv handoff: pool tag: {e}")))?;
                     b[0]
                 };
                 let kind = PoolKind::from_tag(tag)?;
@@ -515,19 +400,14 @@ impl HandoffPage {
                     len
                 );
                 let bytes = read_exact_vec(&mut cur, len)?;
-                pools.push(PoolSection {
-                    kind,
-                    row_bytes,
-                    bytes,
-                });
+                pools.push(PoolSection { kind, row_bytes, bytes });
             }
             layers.push(LayerHandoff { pools });
         }
         let ring_flag = {
             use std::io::Read;
             let mut b = [0u8; 1];
-            cur.read_exact(&mut b)
-                .map_err(|e| Error::invalid(format!("kv handoff: ring flag: {e}")))?;
+            cur.read_exact(&mut b).map_err(|e| Error::invalid(format!("kv handoff: ring flag: {e}")))?;
             b[0]
         };
         let rings = match ring_flag {
@@ -541,11 +421,7 @@ impl HandoffPage {
                 }
                 Some(rings)
             }
-            other => {
-                return Err(Error::invalid(format!(
-                    "kv handoff: ring flag {other} outside 0..=1"
-                )))
-            }
+            other => return Err(Error::invalid(format!("kv handoff: ring flag {other} outside 0..=1"))),
         };
         ensure!(
             cur.position() as usize == buf.len(),
@@ -553,12 +429,7 @@ impl HandoffPage {
             "kv handoff: {} trailing bytes",
             buf.len() - cur.position() as usize
         );
-        Ok(HandoffPage {
-            page_tokens,
-            tokens,
-            layers,
-            rings,
-        })
+        Ok(HandoffPage { page_tokens, tokens, layers, rings })
     }
 }
 
@@ -566,9 +437,7 @@ impl HandoffPage {
 mod tests {
     use super::*;
 
-    /// A two-layer, 16-token-page geometry with a 512-element kv pool
-    /// (1024B bf16 rows), 448-wide k_raw/k_norm/k_u8 and 448B feat
-    /// rows (representative DSA widths at head_dim 512).
+    /// A two-layer, 16-token-page geometry with a 512-element kv pool (1024B bf16 rows), 448-wide k_raw/k_norm/k_u8 and 448B feat rows (representative DSA widths at head_dim 512).
     fn geom() -> EngineGeometry {
         EngineGeometry::Paged {
             page_tokens: 16,
@@ -685,10 +554,7 @@ mod tests {
         }
         assert!(HandoffPage::from_kv_unit(&short, &geom()).is_err());
         // Snapshots have no pages.
-        let snap = KvUnit::Snapshot {
-            len: 4,
-            bytes: vec![0; 8],
-        };
+        let snap = KvUnit::Snapshot { len: 4, bytes: vec![0; 8] };
         assert!(HandoffPage::from_kv_unit(&snap, &geom()).is_err());
         assert!(HandoffPage::from_kv_unit(
             &unit(),

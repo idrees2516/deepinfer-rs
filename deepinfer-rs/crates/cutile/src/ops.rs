@@ -1,10 +1,6 @@
 //! Safe high-level host orchestration over the cuTile kernels.
 //!
-//! Every public function re-validates shapes, strides and divisibility
-//! preconditions before launching the unchecked kernels, mirroring the
-//! validate-then-compute structure of the CPU crates. Tensors are
-//! `Arc`-shared so weights upload once and feed many launches; all work is
-//! issued on the context's stream in call order.
+//! Every public function re-validates shapes, strides and divisibility preconditions before launching the unchecked kernels, mirroring the validate-then-compute structure of the CPU crates. Tensors are `Arc`-shared so weights upload once and feed many launches; all work is issued on the context's stream in call order.
 
 use std::sync::Arc;
 
@@ -28,15 +24,13 @@ pub struct GpuCtx {
 }
 
 impl GpuCtx {
-    /// Opens device `ordinal`. Fails without a CUDA device (GPU-less
-    /// sandboxes) or when the device is below sm_80.
+    /// Opens device `ordinal`. Fails without a CUDA device (GPU-less sandboxes) or when the device is below sm_80.
     pub fn new(ordinal: usize) -> Result<Self, Error> {
         let device = Device::new(ordinal)?;
         let stream = device.new_stream()?;
         let name = device.name()?;
-        let cc = crate::arch::cc_from_device_name(&name).ok_or_else(|| {
-            cutile::error::kernel_launch_error(&format!("unknown GPU architecture for {name}"))
-        })?;
+        let cc = crate::arch::cc_from_device_name(&name)
+            .ok_or_else(|| cutile::error::kernel_launch_error(&format!("unknown GPU architecture for {name}")))?;
         if !cc.is_supported_nvidia() {
             return Err(cutile::error::kernel_launch_error(&format!(
                 "{name} ({cc}) is below sm_80; cuTile requires Ampere or newer"
@@ -50,8 +44,7 @@ impl GpuCtx {
         self.cc
     }
 
-    /// Whether FP8 block-scaled MMA (`mmaf_scaled`) is available (sm_100+);
-    /// GB200/GB300 always qualify.
+    /// Whether FP8 block-scaled MMA (`mmaf_scaled`) is available (sm_100+); GB200/GB300 always qualify.
     pub fn has_fp8_mma(&self) -> bool {
         self.cc.has_block_scaled_mma() || crate::arch::force_bf16_fallback()
     }
@@ -63,11 +56,7 @@ impl GpuCtx {
 }
 
 /// Uploads F32 data as a BF16 tensor (host RNE conversion).
-pub fn upload_bf16(
-    ctx: &GpuCtx,
-    data: &[f32],
-    shape: &[usize],
-) -> Result<Arc<Tensor<bf16>>, Error> {
+pub fn upload_bf16(ctx: &GpuCtx, data: &[f32], shape: &[usize]) -> Result<Arc<Tensor<bf16>>, Error> {
     let expect: usize = shape.iter().product();
     if data.len() != expect {
         return Err(cutile::error::kernel_launch_error(&format!(
@@ -76,9 +65,7 @@ pub fn upload_bf16(
         )));
     }
     let host: Vec<bf16> = data.iter().map(|&v| bf16::from_f32(v)).collect();
-    let t: Tensor<bf16> = api::copy_host_vec_to_device(&Arc::new(host))
-        .reshape(shape)
-        .sync_on(ctx.stream())?;
+    let t: Tensor<bf16> = api::copy_host_vec_to_device(&Arc::new(host)).reshape(shape).sync_on(ctx.stream())?;
     Ok(Arc::new(t))
 }
 
@@ -91,9 +78,7 @@ pub fn upload_f32(ctx: &GpuCtx, data: &[f32], shape: &[usize]) -> Result<Arc<Ten
             data.len()
         )));
     }
-    let t: Tensor<f32> = api::copy_host_vec_to_device(&Arc::new(data.to_vec()))
-        .reshape(shape)
-        .sync_on(ctx.stream())?;
+    let t: Tensor<f32> = api::copy_host_vec_to_device(&Arc::new(data.to_vec())).reshape(shape).sync_on(ctx.stream())?;
     Ok(Arc::new(t))
 }
 
@@ -106,9 +91,7 @@ pub fn upload_i32(ctx: &GpuCtx, data: &[i32], shape: &[usize]) -> Result<Arc<Ten
             data.len()
         )));
     }
-    let t: Tensor<i32> = api::copy_host_vec_to_device(&Arc::new(data.to_vec()))
-        .reshape(shape)
-        .sync_on(ctx.stream())?;
+    let t: Tensor<i32> = api::copy_host_vec_to_device(&Arc::new(data.to_vec())).reshape(shape).sync_on(ctx.stream())?;
     Ok(Arc::new(t))
 }
 
@@ -132,14 +115,10 @@ pub fn rms_norm(
     eps: f32,
 ) -> Result<Tensor<bf16>, Error> {
     if x.shape() != [rows as i32, n as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "rms_norm: x shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("rms_norm: x shape mismatch"));
     }
     if w.shape() != [n as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "rms_norm: weight shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("rms_norm: weight shape mismatch"));
     }
     const BLOCK: i32 = 512;
     let n_i = n as i32;
@@ -165,23 +144,18 @@ pub fn add_rms_norm(
     eps: f32,
 ) -> Result<(Tensor<bf16>, Tensor<bf16>), Error> {
     if residual.shape() != [rows as i32, n as i32] || x.shape() != [rows as i32, n as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "add_rms_norm: shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("add_rms_norm: shape mismatch"));
     }
     if w.shape() != [n as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "add_rms_norm: weight shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("add_rms_norm: weight shape mismatch"));
     }
     const BLOCK: i32 = 512;
     let out = api::zeros::<bf16>(&[rows, n]).partition([1, n]);
     let res_out = api::zeros::<bf16>(&[rows, n]).partition([1, n]);
-    let (_r, _x, _w, out, res_out, _eps) = unsafe {
-        kernels::add_rms_norm_bf16(residual.clone(), x.clone(), w.clone(), out, res_out, eps)
-    }
-    .generics(vec![n.to_string(), BLOCK.to_string()])
-    .sync_on(ctx.stream())?;
+    let (_r, _x, _w, out, res_out, _eps) =
+        unsafe { kernels::add_rms_norm_bf16(residual.clone(), x.clone(), w.clone(), out, res_out, eps) }
+            .generics(vec![n.to_string(), BLOCK.to_string()])
+            .sync_on(ctx.stream())?;
     Ok((out.unpartition(), res_out.unpartition()))
 }
 
@@ -195,9 +169,7 @@ pub fn bf16_gemm_nt(
     k: usize,
 ) -> Result<Tensor<bf16>, Error> {
     if a.shape() != [m as i32, k as i32] || b.shape() != [n as i32, k as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "bf16_gemm_nt: shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("bf16_gemm_nt: shape mismatch"));
     }
     const BM: i32 = 64;
     const BN: i32 = 64;
@@ -209,9 +181,7 @@ pub fn bf16_gemm_nt(
     Ok(d.unpartition())
 }
 
-/// FP8 block-scaled GEMM `D = A @ B^T` with UE8M0 scales at 32-lane
-/// granularity (per-128 DeepSeek recipe pre-replicated by
-/// [`crate::pack`]). Requires sm_100+ unless the BF16 fallback is forced.
+/// FP8 block-scaled GEMM `D = A @ B^T` with UE8M0 scales at 32-lane granularity (per-128 DeepSeek recipe pre-replicated by [`crate::pack`]). Requires sm_100+ unless the BF16 fallback is forced.
 pub fn fp8_scaled_gemm_nt(
     ctx: &GpuCtx,
     a: &Arc<Tensor<cutile::cuda_core::f8e4m3fn>>,
@@ -230,72 +200,46 @@ pub fn fp8_scaled_gemm_nt(
         )));
     }
     if k % 128 != 0 {
-        return Err(cutile::error::kernel_launch_error(&format!(
-            "K={k} must be a multiple of 128"
-        )));
+        return Err(cutile::error::kernel_launch_error(&format!("K={k} must be a multiple of 128")));
     }
     if a.shape() != [m as i32, k as i32]
         || b.shape() != [n as i32, k as i32]
         || a_scales.shape() != [m as i32, (k / 32) as i32]
         || b_scales.shape() != [n as i32, (k / 32) as i32]
     {
-        return Err(cutile::error::kernel_launch_error(
-            "fp8_scaled_gemm_nt: shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("fp8_scaled_gemm_nt: shape mismatch"));
     }
     const BM: i32 = 64;
     const BN: i32 = 128;
     const BK: i32 = 64;
     const BKS: i32 = 2;
     let d = api::zeros::<bf16>(&[m, n]).partition([BM as usize, BN as usize]);
-    let (d, ..) = unsafe {
-        kernels::fp8_scaled_gemm_nt(d, a.clone(), b.clone(), a_scales.clone(), b_scales.clone())
-    }
-    .generics(vec![
-        BM.to_string(),
-        BN.to_string(),
-        BK.to_string(),
-        BKS.to_string(),
-    ])
-    .sync_on(ctx.stream())?;
+    let (d, ..) = unsafe { kernels::fp8_scaled_gemm_nt(d, a.clone(), b.clone(), a_scales.clone(), b_scales.clone()) }
+        .generics(vec![BM.to_string(), BN.to_string(), BK.to_string(), BKS.to_string()])
+        .sync_on(ctx.stream())?;
     Ok(d.unpartition())
 }
 
-/// Quantizes `[rows, k]` BF16 activations to E4M3 + replicated UE8M0
-/// scales (feeds [`fp8_scaled_gemm_nt`]).
+/// Quantizes `[rows, k]` BF16 activations to E4M3 + replicated UE8M0 scales (feeds [`fp8_scaled_gemm_nt`]).
 pub fn quant_fp8_block128(
     ctx: &GpuCtx,
     x: &Arc<Tensor<bf16>>,
     rows: usize,
     k: usize,
-) -> Result<
-    (
-        Tensor<cutile::cuda_core::f8e4m3fn>,
-        Tensor<cutile::cuda_core::f8e8m0fnu>,
-    ),
-    Error,
-> {
+) -> Result<(Tensor<cutile::cuda_core::f8e4m3fn>, Tensor<cutile::cuda_core::f8e8m0fnu>), Error> {
     if k % 128 != 0 {
-        return Err(cutile::error::kernel_launch_error(&format!(
-            "K={k} must be a multiple of 128"
-        )));
+        return Err(cutile::error::kernel_launch_error(&format!("K={k} must be a multiple of 128")));
     }
     if x.shape() != [rows as i32, k as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "quant_fp8_block128: shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("quant_fp8_block128: shape mismatch"));
     }
     let q = api::zeros::<cutile::cuda_core::f8e4m3fn>(&[rows, k]).partition([1, 128]);
     let s = api::zeros::<cutile::cuda_core::f8e8m0fnu>(&[rows, k / 32]).partition([1, 4]);
-    let (q, s, ..) =
-        unsafe { kernels::quant_fp8_block128(q, s, x.clone()) }.sync_on(ctx.stream())?;
+    let (q, s, ..) = unsafe { kernels::quant_fp8_block128(q, s, x.clone()) }.sync_on(ctx.stream())?;
     Ok((q.unpartition(), s.unpartition()))
 }
 
-/// MLA decode over a gathered KV window (BF16 cache): split-KV + merge.
-/// `indices: [b, topk]` physical row ids (`-1` invalid). Returns
-/// `(out [b, n_heads, 576], lse [b, n_heads])` with natural-log LSE and
-/// the sink epilogue applied.
+/// MLA decode over a gathered KV window (BF16 cache): split-KV + merge. `indices: [b, topk]` physical row ids (`-1` invalid). Returns `(out [b, n_heads, 576], lse [b, n_heads])` with natural-log LSE and the sink epilogue applied.
 #[allow(clippy::too_many_arguments)]
 pub fn mla_decode_bf16(
     ctx: &GpuCtx,
@@ -318,21 +262,22 @@ pub fn mla_decode_bf16(
     let ns = num_splits as i32;
     let rows = b * ngroups;
     if q_nope.shape() != [rows as i32, GROUP, DNOPE] || q_pe.shape() != [rows as i32, GROUP, DPE] {
-        return Err(cutile::error::kernel_launch_error(
-            "mla_decode_bf16: q shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("mla_decode_bf16: q shape mismatch"));
     }
     if indices.shape() != [b as i32, topk as i32] {
-        return Err(cutile::error::kernel_launch_error(
-            "mla_decode_bf16: indices shape mismatch",
-        ));
+        return Err(cutile::error::kernel_launch_error("mla_decode_bf16: indices shape mismatch"));
     }
-    let att_n = api::zeros::<bf16>(&[rows, (num_splits * GROUP as usize), DNOPE as usize])
-        .partition([1, GROUP as usize, DNOPE as usize]);
-    let att_p = api::zeros::<bf16>(&[rows, (num_splits * GROUP as usize), DPE as usize])
-        .partition([1, GROUP as usize, DPE as usize]);
-    let lse_p =
-        api::zeros::<f32>(&[rows, num_splits * GROUP as usize]).partition([1, GROUP as usize]);
+    let att_n = api::zeros::<bf16>(&[rows, (num_splits * GROUP as usize), DNOPE as usize]).partition([
+        1,
+        GROUP as usize,
+        DNOPE as usize,
+    ]);
+    let att_p = api::zeros::<bf16>(&[rows, (num_splits * GROUP as usize), DPE as usize]).partition([
+        1,
+        GROUP as usize,
+        DPE as usize,
+    ]);
+    let lse_p = api::zeros::<f32>(&[rows, num_splits * GROUP as usize]).partition([1, GROUP as usize]);
     let (att_n, att_p, lse_p, ..) = unsafe {
         kernels::mla_decode_splitkv_bf16(
             att_n,
@@ -348,13 +293,7 @@ pub fn mla_decode_bf16(
             sm_scale,
         )
     }
-    .generics(vec![
-        GROUP.to_string(),
-        BN.to_string(),
-        DNOPE.to_string(),
-        DPE.to_string(),
-        ns.to_string(),
-    ])
+    .generics(vec![GROUP.to_string(), BN.to_string(), DNOPE.to_string(), DPE.to_string(), ns.to_string()])
     .sync_on(ctx.stream())?;
 
     let att_n = Arc::new(att_n.unpartition());
@@ -382,15 +321,10 @@ fn merge_splits(
     let ns = num_splits as i32;
     let rows = b * ngroups;
     let has_sink = sinks.is_some() as i32;
-    let sink_t: Arc<Tensor<f32>> = sinks
-        .cloned()
-        .unwrap_or_else(|| Arc::new(api::zeros::<f32>(&[1]).sync_on(ctx.stream()).unwrap()));
+    let sink_t: Arc<Tensor<f32>> =
+        sinks.cloned().unwrap_or_else(|| Arc::new(api::zeros::<f32>(&[1]).sync_on(ctx.stream()).unwrap()));
 
-    let out = api::zeros::<bf16>(&[rows, GROUP as usize, D as usize]).partition([
-        1,
-        GROUP as usize,
-        D as usize,
-    ]);
+    let out = api::zeros::<bf16>(&[rows, GROUP as usize, D as usize]).partition([1, GROUP as usize, D as usize]);
     let lse = api::zeros::<f32>(&[rows, GROUP as usize]).partition([1, GROUP as usize]);
     let (out, lse, ..) = unsafe {
         kernels::mla_split_merge(
@@ -418,11 +352,7 @@ fn merge_splits(
 }
 
 /// Greedy argmax over `[vocab]` BF16 logits (ties → lowest index).
-pub fn argmax_bf16(
-    ctx: &GpuCtx,
-    logits: &Arc<Tensor<bf16>>,
-    len: usize,
-) -> Result<(f32, i32), Error> {
+pub fn argmax_bf16(ctx: &GpuCtx, logits: &Arc<Tensor<bf16>>, len: usize) -> Result<(f32, i32), Error> {
     const BLOCK: i32 = 1024;
     let nb = (len + BLOCK as usize - 1) / BLOCK as usize;
     let block_max = api::zeros::<f32>(&[nb]).partition([1]);
@@ -436,11 +366,10 @@ pub fn argmax_bf16(
 
     let out_max = api::zeros::<f32>(&[1]).partition([1]);
     let out_idx = api::zeros::<i32>(&[1]).partition([1]);
-    let (out_max, out_idx, ..) =
-        unsafe { kernels::argmax_final(out_max, out_idx, block_max, block_idx) }
-            .generics(vec![nb.to_string()])
-            .grid((1, 1, 1))
-            .sync_on(ctx.stream())?;
+    let (out_max, out_idx, ..) = unsafe { kernels::argmax_final(out_max, out_idx, block_max, block_idx) }
+        .generics(vec![nb.to_string()])
+        .grid((1, 1, 1))
+        .sync_on(ctx.stream())?;
     let m: Vec<f32> = out_max.unpartition().to_host_vec().sync_on(ctx.stream())?;
     let i: Vec<i32> = out_idx.unpartition().to_host_vec().sync_on(ctx.stream())?;
     Ok((m[0], i[0]))

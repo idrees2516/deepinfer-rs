@@ -1,14 +1,6 @@
 //! MSA2 weight storage and deterministic random initialization.
 //!
-//! The layouts mirror the M4 checkpoint tensors (§2.1): the Main-Branch
-//! query projection into `H_q · d_h`, the shared-KV projection producing
-//! the per-token `c_j ∈ R^{d_h}` vector (the single underlying tensor
-//! keys and values read from), the output projection from the
-//! concatenated `H_q · (d_h - d_R)` head outputs, the Index-Branch
-//! projections `W^{IQ}` (`H_I · d_I`) and `W^{IK}` (`d_I`, one key
-//! head), the learned per-layer compression query `q̂ ∈ R^{d_I}`
-//! (Eq. 4), and the per-layer attention-input RMSNorm gains that the
-//! lookahead feeder applies (Eq. 6).
+//! The layouts mirror the M4 checkpoint tensors (§2.1): the Main-Branch query projection into `H_q · d_h`, the shared-KV projection producing the per-token `c_j ∈ R^{d_h}` vector (the single underlying tensor keys and values read from), the output projection from the concatenated `H_q · (d_h - d_R)` head outputs, the Index-Branch projections `W^{IQ}` (`H_I · d_I`) and `W^{IK}` (`d_I`, one key head), the learned per-layer compression query `q̂ ∈ R^{d_I}` (Eq. 4), and the per-layer attention-input RMSNorm gains that the lookahead feeder applies (Eq. 6).
 
 use crate::config::Msa2Config;
 use deepinfer_core::rng::Philox;
@@ -18,39 +10,26 @@ use deepinfer_core::rng::Philox;
 pub struct Msa2Weights {
     /// Main-Branch query projection `[H_q·d_h, hidden]`.
     pub wq: Vec<f32>,
-    /// Shared-KV projection `[H_kv·d_h, hidden]` — produces the
-    /// per-token `c_j` vector (keys read the rotary part rotated,
-    /// values the rotary-free tail of the SAME rows).
+    /// Shared-KV projection `[H_kv·d_h, hidden]` — produces the per-token `c_j` vector (keys read the rotary part rotated, values the rotary-free tail of the SAME rows).
     pub wk_shared: Vec<f32>,
     /// Output projection `[hidden, H_q·(d_h - d_R)]`.
     pub wo: Vec<f32>,
     /// Index-Branch query projection `[H_I·d_I, hidden]` (Eq. 3).
     pub w_iq: Vec<f32>,
-    /// Index-Branch key projection `[d_I, hidden]` (Eq. 3, single key
-    /// head).
+    /// Index-Branch key projection `[d_I, hidden]` (Eq. 3, single key head).
     pub w_ik: Vec<f32>,
     /// Learned compression query `q̂ [d_I]` (Eq. 4).
     pub qhat: Vec<f32>,
-    /// Per-layer attention-input RMSNorm gains `[hidden]` applied by
-    /// the lookahead feeder (Eq. 6, `RMSNorm_n`).
+    /// Per-layer attention-input RMSNorm gains `[hidden]` applied by the lookahead feeder (Eq. 6, `RMSNorm_n`).
     pub attn_norm_w: Vec<f32>,
 }
 
 impl Msa2Weights {
     /// Deterministic random initialization from `rng`.
     ///
-    /// Each projection is filled with uniform values in `[-b, b]` with
-    /// `b = 1/sqrt(fan_in)` (fan-in `hidden` for `wq`/`wk_shared`/
-    /// `w_iq`/`w_ik`, `H_q·value_dim` for `wo`, `d_I` for `qhat`); the
-    /// norm gains start at `1 + U(-0.1, 0.1)` (near-identity, the
-    /// QK-Norm parameters the training strategy weight-decays). The
-    /// generator is consumed in the fixed order
-    /// `wq, wk_shared, wo, w_iq, w_ik, qhat, attn_norm_w`, so identical
-    /// `(seed, stream)` pairs always produce bit-identical weights.
+    /// Each projection is filled with uniform values in `[-b, b]` with `b = 1/sqrt(fan_in)` (fan-in `hidden` for `wq`/`wk_shared`/ `w_iq`/`w_ik`, `H_q·value_dim` for `wo`, `d_I` for `qhat`); the norm gains start at `1 + U(-0.1, 0.1)` (near-identity, the QK-Norm parameters the training strategy weight-decays). The generator is consumed in the fixed order `wq, wk_shared, wo, w_iq, w_ik, qhat, attn_norm_w`, so identical `(seed, stream)` pairs always produce bit-identical weights.
     ///
-    /// Degenerate configs (zero dims, or buffer sizes that overflow
-    /// `usize`) yield empty buffers instead of panicking; the entry
-    /// points then reject them with a dimension-mismatch error.
+    /// Degenerate configs (zero dims, or buffer sizes that overflow `usize`) yield empty buffers instead of panicking; the entry points then reject them with a dimension-mismatch error.
     pub fn from_config(cfg: &Msa2Config, rng: &mut Philox) -> Self {
         let degenerate = || Msa2Weights {
             wq: Vec::new(),
@@ -63,18 +42,10 @@ impl Msa2Weights {
         };
         let (Some(hidden), Some(q_dim), Some(kv_dim), Some(value_dim), Some(iq_dim)) = (
             Some(cfg.hidden_size).filter(|&h| h > 0),
-            cfg.q_heads
-                .checked_mul(cfg.head_dim)
-                .filter(|_| cfg.head_dim > 0),
-            cfg.kv_heads
-                .checked_mul(cfg.head_dim)
-                .filter(|_| cfg.head_dim > 0),
-            cfg.q_heads
-                .checked_mul(cfg.value_dim())
-                .filter(|_| cfg.rotary_dim < cfg.head_dim),
-            cfg.index_heads
-                .checked_mul(cfg.index_dim)
-                .filter(|_| cfg.index_dim > 0),
+            cfg.q_heads.checked_mul(cfg.head_dim).filter(|_| cfg.head_dim > 0),
+            cfg.kv_heads.checked_mul(cfg.head_dim).filter(|_| cfg.head_dim > 0),
+            cfg.q_heads.checked_mul(cfg.value_dim()).filter(|_| cfg.rotary_dim < cfg.head_dim),
+            cfg.index_heads.checked_mul(cfg.index_dim).filter(|_| cfg.index_dim > 0),
         ) else {
             return degenerate();
         };
@@ -157,21 +128,10 @@ mod tests {
     #[test]
     fn from_config_degenerate_configs_do_not_panic() {
         let base = Msa2Config::m4_default(32, 64).unwrap();
-        let zero_hidden = Msa2Weights::from_config(
-            &Msa2Config {
-                hidden_size: 0,
-                ..base.clone()
-            },
-            &mut Philox::new(1, 1),
-        );
+        let zero_hidden =
+            Msa2Weights::from_config(&Msa2Config { hidden_size: 0, ..base.clone() }, &mut Philox::new(1, 1));
         assert!(zero_hidden.wq.is_empty());
-        let huge = Msa2Weights::from_config(
-            &Msa2Config {
-                head_dim: usize::MAX,
-                ..base
-            },
-            &mut Philox::new(1, 1),
-        );
+        let huge = Msa2Weights::from_config(&Msa2Config { head_dim: usize::MAX, ..base }, &mut Philox::new(1, 1));
         assert!(huge.wq.is_empty() && huge.wk_shared.is_empty());
     }
 }

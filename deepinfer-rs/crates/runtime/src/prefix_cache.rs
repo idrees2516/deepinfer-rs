@@ -1,23 +1,8 @@
-//! The GPU prefix cache: a block-granular radix tree over the paged
-//! serve pools.
+//! The GPU prefix cache: a block-granular radix tree over the paged serve pools.
 //!
-//! This is the paged-serve engine's answer to vLLM's automatic prefix
-//! caching and SGLang's RadixAttention, adapted to this engine's
-//! architecture. Instead of snapshotting cache *contents* (the CPU
-//! engine's [`crate::model::PrefixState`] approach), the GPU engine
-//! shares **physical pages**: the five per-layer pools are addressed
-//! through per-sequence page tables, so a cached prefix is just a list
-//! of page ids that a new sequence can point at. A page referenced by a
-//! live sequence *and* the radix tree is returned to the free list only
-//! when the last lease is released — reference-counted page sharing
-//! inside the pools (the layout the shared free list was designed to
-//! grow into).
+//! This is the paged-serve engine's answer to vLLM's automatic prefix caching and SGLang's RadixAttention, adapted to this engine's architecture. Instead of snapshotting cache *contents* (the CPU engine's [`crate::model::PrefixState`] approach), the GPU engine shares **physical pages**: the five per-layer pools are addressed through per-sequence page tables, so a cached prefix is just a list of page ids that a new sequence can point at. A page referenced by a live sequence *and* the radix tree is returned to the free list only when the last lease is released — reference-counted page sharing inside the pools (the layout the shared free list was designed to grow into).
 //!
-//! Structure: one tree node per [`deepinfer_kernels::SERVE_PAGE`]-token
-//! block, keyed by a chained FNV-1a hash of the token blocks (the
-//! vLLM hash-chain scheme) and verified against the exact block tokens
-//! (a collision cannot alias two different prompts silently). Each node
-//! holds:
+//! Structure: one tree node per [`deepinfer_kernels::SERVE_PAGE`]-token block, keyed by a chained FNV-1a hash of the token blocks (the vLLM hash-chain scheme) and verified against the exact block tokens (a collision cannot alias two different prompts silently). Each node holds:
 //!
 //! * the physical page id of its block (leased; the content is frozen
 //!   — copy-on-write protects it, see [`crate::serve`]),
@@ -30,16 +15,9 @@
 //!   endpoint**: restoring a prefix needs pages, scales *and* rings, so
 //!   matches stop at the deepest ring-bearing node.
 //!
-//! Eviction is LRU over leaves, bounded by a budget in page-units
-//! (a node costs its page plus its ring snapshot converted at
-//! `ring_bytes / page_bytes` per unit). The tree is host-side metadata
-//! only — no kernel launches — so it is fully unit-testable without a
-//! device; the device copies (ring snapshots, page-table uploads) live
-//! in [`crate::serve`].
+//! Eviction is LRU over leaves, bounded by a budget in page-units (a node costs its page plus its ring snapshot converted at `ring_bytes / page_bytes` per unit). The tree is host-side metadata only — no kernel launches — so it is fully unit-testable without a device; the device copies (ring snapshots, page-table uploads) live in [`crate::serve`].
 //!
-//! Workloads that win: multi-turn conversations (every turn extends
-//! the previous one), few-shot prompts with a shared system preamble,
-//! and agentic loops re-issuing near-identical prompts.
+//! Workloads that win: multi-turn conversations (every turn extends the previous one), few-shot prompts with a shared system preamble, and agentic loops re-issuing near-identical prompts.
 
 use std::collections::HashMap;
 
@@ -49,8 +27,7 @@ use deepinfer_gpu::Buffer;
 /// Tokens per radix block (kept in lockstep with the serve page size).
 const PAGE: usize = deepinfer_kernels::SERVE_PAGE;
 
-/// FNV-1a 64-bit offset basis (the chain seed; the L2 page-in walk
-/// re-derives chains with it).
+/// FNV-1a 64-bit offset basis (the chain seed; the L2 page-in walk re-derives chains with it).
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -67,15 +44,11 @@ pub(crate) fn chain_block(h: u64, block: &[u32]) -> u64 {
     x.wrapping_mul(FNV_PRIME)
 }
 
-/// The `k_sf` byte range owned by block `b`: byte `i` covers rows
-/// `[i*qb, (i+1)*qb)` and belongs to the block in which that window
+/// The `k_sf` byte range owned by block `b`: byte `i` covers rows `[i*qb, (i+1)*qb)` and belongs to the block in which that window
 /// **completes** (integer division on both ends implements exactly
-/// that: a byte appears in the segment of the block whose end row
-/// first reaches `(i+1)*qb`).
+/// that: a byte appears in the segment of the block whose end row first reaches `(i+1)*qb`).
 ///
-/// Concatenating the segments of blocks `0..n` yields the scale bytes
-/// `0..floor(n*PAGE/qb)` — precisely the bytes whose windows lie fully
-/// inside the prefix.
+/// Concatenating the segments of blocks `0..n` yields the scale bytes `0..floor(n*PAGE/qb)` — precisely the bytes whose windows lie fully inside the prefix.
 pub(crate) fn ksf_seg_range(b: usize, qb: usize) -> (usize, usize) {
     (b * PAGE / qb, (b + 1) * PAGE / qb)
 }
@@ -90,9 +63,7 @@ struct Node {
     page: u32,
     /// Scale bytes completing inside this block (see [`ksf_seg_range`]).
     k_sf: Vec<u8>,
-    /// SWA-ring device snapshot at the block's end; `Some` makes the
-    /// node a match endpoint. An empty snapshot is a valid snapshot
-    /// for zero cross-layer configs.
+    /// SWA-ring device snapshot at the block's end; `Some` makes the node a match endpoint. An empty snapshot is a valid snapshot for zero cross-layer configs.
     rings: Option<RingSnap>,
     /// Child edges keyed by the child's chained hash.
     children: HashMap<u64, usize>,
@@ -106,21 +77,16 @@ struct Node {
     alive: bool,
 }
 
-/// An endpoint ring snapshot: the per-cross-layer device buffers,
-/// plus — under the upstream `7008148` copy-stream batch layout — the
-/// one shared allocation backing them (the views borrow it; the
-/// parent is declared last so it drops after the views).
+/// An endpoint ring snapshot: the per-cross-layer device buffers, plus — under the upstream `7008148` copy-stream batch layout — the one shared allocation backing them (the views borrow it; the parent is declared last so it drops after the views).
 pub(crate) struct RingSnap {
     /// One buffer per cross layer (views into `parent` when present).
     pub(crate) bufs: Vec<Buffer>,
-    /// The shared allocation backing `bufs`; `None` for independent
-    /// per-ring allocations.
+    /// The shared allocation backing `bufs`; `None` for independent per-ring allocations.
     pub(crate) parent: Option<Buffer>,
 }
 
 impl RingSnap {
-    /// Independent (separately allocated) ring buffers — the classic
-    /// device-to-device snapshot path.
+    /// Independent (separately allocated) ring buffers — the classic device-to-device snapshot path.
     pub(crate) fn independent(bufs: Vec<Buffer>) -> RingSnap {
         RingSnap { bufs, parent: None }
     }
@@ -186,8 +152,7 @@ pub(crate) struct GpuPrefixTree {
 }
 
 impl GpuPrefixTree {
-    /// An empty tree with the given budget (in page-units; 0 = off) and
-    /// ring-snapshot cost (in page-units per ring-bearing node).
+    /// An empty tree with the given budget (in page-units; 0 = off) and ring-snapshot cost (in page-units per ring-bearing node).
     pub(crate) fn new(budget_units: usize, ring_units: usize) -> GpuPrefixTree {
         GpuPrefixTree {
             nodes: vec![Node {
@@ -219,8 +184,7 @@ impl GpuPrefixTree {
         self.budget_units > 0
     }
 
-    /// Retarget the budget (page-units) and ring cost; callers evict to
-    /// the new budget afterwards.
+    /// Retarget the budget (page-units) and ring cost; callers evict to the new budget afterwards.
     pub(crate) fn set_budget(&mut self, budget_units: usize, ring_units: usize) {
         self.budget_units = budget_units;
         self.ring_units = ring_units;
@@ -231,8 +195,7 @@ impl GpuPrefixTree {
         self.nodes.iter().filter(|n| n.alive).count() - 1 // minus the root
     }
 
-    /// Whether the live cost exceeds the budget (the spill hook's loop
-    /// condition).
+    /// Whether the live cost exceeds the budget (the spill hook's loop condition).
     pub(crate) fn over_budget(&self) -> bool {
         self.cached_units > self.budget_units
     }
@@ -260,11 +223,7 @@ impl GpuPrefixTree {
         }
     }
 
-    /// The LRU leaf's identity for the spill hook (P1-6): the node's
-    /// arena index, without removing it. `None` when no evictable leaf
-    /// exists. The caller reads back the page content and ring buffers
-    /// through the dedicated accessors, then removes the node with
-    /// [`Self::evict_lru_leaf`].
+    /// The LRU leaf's identity for the spill hook (P1-6): the node's arena index, without removing it. `None` when no evictable leaf exists. The caller reads back the page content and ring buffers through the dedicated accessors, then removes the node with [`Self::evict_lru_leaf`].
     pub(crate) fn lru_leaf_idx(&self) -> Option<usize> {
         self.nodes
             .iter()
@@ -305,11 +264,7 @@ impl GpuPrefixTree {
         self.tick
     }
 
-    /// Longest cached prefix of `tokens` that can be *restored* — the
-    /// deepest chain of matching blocks whose final node carries a ring
-    /// snapshot — in **blocks** (0 on a miss or when disabled). Walks
-    /// whole blocks only; the caller guarantees at least one prompt
-    /// token remains beyond the returned prefix.
+    /// Longest cached prefix of `tokens` that can be *restored* — the deepest chain of matching blocks whose final node carries a ring snapshot — in **blocks** (0 on a miss or when disabled). Walks whole blocks only; the caller guarantees at least one prompt token remains beyond the returned prefix.
     pub(crate) fn match_blocks(&mut self, tokens: &[u32]) -> usize {
         if !self.enabled() {
             return 0;
@@ -356,8 +311,7 @@ impl GpuPrefixTree {
         best
     }
 
-    /// Arena path (root-exclusive) of the first `blocks` blocks of
-    /// `tokens`: `Some` only when every block matches a live node.
+    /// Arena path (root-exclusive) of the first `blocks` blocks of `tokens`: `Some` only when every block matches a live node.
     fn path_idx(&self, tokens: &[u32], blocks: usize) -> Option<Vec<usize>> {
         let mut path = Vec::with_capacity(blocks);
         let mut idx = 0usize;
@@ -376,32 +330,23 @@ impl GpuPrefixTree {
         Some(path)
     }
 
-    /// The restore payload for `blocks` matched blocks: the physical
-    /// page ids and the concatenated `k_sf` bytes of the prefix.
+    /// The restore payload for `blocks` matched blocks: the physical page ids and the concatenated `k_sf` bytes of the prefix.
     pub(crate) fn restore_payload(&self, tokens: &[u32], blocks: usize) -> (Vec<u32>, Vec<u8>) {
         let Some(path) = self.path_idx(tokens, blocks) else {
             return (Vec::new(), Vec::new());
         };
         let pages: Vec<u32> = path.iter().map(|&i| self.nodes[i].page).collect();
-        let ksf: Vec<u8> = path
-            .iter()
-            .flat_map(|&i| self.nodes[i].k_sf.iter().copied())
-            .collect();
+        let ksf: Vec<u8> = path.iter().flat_map(|&i| self.nodes[i].k_sf.iter().copied()).collect();
         (pages, ksf)
     }
 
-    /// The ring snapshot of the endpoint node at `blocks` matched
-    /// blocks (the device source for the restore copies).
+    /// The ring snapshot of the endpoint node at `blocks` matched blocks (the device source for the restore copies).
     pub(crate) fn endpoint_rings(&self, tokens: &[u32], blocks: usize) -> Option<&[Buffer]> {
         let path = self.path_idx(tokens, blocks)?;
-        self.nodes[*path.last()?]
-            .rings
-            .as_ref()
-            .map(|s| s.bufs.as_slice())
+        self.nodes[*path.last()?].rings.as_ref().map(|s| s.bufs.as_slice())
     }
 
-    /// Leading blocks of `tokens` already cached (LRU-touched): the
-    /// insert starting point.
+    /// Leading blocks of `tokens` already cached (LRU-touched): the insert starting point.
     pub(crate) fn shared_blocks(&mut self, tokens: &[u32]) -> usize {
         let now = self.touch();
         let mut shared = 0usize;
@@ -425,10 +370,7 @@ impl GpuPrefixTree {
         shared
     }
 
-    /// Leading blocks of `tokens` matching cached nodes exactly, **without
-    /// touching LRU stamps** — the copy-on-write guard's identical-rewrite
-    /// fast path (a scheduler rewind re-prefills the same prompt; blocks
-    /// whose frozen content is reproduced byte-for-byte need no copy).
+    /// Leading blocks of `tokens` matching cached nodes exactly, **without touching LRU stamps** — the copy-on-write guard's identical-rewrite fast path (a scheduler rewind re-prefills the same prompt; blocks whose frozen content is reproduced byte-for-byte need no copy).
     pub(crate) fn matching_blocks(&self, tokens: &[u32]) -> usize {
         let mut matched = 0usize;
         let mut idx = 0usize;
@@ -450,15 +392,10 @@ impl GpuPrefixTree {
         matched
     }
 
-    /// Create the node for block `b` of `tokens`. Requires the parent
-    /// path to exist (`b == 0` or block `b-1` cached — the
-    /// [`Self::shared_blocks`] contract) and block `b` itself absent.
-    /// The tree takes a lease on `page`; `rings` (when `Some`) makes
-    /// the node a match endpoint.
+    /// Create the node for block `b` of `tokens`. Requires the parent path to exist (`b == 0` or block `b-1` cached — the [`Self::shared_blocks`] contract) and block `b` itself absent. The tree takes a lease on `page`; `rings` (when `Some`) makes the node a match endpoint.
     ///
     /// # Errors
-    /// [`Error::Internal`] on an out-of-order insert or a hash
-    /// collision with different tokens (both caller-bug guards).
+    /// [`Error::Internal`] on an out-of-order insert or a hash collision with different tokens (both caller-bug guards).
     pub(crate) fn insert_block(
         &mut self,
         tokens: &[u32],
@@ -468,11 +405,7 @@ impl GpuPrefixTree {
         rings: Option<RingSnap>,
     ) -> Result<()> {
         ensure!(self.enabled(), Internal, "prefix cache disabled");
-        ensure!(
-            b * PAGE + PAGE <= tokens.len(),
-            Internal,
-            "insert past full blocks"
-        );
+        ensure!(b * PAGE + PAGE <= tokens.len(), Internal, "insert past full blocks");
         let block: Vec<u32> = tokens[b * PAGE..(b + 1) * PAGE].to_vec();
         // Walk to the parent (depth b).
         let mut idx = 0usize;
@@ -480,23 +413,13 @@ impl GpuPrefixTree {
         for i in 0..b {
             let blk = &tokens[i * PAGE..(i + 1) * PAGE];
             h = chain_block(h, blk);
-            let &child = self.nodes[idx]
-                .children
-                .get(&h)
-                .ok_or_else(|| Error::internal("prefix insert out of order"))?;
-            ensure!(
-                self.nodes[child].block == blk,
-                Internal,
-                "prefix insert path mismatch"
-            );
+            let &child =
+                self.nodes[idx].children.get(&h).ok_or_else(|| Error::internal("prefix insert out of order"))?;
+            ensure!(self.nodes[child].block == blk, Internal, "prefix insert path mismatch");
             idx = child;
         }
         let hash = chain_block(h, &block);
-        ensure!(
-            !self.nodes[idx].children.contains_key(&hash),
-            Internal,
-            "prefix insert of an existing block"
-        );
+        ensure!(!self.nodes[idx].children.contains_key(&hash), Internal, "prefix insert of an existing block");
         let units = 1 + if rings.is_some() { self.ring_units } else { 0 };
         let node = Node {
             last_used: self.touch(),
@@ -526,9 +449,7 @@ impl GpuPrefixTree {
         Ok(())
     }
 
-    /// Drop the least-recently-used leaf node; returns its page (the
-    /// ended tree lease) or `None` when no evictable leaf exists.
-    /// Ring snapshots are freed with the node (device memory).
+    /// Drop the least-recently-used leaf node; returns its page (the ended tree lease) or `None` when no evictable leaf exists. Ring snapshots are freed with the node (device memory).
     pub(crate) fn evict_lru_leaf(&mut self) -> Option<u32> {
         let victim = self
             .nodes
@@ -540,8 +461,7 @@ impl GpuPrefixTree {
         self.remove_node(victim)
     }
 
-    /// Evict LRU leaves until the budget holds; returns the pages whose
-    /// tree lease ended (the caller decrements refcounts).
+    /// Evict LRU leaves until the budget holds; returns the pages whose tree lease ended (the caller decrements refcounts).
     pub(crate) fn evict_to_budget(&mut self) -> Vec<u32> {
         let mut freed = Vec::new();
         while self.cached_units > self.budget_units {
@@ -565,9 +485,7 @@ impl GpuPrefixTree {
         freed
     }
 
-    /// Detach `victim` from its parent, tombstone the slot and return
-    /// the released page. Only leaves may be removed (the caller's
-    /// invariant; children would otherwise be orphaned mid-walk).
+    /// Detach `victim` from its parent, tombstone the slot and return the released page. Only leaves may be removed (the caller's invariant; children would otherwise be orphaned mid-walk).
     fn remove_node(&mut self, victim: usize) -> Option<u32> {
         let node = &mut self.nodes[victim];
         if !node.alive || !node.children.is_empty() || victim == 0 {
@@ -599,40 +517,24 @@ impl GpuPrefixTree {
     }
 }
 
-/// One spilled block in the host-memory tier: the page content of all
-/// five pools for every self layer, the `k_sf` segment, the block's
-/// tokens (the collision guard) and — for match endpoints — the SWA-ring
-/// snapshots. Owned by [`L2Tier`]; keyed by the block's chained hash.
+/// One spilled block in the host-memory tier: the page content of all five pools for every self layer, the `k_sf` segment, the block's tokens (the collision guard) and — for match endpoints — the SWA-ring snapshots. Owned by [`L2Tier`]; keyed by the block's chained hash.
 ///
-/// The same shape is the **P/D transfer unit** (P2-11):
-/// [`crate::device_model::DeviceModel::serve_pd_export`] produces it
-/// and [`crate::device_model::DeviceModel::serve_pd_import`] consumes
-/// it, so the L2 spill format, the wire format and the radix-node
-/// payload stay one layout. Public as [`PrefixBlock`] for the server
-/// layer's disaggregation glue.
+/// The same shape is the **P/D transfer unit** (P2-11): [`crate::device_model::DeviceModel::serve_pd_export`] produces it and [`crate::device_model::DeviceModel::serve_pd_import`] consumes it, so the L2 spill format, the wire format and the radix-node payload stay one layout. Public as [`PrefixBlock`] for the server layer's disaggregation glue.
 #[derive(Clone)]
 pub struct L2Blob {
     /// The block's tokens (exact-match guard against hash collisions).
     pub block: Vec<u32>,
     /// Scale bytes completing inside this block (see [`ksf_seg_range`]).
     pub k_sf: Vec<u8>,
-    /// Pool content, layer-major: `[layer][kind]` with `kind` in
-    /// `{kv, k_raw, k_norm, k_u8, feat}` order (the spill code's layout).
+    /// Pool content, layer-major: `[layer][kind]` with `kind` in `{kv, k_raw, k_norm, k_u8, feat}` order (the spill code's layout).
     pub pools: Vec<Vec<u8>>,
-    /// Ring snapshot bytes per cross layer (`None` = walk-through node;
-    /// empty vec per layer is a valid zero-cross-layer endpoint).
+    /// Ring snapshot bytes per cross layer (`None` = walk-through node; empty vec per layer is a valid zero-cross-layer endpoint).
     pub rings: Option<Vec<Vec<u8>>>,
     /// LRU stamp (internal to the tier; transfers set 0).
     pub last_used: u64,
 }
 
-/// The host-memory (L2) tier of the hierarchical prefix cache (P1-6,
-/// the LMCache/Mooncake shape): VRAM evictions **spill** their page
-/// bytes here instead of dropping them, and a VRAM miss **pages in**
-/// the deepest surviving chain before falling back to a cold prefill.
-/// Byte-budget bounded with LRU eviction; page-granular blobs keyed by
-/// the radix hash chain (the same key shape NIXL/Mooncake transfers
-/// would carry).
+/// The host-memory (L2) tier of the hierarchical prefix cache (P1-6, the LMCache/Mooncake shape): VRAM evictions **spill** their page bytes here instead of dropping them, and a VRAM miss **pages in** the deepest surviving chain before falling back to a cold prefill. Byte-budget bounded with LRU eviction; page-granular blobs keyed by the radix hash chain (the same key shape NIXL/Mooncake transfers would carry).
 pub(crate) struct L2Tier {
     map: HashMap<u64, L2Blob>,
     bytes: usize,
@@ -645,14 +547,7 @@ pub(crate) struct L2Tier {
 impl L2Tier {
     /// A disabled tier (zero byte budget).
     pub(crate) fn new(budget: usize) -> L2Tier {
-        L2Tier {
-            map: HashMap::new(),
-            bytes: 0,
-            budget,
-            tick: 0,
-            spills: 0,
-            pageins: 0,
-        }
+        L2Tier { map: HashMap::new(), bytes: 0, budget, tick: 0, spills: 0, pageins: 0 }
     }
 
     /// Whether the tier accepts spills.
@@ -665,27 +560,18 @@ impl L2Tier {
         self.budget = budget;
     }
 
-    /// Store one blob under `hash`, evicting LRU blobs to fit. A blob
-    /// replacing its own key first frees the old bytes.
+    /// Store one blob under `hash`, evicting LRU blobs to fit. A blob replacing its own key first frees the old bytes.
     pub(crate) fn store(&mut self, hash: u64, blob: L2Blob) {
         let add = blob.pools.iter().map(|p| p.len()).sum::<usize>()
             + blob.k_sf.len()
             + blob.block.len() * 4
-            + blob
-                .rings
-                .as_ref()
-                .map(|r| r.iter().map(|v| v.len()).sum::<usize>())
-                .unwrap_or(0);
+            + blob.rings.as_ref().map(|r| r.iter().map(|v| v.len()).sum::<usize>()).unwrap_or(0);
         if let Some(old) = self.map.remove(&hash) {
             self.bytes = self.bytes.saturating_sub(
                 old.pools.iter().map(|p| p.len()).sum::<usize>()
                     + old.k_sf.len()
                     + old.block.len() * 4
-                    + old
-                        .rings
-                        .as_ref()
-                        .map(|r| r.iter().map(|v| v.len()).sum::<usize>())
-                        .unwrap_or(0),
+                    + old.rings.as_ref().map(|r| r.iter().map(|v| v.len()).sum::<usize>()).unwrap_or(0),
             );
         }
         if add > self.budget {
@@ -694,23 +580,14 @@ impl L2Tier {
         self.tick += 1;
         let stamp = self.tick;
         while self.bytes + add > self.budget {
-            match self
-                .map
-                .iter()
-                .min_by_key(|(_, b)| b.last_used)
-                .map(|(h, _)| *h)
-            {
+            match self.map.iter().min_by_key(|(_, b)| b.last_used).map(|(h, _)| *h) {
                 Some(h) => {
                     if let Some(old) = self.map.remove(&h) {
                         self.bytes = self.bytes.saturating_sub(
                             old.pools.iter().map(|p| p.len()).sum::<usize>()
                                 + old.k_sf.len()
                                 + old.block.len() * 4
-                                + old
-                                    .rings
-                                    .as_ref()
-                                    .map(|r| r.iter().map(|v| v.len()).sum::<usize>())
-                                    .unwrap_or(0),
+                                + old.rings.as_ref().map(|r| r.iter().map(|v| v.len()).sum::<usize>()).unwrap_or(0),
                         );
                     }
                 }
@@ -768,20 +645,12 @@ mod tests {
         (0..n).map(|i| (i as u32 * a + c) % 251).collect()
     }
 
-    /// Insert helper: fake pages 1000+b, one k_sf byte per block, and
-    /// empty ring snapshots (`Some(RingSnap::independent(Vec::new()))` = a zero-layer endpoint).
-    /// Skips blocks already cached (the caller's shared-blocks walk).
+    /// Insert helper: fake pages 1000+b, one k_sf byte per block, and empty ring snapshots (`Some(RingSnap::independent(Vec::new()))` = a zero-layer endpoint). Skips blocks already cached (the caller's shared-blocks walk).
     fn ins(tree: &mut GpuPrefixTree, tokens: &[u32], upto_blocks: usize) {
         let start = tree.shared_blocks(tokens);
         for b in start..upto_blocks {
-            tree.insert_block(
-                tokens,
-                b,
-                1000 + b as u32,
-                vec![b as u8],
-                Some(RingSnap::independent(Vec::new())),
-            )
-            .unwrap();
+            tree.insert_block(tokens, b, 1000 + b as u32, vec![b as u8], Some(RingSnap::independent(Vec::new())))
+                .unwrap();
         }
     }
 
@@ -806,9 +675,7 @@ mod tests {
         // Concatenated segments of blocks 0..n == bytes 0..n*PAGE/qb.
         for &qb in &[16usize, 32, 64, 128, 256, 2048] {
             for n in 1..8usize {
-                let total: usize = (0..n)
-                    .map(|b| ksf_seg_range(b, qb).1 - ksf_seg_range(b, qb).0)
-                    .sum();
+                let total: usize = (0..n).map(|b| ksf_seg_range(b, qb).1 - ksf_seg_range(b, qb).0).sum();
                 assert_eq!(total, n * PAGE / qb, "qb={qb} n={n}");
             }
         }
@@ -840,11 +707,7 @@ mod tests {
         // Trailing partial blocks are ignored by the match.
         let mut partial = a[..4 * PAGE].to_vec();
         partial.push(77);
-        assert_eq!(
-            t.match_blocks(&partial),
-            4,
-            "the partial tail is not matched"
-        );
+        assert_eq!(t.match_blocks(&partial), 4, "the partial tail is not matched");
     }
 
     #[test]
@@ -868,30 +731,17 @@ mod tests {
         let a = toks(3 * PAGE, 3, 4);
         // Insert blocks 0-1 without rings (walk-through only), block 2 with.
         for b in 0..2 {
-            t.insert_block(&a, b, 10 + b as u32, Vec::new(), None)
-                .unwrap();
+            t.insert_block(&a, b, 10 + b as u32, Vec::new(), None).unwrap();
         }
-        t.insert_block(&a, 2, 12, vec![2], Some(RingSnap::independent(Vec::new())))
-            .unwrap();
+        t.insert_block(&a, 2, 12, vec![2], Some(RingSnap::independent(Vec::new()))).unwrap();
         assert_eq!(t.match_blocks(&a), 3);
         let mut shorter = a[..2 * PAGE].to_vec();
         shorter.push(1);
-        assert_eq!(
-            t.match_blocks(&shorter),
-            0,
-            "the depth-2 node has no rings: not an endpoint"
-        );
+        assert_eq!(t.match_blocks(&shorter), 0, "the depth-2 node has no rings: not an endpoint");
         // ... but it still extends: a deeper cached prompt matches through it.
         let mut longer = a.clone();
         longer.extend(toks(PAGE, 8, 8));
-        t.insert_block(
-            &longer,
-            3,
-            13,
-            vec![3],
-            Some(RingSnap::independent(Vec::new())),
-        )
-        .unwrap();
+        t.insert_block(&longer, 3, 13, vec![3], Some(RingSnap::independent(Vec::new()))).unwrap();
         assert_eq!(t.match_blocks(&longer), 4);
     }
 
@@ -903,25 +753,9 @@ mod tests {
         ins(&mut t, &a, 2);
         assert_eq!(t.shared_blocks(&a), 2);
         // Re-inserting an existing block is a caller bug.
-        assert!(t
-            .insert_block(
-                &a,
-                1,
-                99,
-                Vec::new(),
-                Some(RingSnap::independent(Vec::new()))
-            )
-            .is_err());
+        assert!(t.insert_block(&a, 1, 99, Vec::new(), Some(RingSnap::independent(Vec::new()))).is_err());
         // Out-of-order inserts are refused.
-        assert!(t
-            .insert_block(
-                &a,
-                3,
-                99,
-                Vec::new(),
-                Some(RingSnap::independent(Vec::new()))
-            )
-            .is_err());
+        assert!(t.insert_block(&a, 3, 99, Vec::new(), Some(RingSnap::independent(Vec::new()))).is_err());
         // Extending the path works.
         ins(&mut t, &a, 3);
         assert_eq!(t.shared_blocks(&a), 3);
@@ -983,15 +817,7 @@ mod tests {
         assert!(!t.enabled());
         assert_eq!(t.match_blocks(&a), 0);
         assert_eq!(t.shared_blocks(&a), 0);
-        assert!(t
-            .insert_block(
-                &a,
-                0,
-                1,
-                Vec::new(),
-                Some(RingSnap::independent(Vec::new()))
-            )
-            .is_err());
+        assert!(t.insert_block(&a, 0, 1, Vec::new(), Some(RingSnap::independent(Vec::new()))).is_err());
         assert_eq!(t.stats().budget_tokens, 0);
     }
 
@@ -1003,9 +829,6 @@ mod tests {
         let h1 = chain_block(h0, &x);
         assert_ne!(h0, h1, "depth matters");
         assert_ne!(chain_block(FNV_OFFSET, &x), chain_block(FNV_OFFSET, &y));
-        assert_ne!(
-            chain_block(FNV_OFFSET, &x),
-            chain_block(chain_block(FNV_OFFSET, &y), &x)
-        );
+        assert_ne!(chain_block(FNV_OFFSET, &x), chain_block(chain_block(FNV_OFFSET, &y), &x));
     }
 }

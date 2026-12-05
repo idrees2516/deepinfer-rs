@@ -1,13 +1,4 @@
-//! Strata's quantization formats, exactly as the v0.2.28 engine
-//! (engine 0.1.74) defines them: the GGUF tensor-type ids (all 34
-//! live ids of ggml's `enum ggml_type`, including Strata's own
-//! additions 39–42), the block layouts of
-//! `engine/include/strata/quant/strata-quant-common.h` (generated
-//! from the type tables; every `static_assert` size is mirrored by
-//! the [`GgmlType::bytes_per_block`] table), and the scalar
-//! reference dequantizers of `engine/src/quant/dequant.cpp` /
-//! `sk_codecs.cpp` — the same float operations, so a requantizer
-//! built on them gives the same bytes.
+//! Strata's quantization formats, exactly as the v0.2.28 engine (engine 0.1.74) defines them: the GGUF tensor-type ids (all 34 live ids of ggml's `enum ggml_type`, including Strata's own additions 39–42), the block layouts of `engine/include/strata/quant/strata-quant-common.h` (generated from the type tables; every `static_assert` size is mirrored by the [`GgmlType::bytes_per_block`] table), and the scalar reference dequantizers of `engine/src/quant/dequant.cpp` / `sk_codecs.cpp` — the same float operations, so a requantizer built on them gives the same bytes.
 //!
 //! Strata-specific formats this module owns beyond stock ggml:
 //!
@@ -27,27 +18,18 @@
 //!   body (a 32-byte `GgufExpertHeader` followed by native ggml
 //!   block bodies of the per-expert quant types).
 //!
-//! The IQ1/IQ2/IQ3 family (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/
-//! IQ3_XXS/IQ3_S) ships block math and identification only — their
-//! value decoders (the 2D-lattice grids and sign packs of ggml's
-//! `ggml-common.h` part 2) are the documented follow-up lane;
-//! [`GgmlType::dequant_row`] returns a structured error naming the
-//! type. Q8_1/Q8_K/TQ1_0/TQ2_0 are activation/ternary formats the
-//! engine never dequantizes row-wise; they get the same treatment.
+//! The IQ1/IQ2/IQ3 family (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/ IQ3_XXS/IQ3_S) ships block math and identification only — their value decoders (the 2D-lattice grids and sign packs of ggml's `ggml-common.h` part 2) are the documented follow-up lane; [`GgmlType::dequant_row`] returns a structured error naming the type. Q8_1/Q8_K/TQ1_0/TQ2_0 are activation/ternary formats the engine never dequantizes row-wise; they get the same treatment.
 
 use deepinfer_core::{ensure, Error, Result};
 
-/// The 256-value super-block of the K-quants and the S_K codecs
-/// (`QK_K`).
+/// The 256-value super-block of the K-quants and the S_K codecs (`QK_K`).
 pub const QK_K: usize = 256;
 
 // ---------------------------------------------------------------------------
 // fp16 / bf16 / float8 decode — exact ports of the engine's helpers
 // ---------------------------------------------------------------------------
 
-/// IEEE 754 binary16 → f32, exact (subnormals included). Port of
-/// the engine's `fp16_to_fp32` (`sk_codecs.cpp`), itself the ggml
-/// half decoder.
+/// IEEE 754 binary16 → f32, exact (subnormals included). Port of the engine's `fp16_to_fp32` (`sk_codecs.cpp`), itself the ggml half decoder.
 #[must_use]
 pub fn fp16_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
@@ -82,24 +64,17 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits(u32::from(h) << 16)
 }
 
-/// The E2M1 value table (times two, integral — ggml's `kvalues_fp4`:
-/// MXFP4 and NVFP4 nibble decode).
+/// The E2M1 value table (times two, integral — ggml's `kvalues_fp4`: MXFP4 and NVFP4 nibble decode).
 const KVALUES_FP4_2X: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
-/// The E2M1 value table (float values, ggml's E2M1 with the sign
-/// nibble).
-const KVALUES_E2M1: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
+/// The E2M1 value table (float values, ggml's E2M1 with the sign nibble).
+const KVALUES_E2M1: [f32; 16] =
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
 
 /// The IQ4_NL codebook (`kvalues_iq4nl`: 16 non-linear levels).
-const KVALUES_IQ4NL: [i8; 16] = [
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
+const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
-/// ggml's UE4M3 (NVFP4 sub-block scale) decoder, halved as ggml does
-/// (`ue4m3_formula`, `internal.hpp`): E4M3FN with the 0x7F NaN
-/// sentinel mapped to 0. Exact.
+/// ggml's UE4M3 (NVFP4 sub-block scale) decoder, halved as ggml does (`ue4m3_formula`, `internal.hpp`): E4M3FN with the 0x7F NaN sentinel mapped to 0. Exact.
 #[must_use]
 pub fn ue4m3_half(x: u8) -> f32 {
     if x == 0 || x == 0x7f {
@@ -115,22 +90,14 @@ pub fn ue4m3_half(x: u8) -> f32 {
     raw * 0.5
 }
 
-/// ggml's E8M0 (MXFP4 block scale) decoder, halved as ggml does
-/// (`e8m0_to_fp32_half`): 2^(x-2) for x<2, else 2^(x-1) — the table
-/// in `internal.hpp` written as the bit pattern it builds.
+/// ggml's E8M0 (MXFP4 block scale) decoder, halved as ggml does (`e8m0_to_fp32_half`): 2^(x-2) for x<2, else 2^(x-1) — the table in `internal.hpp` written as the bit pattern it builds.
 #[must_use]
 pub fn e8m0_half(x: u8) -> f32 {
-    let bits = if x < 2 {
-        0x0020_0000u32 << x
-    } else {
-        u32::from(x - 1) << 23
-    };
+    let bits = if x < 2 { 0x0020_0000u32 << x } else { u32::from(x - 1) << 23 };
     f32::from_bits(bits)
 }
 
-/// The plain E4M3FN decoder the SF4/MX8 codecs use
-/// (`E4M3Table::E4M3Table`, `sk_codecs.cpp`): subnormals at man/512,
-/// 0x7F → 0 (the NaN sentinel the encoder guards), sign bit applied.
+/// The plain E4M3FN decoder the SF4/MX8 codecs use (`E4M3Table::E4M3Table`, `sk_codecs.cpp`): subnormals at man/512, 0x7F → 0 (the NaN sentinel the encoder guards), sign bit applied.
 #[must_use]
 pub fn e4m3(x: u8) -> f32 {
     let exp = u32::from((x & 0x7f) >> 3);
@@ -152,8 +119,7 @@ pub fn e4m3(x: u8) -> f32 {
     }
 }
 
-/// The plain UE8M0 decoder the MX8 codec uses (`ue8m0_to_f32`):
-/// 2^(e-127), with 0 → 2^-127 and 255 → 0.
+/// The plain UE8M0 decoder the MX8 codec uses (`ue8m0_to_f32`): 2^(e-127), with 0 → 2^-127 and 255 → 0.
 #[must_use]
 pub fn ue8m0(x: u8) -> f32 {
     match x {
@@ -167,10 +133,7 @@ pub fn ue8m0(x: u8) -> f32 {
 // GgmlType — the GGUF tensor types
 // ---------------------------------------------------------------------------
 
-/// A GGUF tensor type: ggml's `enum ggml_type` ids, including the
-/// four Strata added (MXFP4 39, NVFP4 40, Q1_0 41, Q2_0 42) — ids
-/// 4/5/31/32/33/36/37/38 are removed types the engine's
-/// `gguf_type_name` never names.
+/// A GGUF tensor type: ggml's `enum ggml_type` ids, including the four Strata added (MXFP4 39, NVFP4 40, Q1_0 41, Q2_0 42) — ids 4/5/31/32/33/36/37/38 are removed types the engine's `gguf_type_name` never names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum GgmlType {
@@ -242,8 +205,7 @@ pub enum GgmlType {
     Nvfp4 = 40,
     /// Strata's 1-bit type: 1 bit per value and one scale.
     Q1_0 = 41,
-    /// Strata's 2-bit ternary type (PrismML): 2 bits per value and
-    /// one scale.
+    /// Strata's 2-bit ternary type (PrismML): 2 bits per value and one scale.
     Q2_0 = 42,
 }
 
@@ -297,8 +259,7 @@ impl GgmlType {
         self as u32
     }
 
-    /// The spelling the engine's `gguf_type_name` (and every Strata
-    /// surface: fingerprints, catalog, `expert_bytes`) uses.
+    /// The spelling the engine's `gguf_type_name` (and every Strata surface: fingerprints, catalog, `expert_bytes`) uses.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -340,8 +301,7 @@ impl GgmlType {
         }
     }
 
-    /// Values per block (the `QK*` constants of
-    /// `strata-quant-common.h`; 1 for the plain scalar types).
+    /// Values per block (the `QK*` constants of `strata-quant-common.h`; 1 for the plain scalar types).
     #[must_use]
     pub fn elements_per_block(self) -> usize {
         match self {
@@ -383,8 +343,7 @@ impl GgmlType {
         }
     }
 
-    /// Bytes per block — every `static_assert` size of
-    /// `strata-quant-common.h`, mirrored.
+    /// Bytes per block — every `static_assert` size of `strata-quant-common.h`, mirrored.
     #[must_use]
     pub fn bytes_per_block(self) -> usize {
         match self {
@@ -422,15 +381,13 @@ impl GgmlType {
         }
     }
 
-    /// Effective bits per weight (the catalog's `bpw` figure, block
-    /// bytes × 8 / values).
+    /// Effective bits per weight (the catalog's `bpw` figure, block bytes × 8 / values).
     #[must_use]
     pub fn bits_per_weight(self) -> f64 {
         (self.bytes_per_block() as f64 * 8.0) / self.elements_per_block() as f64
     }
 
-    /// Bytes a row of `n` values occupies (n must divide the block
-    /// size, exactly as the engine's geometry asserts).
+    /// Bytes a row of `n` values occupies (n must divide the block size, exactly as the engine's geometry asserts).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] when `n` is not a block multiple.
@@ -445,11 +402,7 @@ impl GgmlType {
         Ok(n / el * self.bytes_per_block() as u64)
     }
 
-    /// Whether [`GgmlType::dequant_row`] decodes this type — the
-    /// engine's `can_dequant` set, minus the IQ1/IQ2/IQ3 family
-    /// (their lattice-grid decoders are the follow-up lane) and
-    /// minus the activation/ternary formats the engine itself never
-    /// dequantizes row-wise (Q8_1, Q8_K, TQ1_0, TQ2_0, Q1_0).
+    /// Whether [`GgmlType::dequant_row`] decodes this type — the engine's `can_dequant` set, minus the IQ1/IQ2/IQ3 family (their lattice-grid decoders are the follow-up lane) and minus the activation/ternary formats the engine itself never dequantizes row-wise (Q8_1, Q8_K, TQ1_0, TQ2_0, Q1_0).
     #[must_use]
     pub fn can_dequant(self) -> bool {
         matches!(
@@ -475,14 +428,10 @@ impl GgmlType {
         )
     }
 
-    /// Reference dequantization of one row of `n` values (n a block
-    /// multiple; `src` exactly [`GgmlType::row_bytes`] long) — the
-    /// engine's scalar reference, ported (same float operations).
+    /// Reference dequantization of one row of `n` values (n a block multiple; `src` exactly [`GgmlType::row_bytes`] long) — the engine's scalar reference, ported (same float operations).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when `n` is not a block multiple
-    /// or `src` has the wrong length; [`Error::Unsupported`] naming
-    /// the type when [`GgmlType::can_dequant`] is false.
+    /// [`Error::InvalidArgument`] when `n` is not a block multiple or `src` has the wrong length; [`Error::Unsupported`] naming the type when [`GgmlType::can_dequant`] is false.
     pub fn dequant_row(self, src: &[u8], out: &mut [f32], n: u64) -> Result<()> {
         ensure!(
             n % self.elements_per_block() as u64 == 0,
@@ -499,12 +448,7 @@ impl GgmlType {
             self.name(),
             src.len()
         );
-        ensure!(
-            out.len() as u64 >= n,
-            InvalidArgument,
-            "output buffer holds {} values for a {n}-value row",
-            out.len()
-        );
+        ensure!(out.len() as u64 >= n, InvalidArgument, "output buffer holds {} values for a {n}-value row", out.len());
         if !self.can_dequant() {
             return Err(Error::UnsupportedDType(format!(
                 "{} dequantization is not implemented yet (block math is: {} bytes per {} values)",
@@ -554,12 +498,7 @@ impl GgmlType {
             GgmlType::Q5_0 => {
                 for b in 0..n / 32 {
                     let d = fp16_to_f32(le_u16(src, b * 22));
-                    let qh = u32::from_le_bytes([
-                        src[b * 22 + 2],
-                        src[b * 22 + 3],
-                        src[b * 22 + 4],
-                        src[b * 22 + 5],
-                    ]);
+                    let qh = u32::from_le_bytes([src[b * 22 + 2], src[b * 22 + 3], src[b * 22 + 4], src[b * 22 + 5]]);
                     let qs = &src[b * 22 + 6..b * 22 + 22];
                     for j in 0..16 {
                         let xh0 = ((qh >> j) << 4) & 0x10;
@@ -575,12 +514,7 @@ impl GgmlType {
                 for b in 0..n / 32 {
                     let d = fp16_to_f32(le_u16(src, b * 24));
                     let m = fp16_to_f32(le_u16(src, b * 24 + 2));
-                    let qh = u32::from_le_bytes([
-                        src[b * 24 + 4],
-                        src[b * 24 + 5],
-                        src[b * 24 + 6],
-                        src[b * 24 + 7],
-                    ]);
+                    let qh = u32::from_le_bytes([src[b * 24 + 4], src[b * 24 + 5], src[b * 24 + 6], src[b * 24 + 7]]);
                     let qs = &src[b * 24 + 8..b * 24 + 24];
                     for j in 0..16 {
                         let xh0 = ((qh >> j) << 4) & 0x10;
@@ -682,8 +616,7 @@ fn le_u16(src: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([src[at], src[at + 1]])
 }
 
-/// ggml's 6-bit (scale, min) pair reader of the Q4_K/Q5_K scales
-/// bytes (`get_scale_min_k4`).
+/// ggml's 6-bit (scale, min) pair reader of the Q4_K/Q5_K scales bytes (`get_scale_min_k4`).
 fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
@@ -730,8 +663,7 @@ fn dequant_q2k(src: &[u8], out: &mut [f32], n: usize) {
     }
 }
 
-/// Q3_K: {hmask[32], qs[64], scales[12], d} — 16 groups of 16, the
-/// high bit of each 4-bit value in `hmask`.
+/// Q3_K: {hmask[32], qs[64], scales[12], d} — 16 groups of 16, the high bit of each 4-bit value in `hmask`.
 fn dequant_q3k(src: &[u8], out: &mut [f32], n: usize) {
     const KMASK1: u32 = 0x0303_0303;
     const KMASK2: u32 = 0x0f0f_0f0f;
@@ -876,18 +808,11 @@ fn dequant_q6k(src: &[u8], out: &mut [f32], n: usize) {
             let sc = base + 192 + g * 8;
             for l in 0..32 {
                 let is = l / 16;
-                let q1 = (((src[ql + l] & 0x0f) as u32) | (((src[qh + l]) & 3) as u32) << 4) as i8
-                    as i32
-                    - 32;
-                let q2 = (((src[ql + l + 32] & 0x0f) as u32)
-                    | (((src[qh + l] >> 2) & 3) as u32) << 4) as i8 as i32
-                    - 32;
-                let q3 = (((src[ql + l] >> 4) as u32) | (((src[qh + l] >> 4) & 3) as u32) << 4)
-                    as i8 as i32
-                    - 32;
-                let q4 = (((src[ql + l + 32] >> 4) as u32) | (((src[qh + l] >> 6) & 3) as u32) << 4)
-                    as i8 as i32
-                    - 32;
+                let q1 = (((src[ql + l] & 0x0f) as u32) | (((src[qh + l]) & 3) as u32) << 4) as i8 as i32 - 32;
+                let q2 =
+                    (((src[ql + l + 32] & 0x0f) as u32) | (((src[qh + l] >> 2) & 3) as u32) << 4) as i8 as i32 - 32;
+                let q3 = (((src[ql + l] >> 4) as u32) | (((src[qh + l] >> 4) & 3) as u32) << 4) as i8 as i32 - 32;
+                let q4 = (((src[ql + l + 32] >> 4) as u32) | (((src[qh + l] >> 6) & 3) as u32) << 4) as i8 as i32 - 32;
                 out[y + l] = d * f32::from(src[sc + is] as i8) * q1 as f32;
                 out[y + l + 32] = d * f32::from(src[sc + is + 2] as i8) * q2 as f32;
                 out[y + l + 64] = d * f32::from(src[sc + is + 4] as i8) * q3 as f32;
@@ -902,16 +827,11 @@ fn dequant_q6k(src: &[u8], out: &mut [f32], n: usize) {
 // SkCode — the .strata native codecs
 // ---------------------------------------------------------------------------
 
-/// The `.strata` expert-body codec (`enum class SkCode`,
-/// `sk_codecs.hpp`). Values 0–8 are the 256-weight super-block
-/// codecs (6-byte header: fp16 `d` + four u8 sub-group scales
-/// `u[0..4]`, payload after); 15/16 are the v1.1 lossless native
-/// codecs; 20 wraps raw ggml block bodies.
+/// The `.strata` expert-body codec (`enum class SkCode`, `sk_codecs.hpp`). Values 0–8 are the 256-weight super-block codecs (6-byte header: fp16 `d` + four u8 sub-group scales `u[0..4]`, payload after); 15/16 are the v1.1 lossless native codecs; 20 wraps raw ggml block bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SkCode {
-    /// 48 B: 6 B hdr + 40 B 4D-lattice 5-bit indices + 2 B fine
-    /// nibble multipliers.
+    /// 48 B: 6 B hdr + 40 B 4D-lattice 5-bit indices + 2 B fine nibble multipliers.
     S1_25 = 0,
     /// 58 B: 6 B hdr + 52 B base-3 ternary, 5 trits/byte.
     S1_5 = 1,
@@ -927,15 +847,11 @@ pub enum SkCode {
     S6K = 6,
     /// 262 B: 6 B hdr + 256 B 8-bit signed q in [-127..127].
     S8K = 8,
-    /// Lossless NVFP4: E2M1 nibbles + F8_E4M3/16w block scales +
-    /// F32 amax/denom (.strata v1.1).
+    /// Lossless NVFP4: E2M1 nibbles + F8_E4M3/16w block scales + F32 amax/denom (.strata v1.1).
     Sf4 = 15,
-    /// Lossless MXFP8: F8_E4M3 weights + UE8M0/32w block scales
-    /// (.strata v1.1).
+    /// Lossless MXFP8: F8_E4M3 weights + UE8M0/32w block scales (.strata v1.1).
     Mx8 = 16,
-    /// Lossless native GGUF block expert body (Q8_0/Q4_K/Q5_K/
-    /// Q6_K/IQ3_S/IQ4_NL/IQ4_XS/MXFP4), behind a
-    /// [`GgufExpertHeader`].
+    /// Lossless native GGUF block expert body (Q8_0/Q4_K/Q5_K/ Q6_K/IQ3_S/IQ4_NL/IQ4_XS/MXFP4), behind a [`GgufExpertHeader`].
     GgufRaw = 20,
 }
 
@@ -983,8 +899,7 @@ impl SkCode {
         }
     }
 
-    /// `superblock_bytes` (the S_K codecs; 0 for the others, whose
-    /// row layout is not a 6-byte-header super-block).
+    /// `superblock_bytes` (the S_K codecs; 0 for the others, whose row layout is not a 6-byte-header super-block).
     #[must_use]
     pub fn superblock_bytes(self) -> usize {
         match self {
@@ -1006,9 +921,7 @@ impl SkCode {
     /// Bytes one row of `n` weights occupies in this codec.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when `n` is not a 256 multiple
-    /// (S_K) or a 16/32 multiple (SF4/MX8); [`Error::Unsupported`]
-    /// for GGUF_RAW, whose length is the header's to say.
+    /// [`Error::InvalidArgument`] when `n` is not a 256 multiple (S_K) or a 16/32 multiple (SF4/MX8); [`Error::Unsupported`] for GGUF_RAW, whose length is the header's to say.
     pub fn row_bytes(self, n: u64) -> Result<u64> {
         match self {
             SkCode::S1_25
@@ -1029,32 +942,22 @@ impl SkCode {
             }
             SkCode::Sf4 => {
                 // E2M1 nibbles + one E4M3 scale per 16 weights.
-                ensure!(
-                    n % 16 == 0,
-                    InvalidArgument,
-                    "SF4 row length {n} is not a multiple of 16"
-                );
+                ensure!(n % 16 == 0, InvalidArgument, "SF4 row length {n} is not a multiple of 16");
                 Ok(n / 2 + n / 16)
             }
             SkCode::Mx8 => {
                 // E4M3 bytes + one UE8M0 scale per 32 weights.
-                ensure!(
-                    n % 32 == 0,
-                    InvalidArgument,
-                    "MX8 row length {n} is not a multiple of 32"
-                );
+                ensure!(n % 32 == 0, InvalidArgument, "MX8 row length {n} is not a multiple of 32");
                 Ok(n + n / 32)
             }
             SkCode::GgufRaw => Err(Error::UnsupportedDType(
-                "GGUF_RAW row length is the GgufExpertHeader's to say (gu/dn types, per-expert scales)"
-                    .to_string(),
+                "GGUF_RAW row length is the GgufExpertHeader's to say (gu/dn types, per-expert scales)".to_string(),
             )),
         }
     }
 }
 
-/// The 32-byte aligned header prepended to `SkCode::GgufRaw` expert
-/// bodies (`struct GgufExpertHeader`, `sk_codecs.hpp`).
+/// The 32-byte aligned header prepended to `SkCode::GgufRaw` expert bodies (`struct GgufExpertHeader`, `sk_codecs.hpp`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GgufExpertHeader {
     /// `0x47475546` ("GGUF" little-endian).
@@ -1063,8 +966,7 @@ pub struct GgufExpertHeader {
     pub gu_type: GgmlType,
     /// ggml type of the down weights.
     pub dn_type: GgmlType,
-    /// Bit 0: 1 = interleaved (even rows gate, odd rows up), 0 =
-    /// split ([gate rows 0..F-1; up rows F..2F-1]).
+    /// Bit 0: 1 = interleaved (even rows gate, odd rows up), 0 = split ([gate rows 0..F-1; up rows F..2F-1]).
     pub flags: u32,
     /// Per-expert scale for gate (1.0 when absent).
     pub gate_scale: f32,
@@ -1083,35 +985,19 @@ impl GgufExpertHeader {
     /// Parse the 32-byte header.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on the wrong length or magic, or
-    /// unknown ggml type ids.
+    /// [`Error::InvalidArgument`] on the wrong length or magic, or unknown ggml type ids.
     pub fn parse(bytes: &[u8]) -> Result<GgufExpertHeader> {
-        ensure!(
-            bytes.len() >= 32,
-            InvalidArgument,
-            "GgufExpertHeader needs 32 bytes (got {})",
-            bytes.len()
-        );
+        ensure!(bytes.len() >= 32, InvalidArgument, "GgufExpertHeader needs 32 bytes (got {})", bytes.len());
         let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        ensure!(
-            magic == Self::MAGIC,
-            InvalidArgument,
-            "GgufExpertHeader magic is not GGUF (got {magic:#x})"
-        );
+        ensure!(magic == Self::MAGIC, InvalidArgument, "GgufExpertHeader magic is not GGUF (got {magic:#x})");
         let gu_raw = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let dn_raw = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         Ok(GgufExpertHeader {
             magic,
-            gu_type: GgmlType::from_id(gu_raw).ok_or_else(|| {
-                Error::invalid(format!(
-                    "GgufExpertHeader gu_type id {gu_raw} is not a ggml type"
-                ))
-            })?,
-            dn_type: GgmlType::from_id(dn_raw).ok_or_else(|| {
-                Error::invalid(format!(
-                    "GgufExpertHeader dn_type id {dn_raw} is not a ggml type"
-                ))
-            })?,
+            gu_type: GgmlType::from_id(gu_raw)
+                .ok_or_else(|| Error::invalid(format!("GgufExpertHeader gu_type id {gu_raw} is not a ggml type")))?,
+            dn_type: GgmlType::from_id(dn_raw)
+                .ok_or_else(|| Error::invalid(format!("GgufExpertHeader dn_type id {dn_raw} is not a ggml type")))?,
             flags: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
             gate_scale: f32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
             up_scale: f32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
@@ -1121,10 +1007,7 @@ impl GgufExpertHeader {
     }
 }
 
-/// The S1_25 4D-lattice codebook (`kS125Codebook`, exact match to
-/// `S125_CODEBOOK` in `tools/squant/codecs.py`): 32 entries × 4
-/// values, 5-bit indices — 16 sign corners, 8 axis magnitudes, the
-/// zero, 7 paired corners.
+/// The S1_25 4D-lattice codebook (`kS125Codebook`, exact match to `S125_CODEBOOK` in `tools/squant/codecs.py`): 32 entries × 4 values, 5-bit indices — 16 sign corners, 8 axis magnitudes, the zero, 7 paired corners.
 const S125_CODEBOOK: [[i8; 4]; 32] = [
     [-1, -1, -1, -1],
     [-1, -1, -1, 1],
@@ -1160,9 +1043,7 @@ const S125_CODEBOOK: [[i8; 4]; 32] = [
     [2, 0, 2, 0],
 ];
 
-/// The base-3 ternary decode of one S1_5 payload byte
-/// (`Trit5Table`: value j of byte b is (b / 3^j) % 3 - 1; bytes
-/// 243–255 are unused, and byte 51 reuses trit 0 for q[255]).
+/// The base-3 ternary decode of one S1_5 payload byte (`Trit5Table`: value j of byte b is (b / 3^j) % 3 - 1; bytes 243–255 are unused, and byte 51 reuses trit 0 for q[255]).
 #[must_use]
 pub fn trit5(byte: u8, j: usize) -> i8 {
     let mut x = u32::from(byte);
@@ -1172,9 +1053,7 @@ pub fn trit5(byte: u8, j: usize) -> i8 {
     ((x % 3) as i32 - 1) as i8
 }
 
-/// Reference dequantization of one S_K super-block payload
-/// (`dequant_sk_row`): header = fp16 `d` + four u8 sub-group scales
-/// (effective scale `d · u[g]/255`), then the codec payload.
+/// Reference dequantization of one S_K super-block payload (`dequant_sk_row`): header = fp16 `d` + four u8 sub-group scales (effective scale `d · u[g]/255`), then the codec payload.
 fn dequant_sk_superblock(code: SkCode, block: &[u8], out: &mut [f32; 256]) {
     let d = fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     let u = [block[2], block[3], block[4], block[5]];
@@ -1316,8 +1195,7 @@ fn dequant_sk_superblock(code: SkCode, block: &[u8], out: &mut [f32; 256]) {
     }
 }
 
-/// Exact dequantization of `n` weights (a 256 multiple) from S_K
-/// wire bytes (`dequant_sk_row`).
+/// Exact dequantization of `n` weights (a 256 multiple) from S_K wire bytes (`dequant_sk_row`).
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] on wrong lengths or an unknown code.
@@ -1338,12 +1216,7 @@ pub fn dequant_sk_row(raw: &[u8], code: SkCode, out: &mut [f32], n: u64) -> Resu
         n_sb * sb,
         raw.len()
     );
-    ensure!(
-        out.len() >= n as usize,
-        InvalidArgument,
-        "output buffer holds {} values for a {n}-value row",
-        out.len()
-    );
+    ensure!(out.len() >= n as usize, InvalidArgument, "output buffer holds {} values for a {n}-value row", out.len());
     let mut block = [0f32; 256];
     for s in 0..n_sb {
         dequant_sk_superblock(code, &raw[s * sb..], &mut block);
@@ -1352,24 +1225,13 @@ pub fn dequant_sk_row(raw: &[u8], code: SkCode, out: &mut [f32], n: u64) -> Resu
     Ok(())
 }
 
-/// SF4 (lossless NVFP4) row decode: `packed_e2m1` holds one nibble
-/// per weight (low nibble first), `scales_e4m3` one E4M3FN scale per
-/// 16 weights, `outer_scale` the amax/denom (`dequant_sf4_row`).
+/// SF4 (lossless NVFP4) row decode: `packed_e2m1` holds one nibble per weight (low nibble first), `scales_e4m3` one E4M3FN scale per 16 weights, `outer_scale` the amax/denom (`dequant_sf4_row`).
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] on wrong lengths.
-pub fn dequant_sf4_row(
-    packed_e2m1: &[u8],
-    scales_e4m3: &[u8],
-    outer_scale: f32,
-    out: &mut [f32],
-) -> Result<()> {
+pub fn dequant_sf4_row(packed_e2m1: &[u8], scales_e4m3: &[u8], outer_scale: f32, out: &mut [f32]) -> Result<()> {
     let ncols = out.len();
-    ensure!(
-        ncols % 16 == 0,
-        InvalidArgument,
-        "SF4 row length {ncols} is not a multiple of 16"
-    );
+    ensure!(ncols % 16 == 0, InvalidArgument, "SF4 row length {ncols} is not a multiple of 16");
     ensure!(
         packed_e2m1.len() * 2 >= ncols,
         InvalidArgument,
@@ -1395,18 +1257,13 @@ pub fn dequant_sf4_row(
     Ok(())
 }
 
-/// MX8 (lossless MXFP8) row decode: E4M3FN weight bytes with one
-/// UE8M0 scale per 32 (`dequant_mx8_row`).
+/// MX8 (lossless MXFP8) row decode: E4M3FN weight bytes with one UE8M0 scale per 32 (`dequant_mx8_row`).
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] on wrong lengths.
 pub fn dequant_mx8_row(weights_e4m3: &[u8], scales_ue8m0: &[u8], out: &mut [f32]) -> Result<()> {
     let ncols = out.len();
-    ensure!(
-        ncols % 32 == 0,
-        InvalidArgument,
-        "MX8 row length {ncols} is not a multiple of 32"
-    );
+    ensure!(ncols % 32 == 0, InvalidArgument, "MX8 row length {ncols} is not a multiple of 32");
     ensure!(
         weights_e4m3.len() >= ncols,
         InvalidArgument,

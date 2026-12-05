@@ -1,12 +1,6 @@
-//! The Strata model catalog, generically parsed — so **a family
-//! Strata adds tomorrow parses without a code change here**: the
-//! catalog is data, not code, on their side too (the Terminal loads
-//! setup.py's tables; the desktop app reads them through
-//! `tools/strata_mcp.py`; the fingerprints JSON is what `strata
-//! scan` identifies folders by).
+//! The Strata model catalog, generically parsed — so **a family Strata adds tomorrow parses without a code change here**: the catalog is data, not code, on their side too (the Terminal loads setup.py's tables; the desktop app reads them through `tools/strata_mcp.py`; the fingerprints JSON is what `strata scan` identifies folders by).
 //!
-//! Two schemas, both read out of `terminal/data/` of the v0.2.28
-//! tree and pinned by tests against fixtures extracted from it:
+//! Two schemas, both read out of `terminal/data/` of the v0.2.28 tree and pinned by tests against fixtures extracted from it:
 //!
 //! * **`gguf_fingerprints.json`** — `"family/model"` → the build's
 //!   fingerprint: the `arch`, the tensor count, the total `bytes`,
@@ -24,10 +18,7 @@
 //!   `sources` themselves (`kind: http` / `http-parts`, a `base`
 //!   URL).
 //!
-//! [`scan_folder`] mirrors the core of `strata scan` /
-//! `strata_control/model_scan.py`: for a folder's `.gguf` / `.strata`
-//! files, the builds it holds (found + missing files, `can_start`,
-//! the download still needed) and the files no build claims.
+//! [`scan_folder`] mirrors the core of `strata scan` / `strata_control/model_scan.py`: for a folder's `.gguf` / `.strata` files, the builds it holds (found + missing files, `can_start`, the download still needed) and the files no build claims.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,8 +26,7 @@ use std::path::Path;
 use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
 
-/// One catalog build: the fingerprint of one family + model (pack)
-/// combination.
+/// One catalog build: the fingerprint of one family + model (pack) combination.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fingerprint {
     /// The `general.architecture` of the build's GGUFs.
@@ -45,8 +35,7 @@ pub struct Fingerprint {
     pub tensors: u64,
     /// The total bytes of the build's files.
     pub bytes: u64,
-    /// Expert-weight bytes per quant format in the pack (a pack
-    /// mixes formats layer by layer).
+    /// Expert-weight bytes per quant format in the pack (a pack mixes formats layer by layer).
     pub expert_bytes: BTreeMap<String, u64>,
     /// Effective bits per expert weight.
     pub experts_bpw: Option<f64>,
@@ -65,19 +54,14 @@ pub struct Fingerprints {
 }
 
 impl Fingerprints {
-    /// Parses the fingerprints JSON (every entry; unknown keys are
-    /// ignored, unknown `arch` strings pass through — a family we
-    /// do not know yet is still identified).
+    /// Parses the fingerprints JSON (every entry; unknown keys are ignored, unknown `arch` strings pass through — a family we do not know yet is still identified).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed JSON or a build entry
-    /// that is not the schema's object.
+    /// [`Error::InvalidArgument`] on malformed JSON or a build entry that is not the schema's object.
     pub fn parse(text: &str) -> Result<Fingerprints> {
         let root = Json::parse(text)?;
         let Json::Obj(entries) = root else {
-            return Err(Error::invalid(
-                "gguf_fingerprints.json must be an object of family/model entries",
-            ));
+            return Err(Error::invalid("gguf_fingerprints.json must be an object of family/model entries"));
         };
         let mut builds = BTreeMap::new();
         for (key, value) in entries {
@@ -87,9 +71,7 @@ impl Fingerprints {
                 continue;
             }
             let Json::Obj(pairs) = value else {
-                return Err(Error::invalid(format!(
-                    "fingerprint {key:?} is not an object"
-                )));
+                return Err(Error::invalid(format!("fingerprint {key:?} is not an object")));
             };
             let get_str = |name: &str| -> Result<String> {
                 pairs
@@ -134,16 +116,15 @@ impl Fingerprints {
                     .map(|o| o.unwrap_or(0.0))
             };
             let mut expert_bytes = BTreeMap::new();
-            if let Some((_, Json::Obj(per_quant))) = pairs.iter().find(|(k, _)| k == "expert_bytes")
-            {
+            if let Some((_, Json::Obj(per_quant))) = pairs.iter().find(|(k, _)| k == "expert_bytes") {
                 for (q, b) in per_quant {
                     let bytes = match b {
                         Json::U64(n) => *n,
                         Json::F64(n) => *n as u64,
                         other => {
                             return Err(Error::invalid(format!(
-                            "fingerprint {key:?} expert_bytes[{q:?}] is not a number ({other:?})"
-                        )))
+                                "fingerprint {key:?} expert_bytes[{q:?}] is not a number ({other:?})"
+                            )))
                         }
                     };
                     expert_bytes.insert(q.clone(), bytes);
@@ -193,23 +174,19 @@ impl Fingerprints {
 /// One download source of a family.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
-    /// `http` (one file per URL) or `http-parts` (a sharded file
-    /// under one base).
+    /// `http` (one file per URL) or `http-parts` (a sharded file under one base).
     pub kind: String,
     /// The base URL the file names resolve under.
     pub base: String,
 }
 
-/// The parsed `<family>-sources.json` (the download sources with
-/// the release switch).
+/// The parsed `<family>-sources.json` (the download sources with the release switch).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FamilySources {
     /// The note (their own words; carried for diagnostics).
     pub note: String,
     /// **The release switch**: `true` = the family is in every
-    /// model list and the sources are used in order; `false` = not
-    /// published, offered only for files on the disk, a source set
-    /// by hand, or the family's `STRATA_*_SHOW=1`.
+    /// model list and the sources are used in order; `false` = not published, offered only for files on the disk, a source set by hand, or the family's `STRATA_*_SHOW=1`.
     pub released: bool,
     /// The sources, in order.
     pub sources: Vec<Source>,
@@ -219,8 +196,7 @@ impl FamilySources {
     /// Parses a sources JSON.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed JSON or a source entry
-    /// that is not the schema's object.
+    /// [`Error::InvalidArgument`] on malformed JSON or a source entry that is not the schema's object.
     pub fn parse(text: &str) -> Result<FamilySources> {
         let root = Json::parse(text)?;
         let Json::Obj(pairs) = root else {
@@ -256,11 +232,7 @@ impl FamilySources {
                                 _ => {}
                             }
                         }
-                        ensure!(
-                            !base.is_empty(),
-                            InvalidArgument,
-                            "a source carries no base URL"
-                        );
+                        ensure!(!base.is_empty(), InvalidArgument, "a source carries no base URL");
                         out.sources.push(Source { kind, base });
                     }
                 }
@@ -274,15 +246,13 @@ impl FamilySources {
 /// One file a scan found (or misses).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScannedFile {
-    /// The role the file plays (`model`, `draft`, `vision`, `loop`,
-    /// `other`).
+    /// The role the file plays (`model`, `draft`, `vision`, `loop`, `other`).
     pub role: String,
     /// The file name (relative to the folder).
     pub name: String,
     /// The byte size (`None` for a missing file).
     pub bytes: Option<u64>,
-    /// `size` (the total matched the fingerprint), `not_pinned` (an
-    /// own build), or `missing`.
+    /// `size` (the total matched the fingerprint), `not_pinned` (an own build), or `missing`.
     pub verified: &'static str,
 }
 
@@ -297,17 +267,13 @@ pub struct ScanBuild {
     pub missing: Vec<ScannedFile>,
     /// Whether the folder holds everything the build needs.
     pub can_start: bool,
-    /// GB still to download for the missing files (`0.0` when
-    /// nothing is missing; the fingerprint carries the build total,
-    /// not per-file sizes, so a partial download's remainder is not
-    /// computable from the catalog alone).
+    /// GB still to download for the missing files (`0.0` when nothing is missing; the fingerprint carries the build total, not per-file sizes, so a partial download's remainder is not computable from the catalog alone).
     pub download_gb: f64,
     /// The person's own build (no fingerprint claims it).
     pub custom: bool,
 }
 
-/// The result of scanning a folder (the `strata scan` core
-/// decision).
+/// The result of scanning a folder (the `strata scan` core decision).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanResult {
     /// The builds the folder's files make up.
@@ -316,15 +282,9 @@ pub struct ScanResult {
     pub other: Vec<ScannedFile>,
 }
 
-/// Scans a folder listing (names + byte sizes — the caller walks
-/// the directory; this mirrors the pure decision core of
-/// `model_scan.py`, no I/O here) against the fingerprints.
+/// Scans a folder listing (names + byte sizes — the caller walks the directory; this mirrors the pure decision core of `model_scan.py`, no I/O here) against the fingerprints.
 ///
-/// A folder **is** a build when it holds every file of that build's
-/// fingerprint (by name); the missing ones are named; a `.gguf` /
-/// `.strata` file no fingerprint claims is the person's own build
-/// (`custom`, never a failure — the release notes' "Use model
-/// files I have").
+/// A folder **is** a build when it holds every file of that build's fingerprint (by name); the missing ones are named; a `.gguf` / `.strata` file no fingerprint claims is the person's own build (`custom`, never a failure — the release notes' "Use model files I have").
 #[must_use]
 pub fn scan_folder(files: &[(String, u64)], fingerprints: &Fingerprints) -> ScanResult {
     // Fingerprints name files with their quant-subdir prefix
@@ -394,27 +354,14 @@ pub fn scan_folder(files: &[(String, u64)], fingerprints: &Fingerprints) -> Scan
         .iter()
         .filter(|(n, _)| !claimed.iter().any(|c| c == n))
         .map(|(n, b)| {
-            let role = if n.ends_with(".strata") || n.ends_with(".gguf") {
-                "model"
-            } else {
-                "other"
-            };
-            ScannedFile {
-                role: role.to_string(),
-                name: n.clone(),
-                bytes: Some(*b),
-                verified: "not_pinned",
-            }
+            let role = if n.ends_with(".strata") || n.ends_with(".gguf") { "model" } else { "other" };
+            ScannedFile { role: role.to_string(), name: n.clone(), bytes: Some(*b), verified: "not_pinned" }
         })
         .collect();
     // An own build: .gguf / .strata files no fingerprint claims.
     let has_model_files = other.iter().any(|f| f.role == "model");
     if has_model_files {
-        let model_files: Vec<ScannedFile> = other
-            .iter()
-            .filter(|f| f.role == "model")
-            .cloned()
-            .collect();
+        let model_files: Vec<ScannedFile> = other.iter().filter(|f| f.role == "model").cloned().collect();
         builds.push(ScanBuild {
             key: "custom".to_string(),
             files: model_files.clone(),
@@ -427,28 +374,21 @@ pub fn scan_folder(files: &[(String, u64)], fingerprints: &Fingerprints) -> Scan
     ScanResult { builds, other }
 }
 
-/// Reads a directory listing for [`scan_folder`]: the `.gguf` /
-/// `.strata` (and the MTP / Vision / Loop companions) files with
-/// their sizes.
+/// Reads a directory listing for [`scan_folder`]: the `.gguf` / `.strata` (and the MTP / Vision / Loop companions) files with their sizes.
 ///
 /// # Errors
 /// [`Error::Io`] when the folder cannot be read.
 pub fn list_model_dir(dir: impl AsRef<Path>) -> Result<Vec<(String, u64)>> {
     let dir = dir.as_ref();
     let mut out = Vec::new();
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| Error::Io(format!("read {}: {e}", dir.display())))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| Error::Io(format!("read {}: {e}", dir.display())))?;
     for entry in entries {
         let entry = entry.map_err(|e| Error::Io(format!("read {}: {e}", dir.display())))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with(".gguf") || name.ends_with(".strata") || name.ends_with(".safetensors"))
-        {
+        if !(name.ends_with(".gguf") || name.ends_with(".strata") || name.ends_with(".safetensors")) {
             continue;
         }
-        let len = entry
-            .metadata()
-            .map_err(|e| Error::Io(format!("stat {dir:?}/{name}: {e}")))?
-            .len();
+        let len = entry.metadata().map_err(|e| Error::Io(format!("stat {dir:?}/{name}: {e}")))?.len();
         out.push((name, len));
     }
     out.sort();

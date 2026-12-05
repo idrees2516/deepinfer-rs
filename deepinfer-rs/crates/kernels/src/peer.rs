@@ -1,9 +1,6 @@
 //! NVLink / Infinity Fabric **peer collectives for expert parallelism**.
 //!
-//! This is the single-process multi-GPU counterpart of the CPU
-//! [`deepinfer-ep`](deepinfer_ep) crate's dispatch/combine, built directly
-//! on the peer-access primitives of [`deepinfer_gpu`] — the layer the
-//! NVL72/GB300 NVLink5 domain (130 TB/s rack bisection) exists for:
+//! This is the single-process multi-GPU counterpart of the CPU [`deepinfer-ep`](deepinfer_ep) crate's dispatch/combine, built directly on the peer-access primitives of [`deepinfer_gpu`] — the layer the NVL72/GB300 NVLink5 domain (130 TB/s rack bisection) exists for:
 //!
 //! 1. **Planning on the host** ([`build_send_plan`]): routing results are
 //!    tiny (`tokens × K` i32), so each rank reads its `topk_idx` back and
@@ -27,13 +24,7 @@
 //!    home, and the standard [`Kernels::moe_combine`] applies the routing
 //!    weights (fixed k-ascending accumulation — deterministic).
 //!
-//! The v1 trade-offs (documented, matching the reference-first posture of
-//! this workspace): the receive side keeps the raw
-//! `(sender, token, k)` row order with per-row expert metadata for the
-//! caller's aligned scatter, and the plans involve one small `topk_idx`
-//! read-back per rank per step. Upgrading to NVSHMEM-style symmetric
-//! buffers with sender-side RDMA directly into the aligned layout is the
-//! follow-up the docs/GPU.md upgrade table tracks.
+//! The v1 trade-offs (documented, matching the reference-first posture of this workspace): the receive side keeps the raw `(sender, token, k)` row order with per-row expert metadata for the caller's aligned scatter, and the plans involve one small `topk_idx` read-back per rank per step. Upgrading to NVSHMEM-style symmetric buffers with sender-side RDMA directly into the aligned layout is the follow-up the docs/GPU.md upgrade table tracks.
 
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_gpu::{Buffer, Device, Event, Stream};
@@ -51,9 +42,7 @@ pub struct SendSlot {
     pub expert: u32,
 }
 
-/// A rank's send plan: which (token, k) pairs go to which destination
-/// rank, in the deterministic `(destination, token asc, k asc)` order the
-/// packed send buffer is laid out in.
+/// A rank's send plan: which (token, k) pairs go to which destination rank, in the deterministic `(destination, token asc, k asc)` order the packed send buffer is laid out in.
 #[derive(Debug, Clone, Default)]
 pub struct SendPlan {
     /// Per destination rank: the slots destined there (token-asc, k-asc).
@@ -64,8 +53,7 @@ pub struct SendPlan {
     pub total: usize,
 }
 
-/// Owner rank of `expert` under block-contiguous ownership (the
-/// `deepinfer-ep` contract: `e * world / num_experts`).
+/// Owner rank of `expert` under block-contiguous ownership (the `deepinfer-ep` contract: `e * world / num_experts`).
 pub fn expert_owner(expert: usize, num_experts: usize, world: usize) -> usize {
     if world <= 1 {
         return 0;
@@ -75,10 +63,7 @@ pub fn expert_owner(expert: usize, num_experts: usize, world: usize) -> usize {
 
 /// Builds the send plan of one rank from its routing result.
 ///
-/// `topk_idx`: `[tokens, k]` (entries `< 0` are padding and are skipped,
-/// matching the dispatch kernels). Rows of the packed send buffer are
-/// ordered `(destination asc, token asc, k asc)` — a deterministic total
-/// order, so identical inputs give bit-identical plans.
+/// `topk_idx`: `[tokens, k]` (entries `< 0` are padding and are skipped, matching the dispatch kernels). Rows of the packed send buffer are ordered `(destination asc, token asc, k asc)` — a deterministic total order, so identical inputs give bit-identical plans.
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] on shape/ownership-domain violations.
@@ -90,26 +75,11 @@ pub fn build_send_plan(
     num_experts: usize,
 ) -> Result<SendPlan> {
     ensure!(world >= 1, InvalidArgument, "world must be >= 1");
-    ensure!(
-        num_experts >= 1,
-        InvalidArgument,
-        "num_experts must be >= 1"
-    );
+    ensure!(num_experts >= 1, InvalidArgument, "num_experts must be >= 1");
     ensure!(k >= 1, InvalidArgument, "k must be >= 1");
-    let n = tokens
-        .checked_mul(k)
-        .ok_or_else(|| Error::CapacityExceeded("tokens*k overflows".into()))?;
-    ensure!(
-        topk_idx.len() == n,
-        DimensionMismatch,
-        "topk_idx has {} entries, expected tokens*k = {n}",
-        topk_idx.len()
-    );
-    let mut plan = SendPlan {
-        per_dst: vec![Vec::new(); world],
-        offsets: vec![0usize; world + 1],
-        total: 0,
-    };
+    let n = tokens.checked_mul(k).ok_or_else(|| Error::CapacityExceeded("tokens*k overflows".into()))?;
+    ensure!(topk_idx.len() == n, DimensionMismatch, "topk_idx has {} entries, expected tokens*k = {n}", topk_idx.len());
+    let mut plan = SendPlan { per_dst: vec![Vec::new(); world], offsets: vec![0usize; world + 1], total: 0 };
     for t in 0..tokens {
         for kk in 0..k {
             let e = topk_idx[t * k + kk];
@@ -117,17 +87,9 @@ pub fn build_send_plan(
                 continue; // padding
             }
             let e = e as usize;
-            ensure!(
-                e < num_experts,
-                OutOfRange,
-                "expert id {e} outside [0, {num_experts})"
-            );
+            ensure!(e < num_experts, OutOfRange, "expert id {e} outside [0, {num_experts})");
             let dst = expert_owner(e, num_experts, world);
-            plan.per_dst[dst].push(SendSlot {
-                token: t as u32,
-                k: kk as u32,
-                expert: e as u32,
-            });
+            plan.per_dst[dst].push(SendSlot { token: t as u32, k: kk as u32, expert: e as u32 });
         }
     }
     for d in 0..world {
@@ -138,13 +100,9 @@ pub fn build_send_plan(
     Ok(plan)
 }
 
-/// An all-pairs peer-access mesh of devices plus the per-rank EP streams
-/// and barrier events the collectives schedule on.
+/// An all-pairs peer-access mesh of devices plus the per-rank EP streams and barrier events the collectives schedule on.
 ///
-/// All devices must come from the same backend (an NVL72 domain or an
-/// Infinity Fabric island). Peer access is enabled for every ordered pair;
-/// pairs that cannot address each other fail construction with a clear
-/// error (the caller can then fall back to routing through the host).
+/// All devices must come from the same backend (an NVL72 domain or an Infinity Fabric island). Peer access is enabled for every ordered pair; pairs that cannot address each other fail construction with a clear error (the caller can then fall back to routing through the host).
 pub struct PeerMesh {
     devices: Vec<Device>,
     streams: Vec<Stream>,
@@ -155,32 +113,18 @@ impl std::fmt::Debug for PeerMesh {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PeerMesh")
             .field("world", &self.devices.len())
-            .field(
-                "devices",
-                &self
-                    .devices
-                    .iter()
-                    .map(|d| d.props().name.clone())
-                    .collect::<Vec<_>>(),
-            )
+            .field("devices", &self.devices.iter().map(|d| d.props().name.clone()).collect::<Vec<_>>())
             .finish()
     }
 }
 
 impl PeerMesh {
-    /// Builds the mesh: enables all-pairs peer access, creates one EP
-    /// stream and one barrier event per rank.
+    /// Builds the mesh: enables all-pairs peer access, creates one EP stream and one barrier event per rank.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on an empty / mixed-backend device list;
-    /// [`Error::Internal`] when a pair cannot access each other over the
-    /// fabric or a stream/event cannot be created.
+    /// [`Error::InvalidArgument`] on an empty / mixed-backend device list; [`Error::Internal`] when a pair cannot access each other over the fabric or a stream/event cannot be created.
     pub fn new(devices: &[Device]) -> Result<PeerMesh> {
-        ensure!(
-            !devices.is_empty(),
-            InvalidArgument,
-            "PeerMesh needs at least one device"
-        );
+        ensure!(!devices.is_empty(), InvalidArgument, "PeerMesh needs at least one device");
         let backend = devices[0].backend();
         for (i, d) in devices.iter().enumerate() {
             ensure!(
@@ -197,26 +141,13 @@ impl PeerMesh {
                     continue;
                 }
                 a.enable_peer_access(b).map_err(|e| {
-                    Error::internal(format!(
-                        "peer access {i} -> {j} unavailable ({}): {e}",
-                        b.props().name
-                    ))
+                    Error::internal(format!("peer access {i} -> {j} unavailable ({}): {e}", b.props().name))
                 })?;
             }
         }
-        let streams = devices
-            .iter()
-            .map(|d| d.stream())
-            .collect::<Result<Vec<_>>>()?;
-        let events = devices
-            .iter()
-            .map(|d| d.event())
-            .collect::<Result<Vec<_>>>()?;
-        Ok(PeerMesh {
-            devices: devices.to_vec(),
-            streams,
-            events,
-        })
+        let streams = devices.iter().map(|d| d.stream()).collect::<Result<Vec<_>>>()?;
+        let events = devices.iter().map(|d| d.event()).collect::<Result<Vec<_>>>()?;
+        Ok(PeerMesh { devices: devices.to_vec(), streams, events })
     }
 
     /// Mesh size (ranks).
@@ -234,9 +165,7 @@ impl PeerMesh {
         &self.streams[r]
     }
 
-    /// Record rank `r`'s barrier event on its stream (the mesh's
-    /// cross-stream ordering primitive, used by the symmetric-EP reset
-    /// barrier and the collectives below).
+    /// Record rank `r`'s barrier event on its stream (the mesh's cross-stream ordering primitive, used by the symmetric-EP reset barrier and the collectives below).
     ///
     /// # Errors
     /// [`Error::Internal`] on driver rejection.
@@ -252,9 +181,7 @@ impl PeerMesh {
         self.streams[d].wait_event(&self.devices[d], &self.events[s])
     }
 
-    /// Gathers `rows` rows of `row_bytes` from `src` into `dst` by the
-    /// device-resident index list `idx` (`[rows]` u32) on rank `r`'s EP
-    /// stream (the packing step of dispatch and of combine).
+    /// Gathers `rows` rows of `row_bytes` from `src` into `dst` by the device-resident index list `idx` (`[rows]` u32) on rank `r`'s EP stream (the packing step of dispatch and of combine).
     pub fn gather_indexed(
         &self,
         r: usize,
@@ -269,23 +196,14 @@ impl PeerMesh {
     }
 
     /// **FP8 all-to-all dispatch.** Per rank `r`: `send_xq`
-    /// (`[plan.total, hidden]` u8) and `send_xsf`
-    /// (`[plan.total, hidden / 128]` u8) are the packed send buffers
-    /// (built with [`PeerMesh::gather_indexed`] from the host plans), and
-    /// `plans[r]` is rank r's [`SendPlan`].
+    /// (`[plan.total, hidden]` u8) and `send_xsf` (`[plan.total, hidden / 128]` u8) are the packed send buffers (built with [`PeerMesh::gather_indexed`] from the host plans), and `plans[r]` is rank r's [`SendPlan`].
     ///
-    /// Returns per rank the receive buffers `(recv_xq, recv_xsf)` with
-    /// rows in the deterministic `(sender, token, k)` order — the receive
-    /// order the CPU `deepinfer-ep` crate documents — sized to the exact
-    /// received row count.
+    /// Returns per rank the receive buffers `(recv_xq, recv_xsf)` with rows in the deterministic `(sender, token, k)` order — the receive order the CPU `deepinfer-ep` crate documents — sized to the exact received row count.
     ///
-    /// Synchronization: every destination stream first waits for all
-    /// senders' packing work (via the event mesh), then the per-pair peer
-    /// copies run, then a full mesh barrier retires the send buffers.
+    /// Synchronization: every destination stream first waits for all senders' packing work (via the event mesh), then the per-pair peer copies run, then a full mesh barrier retires the send buffers.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on plan/buffer inconsistencies;
-    /// [`Error::Internal`] on driver rejections.
+    /// [`Error::InvalidArgument`] on plan/buffer inconsistencies; [`Error::Internal`] on driver rejections.
     pub fn all_to_all_dispatch_fp8(
         &self,
         send_xq: &[Buffer],
@@ -294,11 +212,7 @@ impl PeerMesh {
         hidden: usize,
     ) -> Result<Vec<(Buffer, Buffer)>> {
         let world = self.world();
-        ensure!(
-            hidden % 128 == 0,
-            InvalidArgument,
-            "fp8 dispatch needs hidden % 128 == 0"
-        );
+        ensure!(hidden % 128 == 0, InvalidArgument, "fp8 dispatch needs hidden % 128 == 0");
         ensure!(
             send_xq.len() == world && send_xsf.len() == world && plans.len() == world,
             InvalidArgument,
@@ -324,10 +238,7 @@ impl PeerMesh {
             let dev = &self.devices[d];
             let xq = dev.alloc(recv_rows[d].max(1) * hidden)?;
             let xsf = dev.alloc(recv_rows[d].max(1) * sf_row)?;
-            recv_views.push((
-                xq.slice(0, recv_rows[d].max(1) * hidden)?,
-                xsf.slice(0, recv_rows[d].max(1) * sf_row)?,
-            ));
+            recv_views.push((xq.slice(0, recv_rows[d].max(1) * hidden)?, xsf.slice(0, recv_rows[d].max(1) * sf_row)?));
             recv_owned.push((xq, xsf));
         }
         for d in 0..world {
@@ -366,15 +277,10 @@ impl PeerMesh {
     }
 
     /// **Combine in reverse**: per rank `r`, `send_out`
-    /// (`[rows_r, hidden]` f32) holds the expert outputs gathered for the
-    /// home ranks (built with [`PeerMesh::gather_indexed`]); `per_home`
-    /// gives the row counts per destination (home) rank. Returns per home
-    /// rank one receive buffer whose row layout the caller defines via the
-    /// same counts (host-composable maps).
+    /// (`[rows_r, hidden]` f32) holds the expert outputs gathered for the home ranks (built with [`PeerMesh::gather_indexed`]); `per_home` gives the row counts per destination (home) rank. Returns per home rank one receive buffer whose row layout the caller defines via the same counts (host-composable maps).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on count/buffer inconsistencies;
-    /// [`Error::Internal`] on driver rejections.
+    /// [`Error::InvalidArgument`] on count/buffer inconsistencies; [`Error::Internal`] on driver rejections.
     pub fn all_to_all_combine_f32(
         &self,
         send_out: &[Buffer],
@@ -426,12 +332,7 @@ impl PeerMesh {
                 let rows = per_home[s];
                 let dst = recv_views[d].slice(send_base[s] * hidden * 4, rows * hidden * 4)?;
                 let src = send_out[s].slice(0, rows * hidden * 4)?;
-                self.devices[d].memcpy_peer_async(
-                    &dst,
-                    &self.devices[s],
-                    &src,
-                    &self.streams[d],
-                )?;
+                self.devices[d].memcpy_peer_async(&dst, &self.devices[s], &src, &self.streams[d])?;
             }
         }
         for r in 0..world {
@@ -482,25 +383,10 @@ mod tests {
         assert_eq!(plan.total, 5);
         assert_eq!(plan.offsets, [0, 2, 5]);
         // Slot order within each destination: token asc, then k asc.
-        assert_eq!(
-            plan.per_dst[1]
-                .iter()
-                .map(|s| (s.token, s.k))
-                .collect::<Vec<_>>(),
-            vec![(0, 0), (1, 0), (2, 1)]
-        );
-        assert_eq!(
-            plan.per_dst[0]
-                .iter()
-                .map(|s| (s.token, s.k))
-                .collect::<Vec<_>>(),
-            vec![(0, 1), (1, 1)]
-        );
+        assert_eq!(plan.per_dst[1].iter().map(|s| (s.token, s.k)).collect::<Vec<_>>(), vec![(0, 0), (1, 0), (2, 1)]);
+        assert_eq!(plan.per_dst[0].iter().map(|s| (s.token, s.k)).collect::<Vec<_>>(), vec![(0, 1), (1, 1)]);
         // Padded entries skipped.
-        assert!(plan
-            .per_dst
-            .iter()
-            .all(|v| v.iter().all(|s| s.token != 2 || s.k != 0)));
+        assert!(plan.per_dst.iter().all(|v| v.iter().all(|s| s.token != 2 || s.k != 0)));
     }
 
     #[test]

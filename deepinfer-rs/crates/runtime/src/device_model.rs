@@ -1,13 +1,6 @@
 //! The GPU-resident DeepSeek-V4.1-Flash model — the `DeviceModel`.
 //!
-//! This is the wiring of the `deepinfer-kernels` operator layer into the
-//! runtime that `docs/GPU.md`'s "Model-loop integration blueprint"
-//! specifies: weights are quantized on the host with `deepinfer-fp8`
-//! (128×128 blocks) and uploaded once; every forward pass then runs
-//! entirely on the device (one stream, no implicit synchronization), and
-//! only the final logits row crosses back to the host for sampling
-//! (`deepinfer-sampler` stays host-side — it is latency-trivial and
-//! batch-invariant by design).
+//! This is the wiring of the `deepinfer-kernels` operator layer into the runtime that `docs/GPU.md`'s "Model-loop integration blueprint" specifies: weights are quantized on the host with `deepinfer-fp8` (128×128 blocks) and uploaded once; every forward pass then runs entirely on the device (one stream, no implicit synchronization), and only the final logits row crosses back to the host for sampling (`deepinfer-sampler` stays host-side — it is latency-trivial and batch-invariant by design).
 //!
 //! # Structure
 //!
@@ -58,9 +51,7 @@ use deepinfer_core::format::f32_to_bf16_rne;
 use deepinfer_core::tokenizer::Tokenizer;
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_gpu::{Backend, Buffer, Device, Gpu, Stream};
-use deepinfer_kernels::{
-    CacheFormat as DevCacheFormat, DecodeParams, GemmDType, Kernels, StepGeometry,
-};
+use deepinfer_kernels::{CacheFormat as DevCacheFormat, DecodeParams, GemmDType, Kernels, StepGeometry};
 use deepinfer_mla::CacheFormat;
 use deepinfer_mtp::weights::MTP_RMS_EPS;
 use deepinfer_mtp::MtpWeights;
@@ -69,15 +60,10 @@ use crate::config::ModelConfig;
 use crate::loader;
 use crate::weights::ModelWeights;
 
-/// Maximum tokens one device forward call may process (the CPU reference
-/// bound is 8192; the device keeps a tighter bound so the activation
-/// staging buffers stay bounded — callers chunk prompts, which the
-/// scheduler crate does for continuous batching anyway).
+/// Maximum tokens one device forward call may process (the CPU reference bound is 8192; the device keeps a tighter bound so the activation staging buffers stay bounded — callers chunk prompts, which the scheduler crate does for continuous batching anyway).
 pub const DEVICE_MAX_PREFILL_TOKENS: usize = 2048;
 
-/// MoE prefill chunk (tokens per dispatch/combine round). Bounding the
-/// routed-row buffers matters because the aligned contiguous layout pads
-/// every non-empty expert segment to 128 rows.
+/// MoE prefill chunk (tokens per dispatch/combine round). Bounding the routed-row buffers matters because the aligned contiguous layout pads every non-empty expert segment to 128 rows.
 pub const MOE_CHUNK_TOKENS: usize = 512;
 
 /// DeepGEMM contiguous-layout alignment (rows per expert segment).
@@ -86,18 +72,12 @@ pub(crate) const MOE_ALIGN: usize = 128;
 /// Per-GEMM numeric mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
-    /// f32 operands everywhere, scalar-core accumulation (the golden-test
-    /// mode; matches the CPU model within reduction-order tolerance).
+    /// f32 operands everywhere, scalar-core accumulation (the golden-test mode; matches the CPU model within reduction-order tolerance).
     F32,
-    /// FP8 (DeepGEMM recipe) whenever `k % 128 == 0`, BF16 otherwise.
-    /// At V4.1-Flash dims (hidden 7162-multiples, q-LoRA 1536, head 512,
-    /// indexer 128·heads, MoE intermediate 2048) every GEMM runs FP8.
+    /// FP8 (DeepGEMM recipe) whenever `k % 128 == 0`, BF16 otherwise. At V4.1-Flash dims (hidden 7162-multiples, q-LoRA 1536, head 512, indexer 128·heads, MoE intermediate 2048) every GEMM runs FP8.
     Auto,
     /// **NVFP4 weight-only** (P0-4): every GEMM's B side is quantized to
-    /// e2m1 nibbles with per-16 E4M3 scales
-    /// (`deepinfer_fp8::quantize_weight_nvfp4`); the A side stays f32
-    /// and the scalar-core kernels decode B on the fly. Halves the
-    /// weight memory versus FP8 (`--precision nvfp4`).
+    /// e2m1 nibbles with per-16 E4M3 scales (`deepinfer_fp8::quantize_weight_nvfp4`); the A side stays f32 and the scalar-core kernels decode B on the fly. Halves the weight memory versus FP8 (`--precision nvfp4`).
     Nvfp4,
 }
 
@@ -134,12 +114,7 @@ fn dtype_for(prec: Precision, k: usize) -> GemmDType {
 
 /// Uploads one `[n, k]` row-major weight matrix in the selected precision.
 fn upload_gemm(dev: &Device, w: &[f32], n: usize, k: usize, prec: Precision) -> Result<GemmW> {
-    ensure!(
-        w.len() == n * k,
-        DimensionMismatch,
-        "weight buffer has {} floats, expected {n}x{k}",
-        w.len()
-    );
+    ensure!(w.len() == n * k, DimensionMismatch, "weight buffer has {} floats, expected {n}x{k}", w.len());
     match dtype_for(prec, k) {
         GemmDType::Fp8 => {
             let (q, sf) = deepinfer_fp8::quantize_weight_per_block(w, n, k, 128, 128)?;
@@ -165,43 +140,15 @@ fn upload_gemm(dev: &Device, w: &[f32], n: usize, k: usize, prec: Precision) -> 
         }
         GemmDType::Bf16 => {
             let bits: Vec<u16> = w.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-            Ok(GemmW {
-                dtype: GemmDType::Bf16,
-                q: None,
-                sf: None,
-                raw: Some(dev.alloc_from(&bits)?),
-                n,
-                k,
-            })
+            Ok(GemmW { dtype: GemmDType::Bf16, q: None, sf: None, raw: Some(dev.alloc_from(&bits)?), n, k })
         }
-        GemmDType::F32 => Ok(GemmW {
-            dtype: GemmDType::F32,
-            q: None,
-            sf: None,
-            raw: Some(dev.alloc_from(w)?),
-            n,
-            k,
-        }),
+        GemmDType::F32 => Ok(GemmW { dtype: GemmDType::F32, q: None, sf: None, raw: Some(dev.alloc_from(w)?), n, k }),
     }
 }
 
-/// Uploads one `[g, n, k]` grouped weight (routed experts) — FP8 scales
-/// are computed per group (per expert), matching the grouped GEMM's
-/// `b_sf [g, ceil(n/128), k/128]` layout.
-fn upload_grouped_gemm(
-    dev: &Device,
-    w: &[f32],
-    g: usize,
-    n: usize,
-    k: usize,
-    prec: Precision,
-) -> Result<GemmW> {
-    ensure!(
-        w.len() == g * n * k,
-        DimensionMismatch,
-        "grouped weight has {} floats, expected {g}x{n}x{k}",
-        w.len()
-    );
+/// Uploads one `[g, n, k]` grouped weight (routed experts) — FP8 scales are computed per group (per expert), matching the grouped GEMM's `b_sf [g, ceil(n/128), k/128]` layout.
+fn upload_grouped_gemm(dev: &Device, w: &[f32], g: usize, n: usize, k: usize, prec: Precision) -> Result<GemmW> {
+    ensure!(w.len() == g * n * k, DimensionMismatch, "grouped weight has {} floats, expected {g}x{n}x{k}", w.len());
     match dtype_for(prec, k) {
         GemmDType::Nvfp4 => {
             let nk = n * k;
@@ -226,13 +173,7 @@ fn upload_grouped_gemm(
             let mut q_all = Vec::with_capacity(g * nk);
             let mut sf_all = Vec::new();
             for e in 0..g {
-                let (q, sf) = deepinfer_fp8::quantize_weight_per_block(
-                    &w[e * nk..(e + 1) * nk],
-                    n,
-                    k,
-                    128,
-                    128,
-                )?;
+                let (q, sf) = deepinfer_fp8::quantize_weight_per_block(&w[e * nk..(e + 1) * nk], n, k, 128, 128)?;
                 q_all.extend_from_slice(&q);
                 sf_all.extend_from_slice(&sf);
             }
@@ -252,19 +193,8 @@ fn upload_grouped_gemm(
                 // f32: reinterpreted below without conversion
                 Vec::new()
             };
-            let raw = if dtype == GemmDType::Bf16 {
-                dev.alloc_from(&payload)?
-            } else {
-                dev.alloc_from(w)?
-            };
-            Ok(GemmW {
-                dtype,
-                q: None,
-                sf: None,
-                raw: Some(raw),
-                n,
-                k,
-            })
+            let raw = if dtype == GemmDType::Bf16 { dev.alloc_from(&payload)? } else { dev.alloc_from(w)? };
+            Ok(GemmW { dtype, q: None, sf: None, raw: Some(raw), n, k })
         }
     }
 }
@@ -316,46 +246,33 @@ pub(crate) struct RootW {
     pub(crate) rope_cs: Buffer,
 }
 
-/// Per-self-layer append-only device caches (flat arenas; sequences carve
-/// contiguous row ranges).
+/// Per-self-layer append-only device caches (flat arenas; sequences carve contiguous row ranges).
 pub(crate) struct SelfLayerState {
-    /// `[max_rows, kv_row_bytes]` — MLA KV rows in the config's cache
-    /// format (f32 / 528 B FP8 / 288 B FP4).
+    /// `[max_rows, kv_row_bytes]` — MLA KV rows in the config's cache format (f32 / 528 B FP8 / 288 B FP4).
     kv: Buffer,
     /// `[max_rows, idx_dim]` f32 — raw projected indexer k (conv branch).
     k_raw: Buffer,
-    /// `[max_rows, idx_dim]` f32 — per-head-normed indexer k (thunder
-    /// branch; the norm is applied at append time, so the buffer is a
-    /// pure function of the appended rows).
+    /// `[max_rows, idx_dim]` f32 — per-head-normed indexer k (thunder branch; the norm is applied at append time, so the buffer is a pure function of the appended rows).
     k_norm: Buffer,
-    /// `[max_rows, idx_dim]` u8 — block-quantized copy of the normed k
-    /// rows (written when a quant block completes).
+    /// `[max_rows, idx_dim]` u8 — block-quantized copy of the normed k rows (written when a quant block completes).
     k_u8: Buffer,
-    /// `[max_rows, idx_dim]` f32 — cascade conv features (normed in place
-    /// at append time).
+    /// `[max_rows, idx_dim]` f32 — cascade conv features (normed in place at append time).
     feat: Buffer,
 }
 
-/// Per-sequence device state: the logical length, the arena start row and
-/// the small per-sequence cells (lightning scale buffers — block indices
-/// are sequence-local — and the per-cross-layer SWA rings).
+/// Per-sequence device state: the logical length, the arena start row and the small per-sequence cells (lightning scale buffers — block indices are sequence-local — and the per-cross-layer SWA rings).
 struct DevSeq {
     len: usize,
     start: usize,
-    /// `[max_rows / quant_block + 1]` u8 — lightning scales of this
-    /// sequence's k blocks.
+    /// `[max_rows / quant_block + 1]` u8 — lightning scales of this sequence's k blocks.
     k_sf: Buffer,
     /// Same shape, u32 — atomic amax scratch.
     k_sf_bits: Buffer,
-    /// Per cross layer: `[swa_window, hidden]` f32 ring. Position `p`
-    /// lives at slot `p % swa_window`; rollback only truncates the
-    /// logical length, and surviving positions keep their slots, so the
-    /// rings need no rebuild.
+    /// Per cross layer: `[swa_window, hidden]` f32 ring. Position `p` lives at slot `p % swa_window`; rollback only truncates the logical length, and surviving positions keep their slots, so the rings need no rebuild.
     rings: Vec<Buffer>,
 }
 
-/// Reusable activation staging + decode workspaces (fixed addresses for
-/// the whole model lifetime — the captured graph bakes them).
+/// Reusable activation staging + decode workspaces (fixed addresses for the whole model lifetime — the captured graph bakes them).
 pub(crate) struct Workspace {
     h: Buffer,
     x: Buffer,
@@ -442,12 +359,7 @@ struct DecodeGraph {
     exec: deepinfer_gpu::GraphExec,
 }
 
-/// GPU-resident DSpark draft module (P0-3): the MTP weights uploaded once
-/// plus persistent scratch, so [`DeviceModel::draft_step_fused`] runs the
-/// whole draft — concat, eh_proj, norms, the degenerate single-head block
-/// (Wv/Wo only: `softmax` of the 1x1 score is exactly 1, so the Q/K
-/// projections cancel), SwiGLU MLP and the fused head pick — on device
-/// with no `[vocab]` logits and no host round trip beyond 8 bytes.
+/// GPU-resident DSpark draft module (P0-3): the MTP weights uploaded once plus persistent scratch, so [`DeviceModel::draft_step_fused`] runs the whole draft — concat, eh_proj, norms, the degenerate single-head block (Wv/Wo only: `softmax` of the 1x1 score is exactly 1, so the Q/K projections cancel), SwiGLU MLP and the fused head pick — on device with no `[vocab]` logits and no host round trip beyond 8 bytes.
 pub(crate) struct DraftDev {
     // weights (f32, row-major, `out[r] = sum_c w[r*cols+c] * x[c]`)
     w_eh: Buffer,
@@ -485,11 +397,7 @@ pub struct DeviceModel {
     pub(crate) cfg: ModelConfig,
     pub(crate) dev: Device,
     pub(crate) stream: Stream,
-    /// Upstream `7008148` copy streams: the worker's dedicated batch
-    /// H2D stream, created lazily on first use (deferred until the
-    /// device is selected); `None` while unused or when the driver
-    /// declines a second stream (the batch then runs on the compute
-    /// stream — still correct, just not overlapped).
+    /// Upstream `7008148` copy streams: the worker's dedicated batch H2D stream, created lazily on first use (deferred until the device is selected); `None` while unused or when the driver declines a second stream (the batch then runs on the compute stream — still correct, just not overlapped).
     pub(crate) copy_stream: Option<Stream>,
     pub(crate) k: Kernels,
     pub(crate) prec: Precision,
@@ -497,8 +405,7 @@ pub struct DeviceModel {
     pub(crate) self_layers: Vec<(SelfLayerW, SelfLayerState)>,
     pub(crate) cross_layers: Vec<CrossLayerW>,
     mtp: Option<MtpWeights>,
-    /// Device-resident draft module (lazily uploaded on the first fused
-    /// draft step).
+    /// Device-resident draft module (lazily uploaded on the first fused draft step).
     draft_dev: Option<crate::device_model::DraftDev>,
     seqs: BTreeMap<u32, DevSeq>,
     max_rows: usize,
@@ -511,11 +418,7 @@ pub struct DeviceModel {
     vocab_bytes: Option<Vec<Vec<u8>>>,
     /// Paged multi-sequence serving state (allocated on first use).
     pub(crate) paged: crate::serve::PagedState,
-    /// Whether the tcgen05 GEMM path is disabled — by the environment
-    /// (`DEEPINFER_TCGEN05=0`) or stickily after the first driver/JIT
-    /// rejection (interior mutability: `gemm` takes `&self`).
-    /// Sticky tcgen05 kill switch shared by the dense and grouped fast
-    /// paths (crate-visible: the serve methods route through it too).
+    /// Whether the tcgen05 GEMM path is disabled — by the environment (`DEEPINFER_TCGEN05=0`) or stickily after the first driver/JIT rejection (interior mutability: `gemm` takes `&self`). Sticky tcgen05 kill switch shared by the dense and grouped fast paths (crate-visible: the serve methods route through it too).
     pub(crate) tcgen05_off: std::sync::atomic::AtomicBool,
 }
 
@@ -555,11 +458,7 @@ fn upload_moe(
     }
     Ok(MoeW {
         router: upload_gemm(dev, &w.gate, e, hidden, prec)?,
-        router_bias: if cfg.use_noaux_tc_bias {
-            Some(dev.alloc_from(&w.gate_bias)?)
-        } else {
-            None
-        },
+        router_bias: if cfg.use_noaux_tc_bias { Some(dev.alloc_from(&w.gate_bias)?) } else { None },
         routed_gate_up: upload_grouped_gemm(dev, &gu_all, e, 2 * inter, hidden, prec)?,
         routed_down: upload_grouped_gemm(dev, &down_all, e, hidden, inter, prec)?,
         shared: w
@@ -576,14 +475,10 @@ fn upload_moe(
 }
 
 impl DeviceModel {
-    /// Builds the model from an already-loaded host weight set, uploading
-    /// everything to `dev` in the selected precision.
+    /// Builds the model from an already-loaded host weight set, uploading everything to `dev` in the selected precision.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on unsupported configurations (grouped
-    /// MoE experts, dimensions the kernels cannot serve);
-    /// [`Error::CapacityExceeded`] when the caches do not fit;
-    /// JIT/driver errors from [`Kernels::new`].
+    /// [`Error::InvalidArgument`] on unsupported configurations (grouped MoE experts, dimensions the kernels cannot serve); [`Error::CapacityExceeded`] when the caches do not fit; JIT/driver errors from [`Kernels::new`].
     pub(crate) fn on_device(
         dev: &Device,
         cfg: &ModelConfig,
@@ -591,11 +486,7 @@ impl DeviceModel {
         prec: Precision,
     ) -> Result<DeviceModel> {
         cfg.validate()?;
-        ensure!(
-            cfg.moe.group_size == 1,
-            InvalidArgument,
-            "the GPU MoE path requires group_size == 1 (V4.1 default)"
-        );
+        ensure!(cfg.moe.group_size == 1, InvalidArgument, "the GPU MoE path requires group_size == 1 (V4.1 default)");
         let hidden = cfg.hidden_size;
         let hd = cfg.head_dim;
         let idx_dim = cfg.dsa.num_heads * cfg.dsa.head_dim;
@@ -613,20 +504,12 @@ impl DeviceModel {
             "head_dim {hd} cannot be served by the quantized cache formats"
         );
         if fmt != DevCacheFormat::F32 {
-            ensure!(
-                hd == 512,
-                InvalidArgument,
-                "FlashMLA V4.1 quantized cache rows require head_dim 512"
-            );
+            ensure!(hd == 512, InvalidArgument, "FlashMLA V4.1 quantized cache rows require head_dim 512");
         }
         let stream = dev.stream()?;
         let k = Kernels::new(dev)?;
         let warp = k.warp_size() as usize;
-        ensure!(
-            hd % warp == 0,
-            InvalidArgument,
-            "head_dim {hd} must be a multiple of the warp size {warp}"
-        );
+        ensure!(hd % warp == 0, InvalidArgument, "head_dim {hd} must be a multiple of the warp size {warp}");
 
         // ---- root weights --------------------------------------------------
         let root = RootW {
@@ -652,8 +535,7 @@ impl DeviceModel {
                 conv_flat.extend_from_slice(taps);
                 conv_off.push(conv_flat.len() as i32);
             }
-            let conv_gain =
-                deepinfer_dsa::weights::conv_norm_gain_from_wk(&idx.wk, idx_dim, hidden);
+            let conv_gain = deepinfer_dsa::weights::conv_norm_gain_from_wk(&idx.wk, idx_dim, hidden);
             let w = SelfLayerW {
                 fused_qkv: upload_gemm(dev, &fused, cfg.q_lora_rank + hd, hidden, prec)?,
                 q_b: upload_gemm(dev, &mla.q_b_proj, cfg.n_heads * hd, cfg.q_lora_rank, prec)?,
@@ -669,30 +551,14 @@ impl DeviceModel {
                         )
                     })
                     .collect::<Result<Vec<_>>>()?,
-                wo: upload_gemm(
-                    dev,
-                    &mla.wo_proj,
-                    hidden,
-                    cfg.o_groups * cfg.o_lora_rank,
-                    prec,
-                )?,
+                wo: upload_gemm(dev, &mla.wo_proj, hidden, cfg.o_groups * cfg.o_lora_rank, prec)?,
                 attn_norm: dev.alloc_from(&sw.attn_norm)?,
                 ffn_norm: dev.alloc_from(&sw.ffn_norm)?,
                 kv_norm: dev.alloc_from(&mla.kv_norm)?,
-                sink: mla
-                    .attn_sink
-                    .as_ref()
-                    .map(|s| dev.alloc_from(s.as_slice()))
-                    .transpose()?,
+                sink: mla.attn_sink.as_ref().map(|s| dev.alloc_from(s.as_slice())).transpose()?,
                 wq: upload_gemm(dev, &idx.wq, idx_dim, hidden, prec)?,
                 wk: upload_gemm(dev, &idx.wk, idx_dim, hidden, prec)?,
-                weights_proj: upload_gemm(
-                    dev,
-                    &idx.weights_proj,
-                    cfg.dsa.num_heads,
-                    idx_dim,
-                    prec,
-                )?,
+                weights_proj: upload_gemm(dev, &idx.weights_proj, cfg.dsa.num_heads, idx_dim, prec)?,
                 gate_proj: dev.alloc_from(&idx.gate_proj)?,
                 conv_w: dev.alloc_from(&conv_flat)?,
                 conv_off: dev.alloc_from(&conv_off)?,
@@ -724,11 +590,7 @@ impl DeviceModel {
         // ---- workspace -----------------------------------------------------
         let chunk = DEVICE_MAX_PREFILL_TOKENS;
         let nblocks_sf = (chunk / cfg.dsa.quant_block).max(1);
-        let splits = cfg
-            .dsa
-            .topk_tokens
-            .div_ceil(deepinfer_kernels::DECODE_CHUNK)
-            .max(1);
+        let splits = cfg.dsa.topk_tokens.div_ceil(deepinfer_kernels::DECODE_CHUNK).max(1);
         let e = cfg.moe.num_routed;
         let ki = cfg.moe.num_activated;
         let inter = cfg.moe.intermediate;
@@ -746,33 +608,19 @@ impl DeviceModel {
         .filter(|&v| v % 128 == 0)
         .max()
         .unwrap_or(0);
-        let max_k_bf16 = [
-            hidden,
-            cfg.q_lora_rank,
-            cfg.n_heads * hd,
-            cfg.o_lora_rank,
-            inter,
-            idx_dim,
-        ]
-        .into_iter()
-        .filter(|&v| v % 128 != 0)
-        .max()
-        .unwrap_or(0);
+        let max_k_bf16 = [hidden, cfg.q_lora_rank, cfg.n_heads * hd, cfg.o_lora_rank, inter, idx_dim]
+            .into_iter()
+            .filter(|&v| v % 128 != 0)
+            .max()
+            .unwrap_or(0);
         // The tcgen05 mxf4nvf4 path stages activations at 4 bits
         // (k % 256 == 0 sites only; the portable weight-only path keeps
         // f32 activations and needs no staging).
-        let max_k_nvfp4 = [
-            hidden,
-            cfg.q_lora_rank,
-            cfg.n_heads * hd,
-            cfg.o_groups * cfg.o_lora_rank,
-            inter,
-            idx_dim,
-        ]
-        .into_iter()
-        .filter(|&v| v % 256 == 0)
-        .max()
-        .unwrap_or(0);
+        let max_k_nvfp4 = [hidden, cfg.q_lora_rank, cfg.n_heads * hd, cfg.o_groups * cfg.o_lora_rank, inter, idx_dim]
+            .into_iter()
+            .filter(|&v| v % 256 == 0)
+            .max()
+            .unwrap_or(0);
         let ws = Workspace {
             h: dev.alloc(chunk * hidden * 4)?,
             x: dev.alloc(chunk * hidden * 4)?,
@@ -802,21 +650,13 @@ impl DeviceModel {
             po: dev.alloc(cfg.n_heads * splits * hd * 4)?,
             lse: dev.alloc(cfg.n_heads * 4)?,
             cands_a: {
-                let g = StepGeometry::new(
-                    max_rows,
-                    cfg.dsa.topk_tokens,
-                    cfg.dsa.block_size,
-                    cfg.dsa.preselect_per_block,
-                )?;
+                let g =
+                    StepGeometry::new(max_rows, cfg.dsa.topk_tokens, cfg.dsa.block_size, cfg.dsa.preselect_per_block)?;
                 dev.alloc(g.cands_cap * 8)?
             },
             cands_b: {
-                let g = StepGeometry::new(
-                    max_rows,
-                    cfg.dsa.topk_tokens,
-                    cfg.dsa.block_size,
-                    cfg.dsa.preselect_per_block,
-                )?;
+                let g =
+                    StepGeometry::new(max_rows, cfg.dsa.topk_tokens, cfg.dsa.block_size, cfg.dsa.preselect_per_block)?;
                 dev.alloc(g.cands_cap * 8)?
             },
             p_pos: dev.alloc(8)?,
@@ -826,20 +666,12 @@ impl DeviceModel {
             moe_drops: dev.alloc(4)?,
             moe_perm: dev.alloc(e * cap * hidden * 4)?,
             moe_map: dev.alloc(ki * 4)?,
-            moe_aq: (hidden % 128 == 0)
-                .then(|| dev.alloc(e * cap * hidden))
-                .transpose()?,
-            moe_asf: (hidden % 128 == 0)
-                .then(|| dev.alloc(e * cap * (hidden / 128)))
-                .transpose()?,
+            moe_aq: (hidden % 128 == 0).then(|| dev.alloc(e * cap * hidden)).transpose()?,
+            moe_asf: (hidden % 128 == 0).then(|| dev.alloc(e * cap * (hidden / 128))).transpose()?,
             moe_act: dev.alloc(e * cap * 2 * inter * 4)?,
             moe_silu: dev.alloc(e * cap * inter * 4)?,
-            moe_aq2: (inter % 128 == 0)
-                .then(|| dev.alloc(e * cap * inter))
-                .transpose()?,
-            moe_asf2: (inter % 128 == 0)
-                .then(|| dev.alloc(e * cap * (inter / 128)))
-                .transpose()?,
+            moe_aq2: (inter % 128 == 0).then(|| dev.alloc(e * cap * inter)).transpose()?,
+            moe_asf2: (inter % 128 == 0).then(|| dev.alloc(e * cap * (inter / 128))).transpose()?,
             moe_a16: (hidden % 128 != 0 && inter % 128 != 0)
                 .then(|| dev.alloc(e * cap * hidden.max(inter) * 2))
                 .transpose()?,
@@ -852,9 +684,7 @@ impl DeviceModel {
             moe_rank: dev.alloc(e * 4)?,
             moe_map_p: dev.alloc(chunk * ki * 4)?,
             router_logits: dev.alloc(chunk * e * 4)?,
-            act_q: (prec == Precision::Auto && max_k_fp8 > 0)
-                .then(|| dev.alloc(chunk * max_k_fp8))
-                .transpose()?,
+            act_q: (prec == Precision::Auto && max_k_fp8 > 0).then(|| dev.alloc(chunk * max_k_fp8)).transpose()?,
             act_sf: (prec == Precision::Auto && max_k_fp8 > 0)
                 .then(|| dev.alloc(chunk * (max_k_fp8 / 128)))
                 .transpose()?,
@@ -874,12 +704,7 @@ impl DeviceModel {
             fused: dev.alloc(chunk * (cfg.q_lora_rank + hd) * 4)?,
             tokens: dev.alloc(chunk * 4)?,
         };
-        let geo = StepGeometry::new(
-            max_rows,
-            cfg.dsa.topk_tokens,
-            cfg.dsa.block_size,
-            cfg.dsa.preselect_per_block,
-        )?;
+        let geo = StepGeometry::new(max_rows, cfg.dsa.topk_tokens, cfg.dsa.block_size, cfg.dsa.preselect_per_block)?;
         let mtp = weights.mtp.take();
         Ok(DeviceModel {
             cfg: cfg.clone(),
@@ -917,33 +742,21 @@ impl DeviceModel {
         })
     }
 
-    /// Loads a checkpoint onto `dev` (safetensors shards, unchanged
-    /// loader).
+    /// Loads a checkpoint onto `dev` (safetensors shards, unchanged loader).
     ///
     /// # Errors
     /// As [`DeviceModel::on_device`] plus [`loader::load_weights`].
-    pub fn load_checkpoint(
-        dir: &Path,
-        cfg: &ModelConfig,
-        dev: &Device,
-        prec: Precision,
-    ) -> Result<DeviceModel> {
+    pub fn load_checkpoint(dir: &Path, cfg: &ModelConfig, dev: &Device, prec: Precision) -> Result<DeviceModel> {
         let cp = deepinfer_core::safetensors::CheckpointDir::open(dir)?;
         let weights = loader::load_weights(&cp, cfg)?;
         DeviceModel::on_device(dev, cfg, weights, prec)
     }
 
-    /// Deterministic random initialization (self-test path; see
-    /// [`crate::weights::random_init`]).
+    /// Deterministic random initialization (self-test path; see [`crate::weights::random_init`]).
     ///
     /// # Errors
     /// As [`DeviceModel::on_device`] plus the random-init bounds.
-    pub fn random_init(
-        cfg: &ModelConfig,
-        seed: u64,
-        dev: &Device,
-        prec: Precision,
-    ) -> Result<DeviceModel> {
+    pub fn random_init(cfg: &ModelConfig, seed: u64, dev: &Device, prec: Precision) -> Result<DeviceModel> {
         let weights = crate::weights::random_init(cfg, seed)?;
         DeviceModel::on_device(dev, cfg, weights, prec)
     }
@@ -956,14 +769,10 @@ impl DeviceModel {
         Self::probe_device_at(None)
     }
 
-    /// Opens device `ordinal` of the first usable backend (CUDA
-    /// preferred, then HIP) — the serving plane's device selection: N
-    /// processes pinned to N GPUs on one host. `None` takes the first
-    /// device (the [`DeviceModel::probe_device`] behavior).
+    /// Opens device `ordinal` of the first usable backend (CUDA preferred, then HIP) — the serving plane's device selection: N processes pinned to N GPUs on one host. `None` takes the first device (the [`DeviceModel::probe_device`] behavior).
     ///
     /// # Errors
-    /// [`Error::Internal`] when no GPU stack is usable or the ordinal is
-    /// out of range.
+    /// [`Error::Internal`] when no GPU stack is usable or the ordinal is out of range.
     pub fn probe_device_at(ordinal: Option<usize>) -> Result<Device> {
         for b in [Backend::Cuda, Backend::Hip] {
             if let Ok(gpu) = Gpu::new(b) {
@@ -981,9 +790,7 @@ impl DeviceModel {
                 }
             }
         }
-        Err(Error::internal(
-            "no usable GPU (tried CUDA then HIP); the DeviceModel needs a device",
-        ))
+        Err(Error::internal("no usable GPU (tried CUDA then HIP); the DeviceModel needs a device"))
     }
 
     /// The model configuration.
@@ -1001,14 +808,12 @@ impl DeviceModel {
         &self.stream
     }
 
-    /// The kernel library (for callers layering extra ops, e.g. the EP
-    /// peer collectives).
+    /// The kernel library (for callers layering extra ops, e.g. the EP peer collectives).
     pub fn kernels(&self) -> &Kernels {
         &self.k
     }
 
-    /// The MTP (NEXTN) draft weights (host-side drafting; see the module
-    /// docs).
+    /// The MTP (NEXTN) draft weights (host-side drafting; see the module docs).
     pub fn mtp(&self) -> Option<&MtpWeights> {
         self.mtp.as_ref()
     }
@@ -1018,28 +823,14 @@ impl DeviceModel {
         self.mtp.is_some()
     }
 
-    /// One host-side MTP draft step for the device model: reads the
-    /// shared embedding row of `last_token` back from the device (one
-    /// `[hidden]` row — the only D2H traffic drafting needs) and runs the
-    /// checkpoint's MTP module on the host, exactly matching
-    /// [`crate::model::DeepSeekModel::draft_step`] semantics (greedy
-    /// argmax, ties to the lowest id, softmax confidence).
+    /// One host-side MTP draft step for the device model: reads the shared embedding row of `last_token` back from the device (one `[hidden]` row — the only D2H traffic drafting needs) and runs the checkpoint's MTP module on the host, exactly matching [`crate::model::DeepSeekModel::draft_step`] semantics (greedy argmax, ties to the lowest id, softmax confidence).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the model has no MTP weights;
-    /// [`Error::OutOfRange`] on an out-of-vocabulary anchor token;
-    /// shape/numerical errors from the MTP forward.
-    pub fn draft_step(
-        &mut self,
-        last_token: u32,
-        hidden: &[f32],
-    ) -> Result<deepinfer_mtp::DraftToken> {
+    /// [`Error::InvalidArgument`] when the model has no MTP weights; [`Error::OutOfRange`] on an out-of-vocabulary anchor token; shape/numerical errors from the MTP forward.
+    pub fn draft_step(&mut self, last_token: u32, hidden: &[f32]) -> Result<deepinfer_mtp::DraftToken> {
         let vocab = self.cfg.vocab_size;
         let hidden_len = self.cfg.hidden_size;
-        let mtp = self
-            .mtp
-            .as_ref()
-            .ok_or_else(|| Error::invalid("draft_step: the model has no MTP weights"))?;
+        let mtp = self.mtp.as_ref().ok_or_else(|| Error::invalid("draft_step: the model has no MTP weights"))?;
         ensure!(
             (last_token as usize) < vocab,
             OutOfRange,
@@ -1052,58 +843,28 @@ impl DeviceModel {
             hidden.len()
         );
         let mut emb = vec![0.0f32; hidden_len];
-        let row = self
-            .root
-            .embed
-            .slice(last_token as usize * hidden_len * 4, hidden_len * 4)?;
+        let row = self.root.embed.slice(last_token as usize * hidden_len * 4, hidden_len * 4)?;
         self.dev.read(&row, &mut emb)?;
         let logits = mtp.forward_logits(hidden, &emb)?;
         let idx = deepinfer_core::math::argmax(&logits)
             .ok_or_else(|| Error::internal("draft_step: MTP head produced empty logits"))?;
         let mut probs = logits.clone();
         deepinfer_core::math::softmax_inplace(&mut probs);
-        Ok(deepinfer_mtp::DraftToken {
-            token: idx as u32,
-            confidence: probs[idx],
-            logits,
-        })
+        Ok(deepinfer_mtp::DraftToken { token: idx as u32, confidence: probs[idx], logits })
     }
 
-    /// One **device-side** MTP draft step (P0-3, the fused DSpark path —
-    /// SGLang's `MarkovSampleStep` shape): uploads the anchor hidden
-    /// row, runs the whole draft module on the GPU (GEMV projections,
-    /// norms, the degenerate single-head block and the fused
-    /// embedding-dot head pick) and reads back only `(token,
-    /// confidence)` — 8 bytes, no `[vocab]` logits, no host GEMV.
+    /// One **device-side** MTP draft step (P0-3, the fused DSpark path — SGLang's `MarkovSampleStep` shape): uploads the anchor hidden row, runs the whole draft module on the GPU (GEMV projections, norms, the degenerate single-head block and the fused embedding-dot head pick) and reads back only `(token, confidence)` — 8 bytes, no `[vocab]` logits, no host GEMV.
     ///
-    /// The returned [`deepinfer_mtp::DraftToken`] carries **empty**
-    /// `logits` (nothing vocabulary-sized is materialized). Callers that
-    /// need the full draft distribution — grammar-masked drafting,
-    /// byte-mode vocabulary caps — use [`DeviceModel::draft_step`], which
-    /// keeps the host path with the full logits.
+    /// The returned [`deepinfer_mtp::DraftToken`] carries **empty** `logits` (nothing vocabulary-sized is materialized). Callers that need the full draft distribution — grammar-masked drafting, byte-mode vocabulary caps — use [`DeviceModel::draft_step`], which keeps the host path with the full logits.
     ///
-    /// The single-head attention of the length-1 draft context
-    /// degenerates exactly to the value path (`softmax` of the 1x1 score
-    /// is exactly 1), so the device path computes `y = h' + Wo(Wv n)`
-    /// and skips the Q/K projections — bit-identical to the CPU block's
-    /// `softmax([q.k/sqrt(d)]) == [1]` rule.
+    /// The single-head attention of the length-1 draft context degenerates exactly to the value path (`softmax` of the 1x1 score is exactly 1), so the device path computes `y = h' + Wo(Wv n)` and skips the Q/K projections — bit-identical to the CPU block's `softmax([q.k/sqrt(d)]) == [1]` rule.
     ///
     /// # Errors
-    /// As [`DeviceModel::draft_step`], plus
-    /// [`deepinfer_core::Error::Numerical`] when the fused pick yields a
-    /// degenerate distribution.
-    pub fn draft_step_fused(
-        &mut self,
-        last_token: u32,
-        hidden: &[f32],
-    ) -> Result<deepinfer_mtp::DraftToken> {
+    /// As [`DeviceModel::draft_step`], plus [`deepinfer_core::Error::Numerical`] when the fused pick yields a degenerate distribution.
+    pub fn draft_step_fused(&mut self, last_token: u32, hidden: &[f32]) -> Result<deepinfer_mtp::DraftToken> {
         let vocab = self.cfg.vocab_size;
         let hidden_len = self.cfg.hidden_size;
-        ensure!(
-            self.mtp.is_some(),
-            InvalidArgument,
-            "draft_step_fused: the model has no MTP weights"
-        );
+        ensure!(self.mtp.is_some(), InvalidArgument, "draft_step_fused: the model has no MTP weights");
         ensure!(
             (last_token as usize) < vocab,
             OutOfRange,
@@ -1119,10 +880,7 @@ impl DeviceModel {
             let d = self.upload_draft_dev()?;
             self.draft_dev = Some(d);
         }
-        let d = self
-            .draft_dev
-            .as_ref()
-            .ok_or_else(|| Error::internal("draft module upload"))?;
+        let d = self.draft_dev.as_ref().ok_or_else(|| Error::internal("draft module upload"))?;
         let s = &self.stream;
         let h = d.hidden;
         // Stage the anchor hidden into concat[0..H] and gather the
@@ -1131,30 +889,24 @@ impl DeviceModel {
         self.stream.write_async(&self.dev, &hdst, hidden)?;
         self.stream.write_async(&self.dev, &d.idx, &[last_token])?;
         let edst = d.concat.slice(h * 4, h * 4)?;
-        self.k
-            .gather_indexed(&self.root.embed, &edst, &d.idx, 1, h * 4, s)?;
+        self.k.gather_indexed(&self.root.embed, &edst, &d.idx, 1, h * 4, s)?;
         // h' = rmsnorm_shared(eh_proj @ [h ; emb])
         self.k.gemv_nt(&d.w_eh, &d.concat, &d.hp, h, 2 * h, s)?;
-        self.k
-            .rmsnorm(&d.hp, &d.w_shared_norm, &d.normed, 1, h, MTP_RMS_EPS, s)?;
+        self.k.rmsnorm(&d.hp, &d.w_shared_norm, &d.normed, 1, h, MTP_RMS_EPS, s)?;
         // Degenerate attention: n1 = rmsnorm_attn(h'); y = h' + Wo(Wv n1)
         // (the Q/K projections cancel — softmax of the 1x1 score is 1).
-        self.k
-            .rmsnorm(&d.normed, &d.w_attn_norm, &d.hp, 1, h, MTP_RMS_EPS, s)?;
+        self.k.rmsnorm(&d.normed, &d.w_attn_norm, &d.hp, 1, h, MTP_RMS_EPS, s)?;
         self.k.gemv_nt(&d.w_wv, &d.hp, &d.v, h, h, s)?;
         self.k.gemv_nt(&d.w_wo, &d.v, &d.y, h, h, s)?;
         self.k.add(&d.normed, &d.y, h, s)?;
         // SwiGLU MLP: y += Wd(silu(Wg n2) * (Wu n2)).
-        self.k
-            .rmsnorm(&d.y, &d.w_mlp_norm, &d.normed, 1, h, MTP_RMS_EPS, s)?;
-        self.k
-            .gemv_nt(&d.w_gate_up, &d.normed, &d.gu, 2 * d.inter, h, s)?;
+        self.k.rmsnorm(&d.y, &d.w_mlp_norm, &d.normed, 1, h, MTP_RMS_EPS, s)?;
+        self.k.gemv_nt(&d.w_gate_up, &d.normed, &d.gu, 2 * d.inter, h, s)?;
         self.k.silu_mul_fused(&d.gu, &d.act, 1, d.inter, s)?;
         self.k.gemv_nt(&d.w_down, &d.act, &d.hp, h, d.inter, s)?;
         self.k.add(&d.hp, &d.y, h, s)?;
         // depth norm + the fused head pick.
-        self.k
-            .rmsnorm(&d.y, &d.w_depth_norm, &d.hd, 1, h, MTP_RMS_EPS, s)?;
+        self.k.rmsnorm(&d.y, &d.w_depth_norm, &d.hd, 1, h, MTP_RMS_EPS, s)?;
         deepinfer_kernels::sampler::draft_pick(
             &self.k,
             &d.hd,
@@ -1185,20 +937,12 @@ impl DeviceModel {
             Numerical,
             "draft_step_fused: degenerate draft distribution (confidence {conf})"
         );
-        Ok(deepinfer_mtp::DraftToken {
-            token: tok[0],
-            confidence: conf,
-            logits: Vec::new(),
-        })
+        Ok(deepinfer_mtp::DraftToken { token: tok[0], confidence: conf, logits: Vec::new() })
     }
 
-    /// Uploads the MTP module for [`DeviceModel::draft_step_fused`] (one
-    /// full copy; the weights then stay resident for the model lifetime).
+    /// Uploads the MTP module for [`DeviceModel::draft_step_fused`] (one full copy; the weights then stay resident for the model lifetime).
     fn upload_draft_dev(&self) -> Result<DraftDev> {
-        let m = self
-            .mtp
-            .as_ref()
-            .ok_or_else(|| Error::invalid("draft module missing"))?;
+        let m = self.mtp.as_ref().ok_or_else(|| Error::invalid("draft module missing"))?;
         let h = self.cfg.hidden_size;
         let vocab = self.cfg.vocab_size;
         ensure!(
@@ -1221,9 +965,7 @@ impl DeviceModel {
             m.block.w_down.len()
         );
         let f = |n: usize| -> Result<Buffer> {
-            self.dev
-                .alloc(n.max(1) * 4)
-                .map_err(|e| Error::CapacityExceeded(format!("draft scratch: {e}")))
+            self.dev.alloc(n.max(1) * 4).map_err(|e| Error::CapacityExceeded(format!("draft scratch: {e}")))
         };
         let slabs = vocab.div_ceil(256).max(1);
         Ok(DraftDev {
@@ -1272,14 +1014,10 @@ impl DeviceModel {
         self.prec
     }
 
-    /// Enables or disables CUDA/HIP-graph decode replay. When enabled and
-    /// supported by the driver, the first decode step of each sequence is
-    /// captured once and replayed — bit-identical to the eager launches,
-    /// with one launch instead of hundreds.
+    /// Enables or disables CUDA/HIP-graph decode replay. When enabled and supported by the driver, the first decode step of each sequence is captured once and replayed — bit-identical to the eager launches, with one launch instead of hundreds.
     ///
     /// # Errors
-    /// [`Error::Internal`] when enabling on a driver without graph
-    /// support.
+    /// [`Error::Internal`] when enabling on a driver without graph support.
     pub fn enable_decode_graph(&mut self, on: bool) -> Result<()> {
         if on && !deepinfer_gpu::graph_supported(&self.dev) {
             return Err(Error::internal(
@@ -1299,26 +1037,14 @@ impl DeviceModel {
     // GEMM dispatch (activation prep + precision-selected kernel)
     // ------------------------------------------------------------------
 
-    /// `d = a @ w^T` with `a` f32 `[m, w.k]` and the weight's uploaded
-    /// precision. FP8 mode stages the activation through the 1x128
-    /// quantizer; BF16 mode rounds to bf16 first.
-    pub(crate) fn gemm(
-        &self,
-        w: &crate::device_model::GemmW,
-        a_f32: &Buffer,
-        d: &Buffer,
-        m: usize,
-    ) -> Result<()> {
+    /// `d = a @ w^T` with `a` f32 `[m, w.k]` and the weight's uploaded precision. FP8 mode stages the activation through the 1x128 quantizer; BF16 mode rounds to bf16 first.
+    pub(crate) fn gemm(&self, w: &crate::device_model::GemmW, a_f32: &Buffer, d: &Buffer, m: usize) -> Result<()> {
         ensure!(m >= 1, InvalidArgument, "gemm needs m >= 1");
         let (n, kk) = (w.n(), w.k);
         match w.dtype {
             GemmDType::Nvfp4 => {
-                let q =
-                    w.q.as_ref()
-                        .ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
-                let sf =
-                    w.sf.as_ref()
-                        .ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
+                let q = w.q.as_ref().ok_or_else(|| Error::internal("nvfp4 payload missing"))?;
+                let sf = w.sf.as_ref().ok_or_else(|| Error::internal("nvfp4 scales missing"))?;
                 // Blackwell fast path: the 5th-gen tensor cores at the
                 // FULL nvfp4 recipe — the activation quantized to e2m1 +
                 // per-16 E4M3 scales, both operands 4 bits
@@ -1329,22 +1055,12 @@ impl DeviceModel {
                     && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
                     && kk % 256 == 0
                 {
-                    let aq4 = self
-                        .ws
-                        .act_q4
-                        .as_ref()
-                        .ok_or_else(|| Error::internal("nvfp4 activation staging missing"))?;
-                    let asf4 = self
-                        .ws
-                        .act_sf4
-                        .as_ref()
-                        .ok_or_else(|| Error::internal("nvfp4 scale staging missing"))?;
-                    self.k
-                        .quant_nvfp4_act(a_f32, aq4, asf4, m, kk, &self.stream)?;
-                    match self
-                        .k
-                        .gemm_nvfp4_nt_sm100(aq4, asf4, q, sf, d, m, n, kk, &self.stream)
-                    {
+                    let aq4 =
+                        self.ws.act_q4.as_ref().ok_or_else(|| Error::internal("nvfp4 activation staging missing"))?;
+                    let asf4 =
+                        self.ws.act_sf4.as_ref().ok_or_else(|| Error::internal("nvfp4 scale staging missing"))?;
+                    self.k.quant_nvfp4_act(a_f32, aq4, asf4, m, kk, &self.stream)?;
+                    match self.k.gemm_nvfp4_nt_sm100(aq4, asf4, q, sf, d, m, n, kk, &self.stream) {
                         Ok(()) => return Ok(()),
                         Err(e) => {
                             if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
@@ -1353,47 +1069,27 @@ impl DeviceModel {
                                      falling back to the portable kernel (sticky)"
                                 );
                             }
-                            self.tcgen05_off
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.tcgen05_off.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                 }
                 // Weight-only FP4: the activation stays f32, the weight
                 // decodes from nibbles + per-16 E4M3 scales in-kernel.
-                self.k
-                    .gemm_nvfp4_nt(a_f32, q, sf, None, d, m, n, kk, &self.stream)
+                self.k.gemm_nvfp4_nt(a_f32, q, sf, None, d, m, n, kk, &self.stream)
             }
             GemmDType::Fp8 => {
-                let aq = self
-                    .ws
-                    .act_q
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("FP8 activation staging missing"))?;
-                let asf = self
-                    .ws
-                    .act_sf
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("FP8 scale staging missing"))?;
-                self.k
-                    .quant_per_token_group(a_f32, aq, asf, m, kk, 128, &self.stream)?;
+                let aq = self.ws.act_q.as_ref().ok_or_else(|| Error::internal("FP8 activation staging missing"))?;
+                let asf = self.ws.act_sf.as_ref().ok_or_else(|| Error::internal("FP8 scale staging missing"))?;
+                self.k.quant_per_token_group(a_f32, aq, asf, m, kk, 128, &self.stream)?;
                 // Blackwell fast path: the 5th-gen tensor cores (tcgen05
                 // mxf8f6f4 + TMA + Tensor Memory). Falls back to the
                 // portable mma.sync kernel when unavailable or on the first
                 // driver/JIT rejection (sticky, so one failure costs one
                 // attempt per process).
-                if self.k.tcgen05_available()
-                    && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    let qp =
-                        w.q.as_ref()
-                            .ok_or_else(|| Error::internal("fp8 payload missing"))?;
-                    let sp =
-                        w.sf.as_ref()
-                            .ok_or_else(|| Error::internal("fp8 scales missing"))?;
-                    match self
-                        .k
-                        .gemm_fp8_nt_sm100(aq, asf, qp, sp, d, m, n, kk, &self.stream)
-                    {
+                if self.k.tcgen05_available() && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed) {
+                    let qp = w.q.as_ref().ok_or_else(|| Error::internal("fp8 payload missing"))?;
+                    let sp = w.sf.as_ref().ok_or_else(|| Error::internal("fp8 scales missing"))?;
+                    match self.k.gemm_fp8_nt_sm100(aq, asf, qp, sp, d, m, n, kk, &self.stream) {
                         Ok(()) => return Ok(()),
                         Err(e) => {
                             if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
@@ -1401,18 +1097,15 @@ impl DeviceModel {
                                     "[deepinfer] tcgen05 GEMM rejected ({e});                                      falling back to the portable kernel (sticky)"
                                 );
                             }
-                            self.tcgen05_off
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.tcgen05_off.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                 }
                 self.k.gemm_fp8_nt(
                     aq,
                     asf,
-                    w.q.as_ref()
-                        .ok_or_else(|| Error::internal("fp8 payload missing"))?,
-                    w.sf.as_ref()
-                        .ok_or_else(|| Error::internal("fp8 scales missing"))?,
+                    w.q.as_ref().ok_or_else(|| Error::internal("fp8 payload missing"))?,
+                    w.sf.as_ref().ok_or_else(|| Error::internal("fp8 scales missing"))?,
                     d,
                     m,
                     n,
@@ -1421,17 +1114,12 @@ impl DeviceModel {
                 )
             }
             GemmDType::Bf16 => {
-                let a16 = self
-                    .ws
-                    .act_bf16
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("BF16 activation staging missing"))?;
+                let a16 =
+                    self.ws.act_bf16.as_ref().ok_or_else(|| Error::internal("BF16 activation staging missing"))?;
                 self.k.f32_to_bf16(a_f32, a16, m * kk, &self.stream)?;
                 self.k.gemm_bf16_nt(
                     a16,
-                    w.raw
-                        .as_ref()
-                        .ok_or_else(|| Error::internal("weight payload missing"))?,
+                    w.raw.as_ref().ok_or_else(|| Error::internal("weight payload missing"))?,
                     None,
                     d,
                     m,
@@ -1442,9 +1130,7 @@ impl DeviceModel {
             }
             GemmDType::F32 => self.k.gemm_f32_nt(
                 a_f32,
-                w.raw
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("weight payload missing"))?,
+                w.raw.as_ref().ok_or_else(|| Error::internal("weight payload missing"))?,
                 None,
                 d,
                 m,
@@ -1461,12 +1147,7 @@ impl DeviceModel {
 
     /// Creates (or fetches) the per-sequence device state.
     ///
-    /// Capacity contract: the flat arenas hold one max-length sequence —
-    /// exactly the total page budget of the CPU model's paged caches — so
-    /// the device model serves **one sequence at a time** (call
-    /// [`DeviceModel::reset`] between sequences; a paged device cache is
-    /// the documented multi-sequence upgrade). The sequence's rows start
-    /// at arena row 0.
+    /// Capacity contract: the flat arenas hold one max-length sequence — exactly the total page budget of the CPU model's paged caches — so the device model serves **one sequence at a time** (call [`DeviceModel::reset`] between sequences; a paged device cache is the documented multi-sequence upgrade). The sequence's rows start at arena row 0.
     fn seq_state(&mut self, seq: u32) -> Result<&mut DevSeq> {
         if !self.seqs.contains_key(&seq) {
             ensure!(
@@ -1482,16 +1163,7 @@ impl DeviceModel {
             let rings = (0..cfg.n_cross_layers)
                 .map(|_| self.dev.alloc(cfg.swa_window.max(1) * cfg.hidden_size * 4))
                 .collect::<Result<Vec<_>>>()?;
-            self.seqs.insert(
-                seq,
-                DevSeq {
-                    len: 0,
-                    start: 0,
-                    k_sf,
-                    k_sf_bits,
-                    rings,
-                },
-            );
+            self.seqs.insert(seq, DevSeq { len: 0, start: 0, k_sf, k_sf_bits, rings });
         }
         Ok(self.seqs.get_mut(&seq).expect("just inserted"))
     }
@@ -1505,8 +1177,7 @@ impl DeviceModel {
     // Prefill (eager, baked-scalar kernels)
     // ------------------------------------------------------------------
 
-    /// Shared forward over `s >= 1` new tokens — the prefill path
-    /// (multi-token, eager kernels; the graph path is decode-only).
+    /// Shared forward over `s >= 1` new tokens — the prefill path (multi-token, eager kernels; the graph path is decode-only).
     fn prefill_forward(&mut self, seq: u32, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = self.cfg.clone();
         let s = tokens.len();
@@ -1525,12 +1196,7 @@ impl DeviceModel {
             "device forward chunk of {s} tokens outside [1, {DEVICE_MAX_PREFILL_TOKENS}]"
         );
         for &t in tokens {
-            ensure!(
-                (t as usize) < cfg.vocab_size,
-                OutOfRange,
-                "token {t} outside the vocabulary ({})",
-                cfg.vocab_size
-            );
+            ensure!((t as usize) < cfg.vocab_size, OutOfRange, "token {t} outside the vocabulary ({})", cfg.vocab_size);
         }
         self.seq_state(seq)?;
         let (pos0, start) = {
@@ -1553,24 +1219,13 @@ impl DeviceModel {
         );
 
         // Embedding lookup: token ids -> device gather from the table.
-        self.stream
-            .write_async(&self.dev, &self.ws.tokens, tokens)?;
-        self.k.gather_indexed(
-            &self.root.embed,
-            &self.ws.h,
-            &self.ws.tokens,
-            s,
-            hidden * 4,
-            &self.stream,
-        )?;
+        self.stream.write_async(&self.dev, &self.ws.tokens, tokens)?;
+        self.k.gather_indexed(&self.root.embed, &self.ws.h, &self.ws.tokens, s, hidden * 4, &self.stream)?;
 
         // RoPE position rows.
         let pos_kv: Vec<u32> = (pos0..pos0 + s).map(|p| p as u32).collect();
-        let pos_q: Vec<u32> = (0..s * cfg.n_heads)
-            .map(|r| (pos0 + r / cfg.n_heads) as u32)
-            .collect();
-        self.stream
-            .write_async(&self.dev, &self.ws.pos_kv, &pos_kv)?;
+        let pos_q: Vec<u32> = (0..s * cfg.n_heads).map(|r| (pos0 + r / cfg.n_heads) as u32).collect();
+        self.stream.write_async(&self.dev, &self.ws.pos_kv, &pos_kv)?;
         self.stream.write_async(&self.dev, &self.ws.pos_q, &pos_q)?;
 
         let sm_eff = cfg.sm_scale() * deepinfer_dsa::mscale(cfg.dsa.topk_tokens);
@@ -1578,15 +1233,7 @@ impl DeviceModel {
         // Self-decoder layers.
         for l in 0..cfg.n_self_layers {
             let (w, state) = &self.self_layers[l];
-            self.k.rmsnorm(
-                &self.ws.h,
-                &w.attn_norm,
-                &self.ws.x,
-                s,
-                hidden,
-                cfg.rms_eps,
-                &self.stream,
-            )?;
+            self.k.rmsnorm(&self.ws.h, &w.attn_norm, &self.ws.x, s, hidden, cfg.rms_eps, &self.stream)?;
             // Fused q_a|kv_a projection, then split the strided columns
             // (the kv latent norm needs contiguous rows; with one decode
             // row the slices are contiguous and no split is needed).
@@ -1647,49 +1294,23 @@ impl DeviceModel {
             )?;
             // KV cache append.
             match self.fmt {
-                DevCacheFormat::F32 => self.k.append_rows(
-                    &self.ws.kv_rows,
-                    &state.kv,
-                    start + pos0,
-                    s,
-                    hd,
-                    &self.stream,
-                )?,
+                DevCacheFormat::F32 => {
+                    self.k.append_rows(&self.ws.kv_rows, &state.kv, start + pos0, s, hd, &self.stream)?
+                }
                 DevCacheFormat::Fp8Group32 => {
-                    let dst = state
-                        .kv
-                        .slice((start + pos0) * self.kv_row_bytes, s * self.kv_row_bytes)?;
-                    self.k
-                        .kv_encode_fp8(&self.ws.kv_rows, &dst, s, hd, &self.stream)?;
+                    let dst = state.kv.slice((start + pos0) * self.kv_row_bytes, s * self.kv_row_bytes)?;
+                    self.k.kv_encode_fp8(&self.ws.kv_rows, &dst, s, hd, &self.stream)?;
                 }
                 DevCacheFormat::Fp4Group16 => {
-                    let dst = state
-                        .kv
-                        .slice((start + pos0) * self.kv_row_bytes, s * self.kv_row_bytes)?;
-                    self.k
-                        .kv_encode_fp4(&self.ws.kv_rows, &dst, s, hd, &self.stream)?;
+                    let dst = state.kv.slice((start + pos0) * self.kv_row_bytes, s * self.kv_row_bytes)?;
+                    self.k.kv_encode_fp4(&self.ws.kv_rows, &dst, s, hd, &self.stream)?;
                 }
             }
             // DSA indexer: projections from the RAW residual rows.
             self.gemm(&w.wq, &self.ws.h, &self.ws.q_idx, s)?;
             self.gemm(&w.wk, &self.ws.h, &self.ws.k_new, s)?;
-            self.k.append_rows(
-                &self.ws.k_new,
-                &state.k_raw,
-                start + pos0,
-                s,
-                idx_dim,
-                &self.stream,
-            )?;
-            self.k.append_norm_rows(
-                &self.ws.k_new,
-                &state.k_norm,
-                start + pos0,
-                s,
-                nh,
-                ihd,
-                &self.stream,
-            )?;
+            self.k.append_rows(&self.ws.k_new, &state.k_raw, start + pos0, s, idx_dim, &self.stream)?;
+            self.k.append_norm_rows(&self.ws.k_new, &state.k_norm, start + pos0, s, nh, ihd, &self.stream)?;
             self.k.conv_feat(
                 &state.k_raw,
                 &state.feat,
@@ -1703,11 +1324,8 @@ impl DeviceModel {
                 &self.stream,
             )?;
             {
-                let feat_slice = state
-                    .feat
-                    .slice((start + pos0) * idx_dim * 4, s * idx_dim * 4)?;
-                self.k
-                    .conv_gated_norm(&feat_slice, &w.conv_gain, s, idx_dim, &self.stream)?;
+                let feat_slice = state.feat.slice((start + pos0) * idx_dim * 4, s * idx_dim * 4)?;
+                self.k.conv_gated_norm(&feat_slice, &w.conv_gain, s, idx_dim, &self.stream)?;
             }
             // Per-head normed q copy + lightning quant (whole history, the
             // CPU's per-call semantics).
@@ -1717,12 +1335,9 @@ impl DeviceModel {
                 let src = self.ws.q_idx.slice(0, bytes)?;
                 self.dev.memcpy_dtod_async(&dst, &src, &self.stream)?;
             }
-            self.k
-                .indexer_rmsnorm_per_head(&self.ws.q_idx_n, s, nh, ihd, &self.stream)?;
+            self.k.indexer_rmsnorm_per_head(&self.ws.q_idx_n, s, nh, ihd, &self.stream)?;
             {
-                let k_norm_slice = state
-                    .k_norm
-                    .slice(start * idx_dim * 4, total * idx_dim * 4)?;
+                let k_norm_slice = state.k_norm.slice(start * idx_dim * 4, total * idx_dim * 4)?;
                 let k_u8_slice = state.k_u8.slice(start * idx_dim, total * idx_dim)?;
                 let k_sf_view = self.seqs[&seq].k_sf.slice(0, (total / qb).max(1))?;
                 self.k.lightning_quant(
@@ -1746,14 +1361,10 @@ impl DeviceModel {
                     &self.stream,
                 )?;
                 // Scores.
-                let scores = self
-                    .dev
-                    .alloc(s * total * 4)
-                    .map_err(|e| Error::CapacityExceeded(format!("score matrix: {e}")))?;
-                let conv = self
-                    .dev
-                    .alloc(s * total * 4)
-                    .map_err(|e| Error::CapacityExceeded(format!("conv matrix: {e}")))?;
+                let scores =
+                    self.dev.alloc(s * total * 4).map_err(|e| Error::CapacityExceeded(format!("score matrix: {e}")))?;
+                let conv =
+                    self.dev.alloc(s * total * 4).map_err(|e| Error::CapacityExceeded(format!("conv matrix: {e}")))?;
                 self.gemm(&w.weights_proj, &self.ws.q_idx, &self.ws.hw, s)?;
                 self.k.thunder_logits(
                     &self.ws.q_idx_n,
@@ -1782,8 +1393,7 @@ impl DeviceModel {
                     idx_dim,
                     &self.stream,
                 )?;
-                self.k
-                    .qmean(&self.ws.h, &self.ws.mean, s, hidden, &self.stream)?;
+                self.k.qmean(&self.ws.h, &self.ws.mean, s, hidden, &self.stream)?;
                 self.k.gate_logits(
                     &self.ws.h,
                     &self.ws.mean,
@@ -1794,17 +1404,8 @@ impl DeviceModel {
                     hidden,
                     &self.stream,
                 )?;
-                self.k.gate_blend(
-                    &self.ws.gt,
-                    &self.ws.gc,
-                    &conv,
-                    &scores,
-                    s,
-                    total,
-                    &self.stream,
-                )?;
-                self.k
-                    .causal_window_clip(&scores, s, total, window, &self.stream)?;
+                self.k.gate_blend(&self.ws.gt, &self.ws.gc, &conv, &scores, s, total, &self.stream)?;
+                self.k.causal_window_clip(&scores, s, total, window, &self.stream)?;
                 let k_eff = cfg.dsa.topk_tokens.min(total);
                 let cands_cap = total.div_ceil(cfg.dsa.block_size) * cfg.dsa.preselect_per_block;
                 let cands_a = self.dev.alloc(s * cands_cap * 8)?;
@@ -1824,9 +1425,7 @@ impl DeviceModel {
                     &self.stream,
                 )?;
                 // Sparse attention over the sequence's cache rows.
-                let kv_seq = state
-                    .kv
-                    .slice(start * self.kv_row_bytes, total * self.kv_row_bytes)?;
+                let kv_seq = state.kv.slice(start * self.kv_row_bytes, total * self.kv_row_bytes)?;
                 self.k.mla_prefill(
                     &self.ws.q,
                     &kv_seq,
@@ -1862,24 +1461,11 @@ impl DeviceModel {
             for g in 0..cfg.o_groups {
                 if s == 1 {
                     let a = self.ws.attn.slice(g * r * 4, r * 4)?;
-                    let d = self
-                        .ws
-                        .wv_lora
-                        .slice(g * cfg.o_lora_rank * 4, cfg.o_lora_rank * 4)?;
+                    let d = self.ws.wv_lora.slice(g * cfg.o_lora_rank * 4, cfg.o_lora_rank * 4)?;
                     self.gemm(&w.wv[g], &a, &d, 1)?;
                 } else {
                     let tmp = self.ws.swa_out.slice(0, s * r * 4)?; // reuse as [s, r]
-                    self.k.copy_cols(
-                        &self.ws.attn,
-                        &tmp,
-                        s,
-                        cfg.n_heads * hd,
-                        r,
-                        g * r,
-                        0,
-                        r,
-                        &self.stream,
-                    )?;
+                    self.k.copy_cols(&self.ws.attn, &tmp, s, cfg.n_heads * hd, r, g * r, 0, r, &self.stream)?;
                     let tmp2 = self.ws.qa.slice(0, s * cfg.o_lora_rank * 4)?; // reuse as [s, o_lora]
                     self.gemm(&w.wv[g], &tmp, &tmp2, s)?;
                     self.k.copy_cols(
@@ -1896,18 +1482,9 @@ impl DeviceModel {
                 }
             }
             self.gemm(&w.wo, &self.ws.wv_lora, &self.ws.proj, s)?;
-            self.k
-                .add(&self.ws.proj, &self.ws.h, s * hidden, &self.stream)?;
+            self.k.add(&self.ws.proj, &self.ws.h, s * hidden, &self.stream)?;
             // FFN.
-            self.k.rmsnorm(
-                &self.ws.h,
-                &w.ffn_norm,
-                &self.ws.x,
-                s,
-                hidden,
-                cfg.rms_eps,
-                &self.stream,
-            )?;
+            self.k.rmsnorm(&self.ws.h, &w.ffn_norm, &self.ws.x, s, hidden, cfg.rms_eps, &self.stream)?;
             self.moe_prefill(&w.moe, s)?;
         }
 
@@ -1928,34 +1505,19 @@ impl DeviceModel {
             let qoff_c = pos0 - lo;
             for l in 0..cfg.n_cross_layers {
                 let w = &self.cross_layers[l];
-                self.k.rmsnorm(
-                    &self.ws.h,
-                    &w.attn_norm,
-                    &self.ws.x,
-                    s,
-                    hidden,
-                    cfg.rms_eps,
-                    &self.stream,
-                )?;
+                self.k.rmsnorm(&self.ws.h, &w.attn_norm, &self.ws.x, s, hidden, cfg.rms_eps, &self.stream)?;
                 // Ring append (wrapped host-split writes) + gather + SWA.
                 let slot0 = pos0 % cfg.swa_window;
                 if slot0 + s <= cfg.swa_window {
                     let dst = self.seqs[&seq].rings[l].slice(slot0 * hidden * 4, s * hidden * 4)?;
-                    self.k
-                        .append_rows(&self.ws.x, &dst, 0, s, hidden, &self.stream)?;
+                    self.k.append_rows(&self.ws.x, &dst, 0, s, hidden, &self.stream)?;
                 } else {
                     let head = cfg.swa_window - slot0;
-                    let d1 =
-                        self.seqs[&seq].rings[l].slice(slot0 * hidden * 4, head * hidden * 4)?;
-                    self.k
-                        .append_rows(&self.ws.x, &d1, 0, head, hidden, &self.stream)?;
+                    let d1 = self.seqs[&seq].rings[l].slice(slot0 * hidden * 4, head * hidden * 4)?;
+                    self.k.append_rows(&self.ws.x, &d1, 0, head, hidden, &self.stream)?;
                     let d2 = self.seqs[&seq].rings[l].slice(0, (s - head) * hidden * 4)?;
-                    let src2 = self
-                        .ws
-                        .x
-                        .slice(head * hidden * 4, (s - head) * hidden * 4)?;
-                    self.k
-                        .append_rows(&src2, &d2, 0, s - head, hidden, &self.stream)?;
+                    let src2 = self.ws.x.slice(head * hidden * 4, (s - head) * hidden * 4)?;
+                    self.k.append_rows(&src2, &d2, 0, s - head, hidden, &self.stream)?;
                 }
                 self.k.gather_rows(
                     &self.seqs[&seq].rings[l],
@@ -1991,10 +1553,8 @@ impl DeviceModel {
                     false,
                     &self.stream,
                 )?;
-                let kv_win = self.self_layers[last].1.kv.slice(
-                    (start + lo) * self.kv_row_bytes,
-                    nkeys_c * self.kv_row_bytes,
-                )?;
+                let kv_win =
+                    self.self_layers[last].1.kv.slice((start + lo) * self.kv_row_bytes, nkeys_c * self.kv_row_bytes)?;
                 self.k.mla_prefill(
                     &self.ws.q,
                     &kv_win,
@@ -2025,19 +1585,9 @@ impl DeviceModel {
                     &self.stream,
                 )?;
                 self.gemm(&w.o_proj, &self.ws.attn, &self.ws.proj, s)?;
-                self.k
-                    .add(&self.ws.proj, &self.ws.h, s * hidden, &self.stream)?;
-                self.k
-                    .add(&self.ws.swa_out, &self.ws.h, s * hidden, &self.stream)?;
-                self.k.rmsnorm(
-                    &self.ws.h,
-                    &w.ffn_norm,
-                    &self.ws.x,
-                    s,
-                    hidden,
-                    cfg.rms_eps,
-                    &self.stream,
-                )?;
+                self.k.add(&self.ws.proj, &self.ws.h, s * hidden, &self.stream)?;
+                self.k.add(&self.ws.swa_out, &self.ws.h, s * hidden, &self.stream)?;
+                self.k.rmsnorm(&self.ws.h, &w.ffn_norm, &self.ws.x, s, hidden, cfg.rms_eps, &self.stream)?;
                 self.moe_prefill(&w.moe, s)?;
             }
         }
@@ -2045,15 +1595,7 @@ impl DeviceModel {
         // Final norm + LM head over the last position.
         {
             let last_row = self.ws.h.slice((s - 1) * hidden * 4, hidden * 4)?;
-            self.k.rmsnorm(
-                &last_row,
-                &self.root.final_norm,
-                &self.ws.x,
-                1,
-                hidden,
-                cfg.rms_eps,
-                &self.stream,
-            )?;
+            self.k.rmsnorm(&last_row, &self.root.final_norm, &self.ws.x, 1, hidden, cfg.rms_eps, &self.stream)?;
             let x1 = self.ws.x.slice(0, hidden * 4)?;
             self.gemm(&self.root.lm_head, &x1, &self.ws.logits, 1)?;
         }
@@ -2073,9 +1615,7 @@ impl DeviceModel {
     // MoE — prefill (aligned contiguous) and decode (masked capacity)
     // ------------------------------------------------------------------
 
-    /// Prefill MoE over `s` tokens (input in `ws.x`), adding into `ws.h`.
-    /// Routed experts run the aligned-contiguous layout in
-    /// [`MOE_CHUNK_TOKENS`] chunks; shared experts run dense.
+    /// Prefill MoE over `s` tokens (input in `ws.x`), adding into `ws.h`. Routed experts run the aligned-contiguous layout in [`MOE_CHUNK_TOKENS`] chunks; shared experts run dense.
     pub(crate) fn moe_prefill(&self, m: &MoeW, s: usize) -> Result<()> {
         let cfg = &self.cfg;
         let hidden = cfg.moe.hidden;
@@ -2091,16 +1631,7 @@ impl DeviceModel {
             let rlogits = self.ws.router_logits.slice(0, cs * e * 4)?;
             // Router.
             self.gemm(&m.router, &x, &rlogits, cs)?;
-            self.k.moe_route(
-                &rlogits,
-                m.router_bias.as_ref(),
-                &topk_w,
-                &topk_idx,
-                cs,
-                e,
-                ki,
-                &self.stream,
-            )?;
+            self.k.moe_route(&rlogits, m.router_bias.as_ref(), &topk_w, &topk_idx, cs, e, ki, &self.stream)?;
             // Aligned dispatch (reads back the segment table).
             let bound = cs
                 .checked_mul(ki)
@@ -2133,15 +1664,7 @@ impl DeviceModel {
                 GemmDType::Fp8 => {
                     let aq = self.dev.alloc(m_total.max(1) * hidden)?;
                     let asf = self.dev.alloc(m_total.max(1) * (hidden / 128))?;
-                    self.k.quant_per_token_group(
-                        &perm,
-                        &aq,
-                        &asf,
-                        m_total,
-                        hidden,
-                        128,
-                        &self.stream,
-                    )?;
+                    self.k.quant_per_token_group(&perm, &aq, &asf, m_total, hidden, 128, &self.stream)?;
                     self.k.gemm_fp8_grouped_nt(
                         &aq,
                         &asf,
@@ -2170,16 +1693,9 @@ impl DeviceModel {
                                 GemmDType::Fp8 => unreachable!(),
                                 GemmDType::Nvfp4 => {
                                     let q0 = ex * (2 * inter) * hidden / 2;
-                                    let q =
-                                        gw.q.as_ref()
-                                            .unwrap()
-                                            .slice(q0, (2 * inter) * hidden / 2)?;
+                                    let q = gw.q.as_ref().unwrap().slice(q0, (2 * inter) * hidden / 2)?;
                                     let sf0 = ex * (2 * inter) * hidden.div_ceil(16);
-                                    let sf = gw
-                                        .sf
-                                        .as_ref()
-                                        .unwrap()
-                                        .slice(sf0, (2 * inter) * hidden.div_ceil(16))?;
+                                    let sf = gw.sf.as_ref().unwrap().slice(sf0, (2 * inter) * hidden.div_ceil(16))?;
                                     self.k.gemm_nvfp4_nt(
                                         &a,
                                         &q,
@@ -2224,21 +1740,12 @@ impl DeviceModel {
                     }
                 }
             }
-            self.k
-                .silu_mul_fused(&act, &silu, m_total, inter, &self.stream)?;
+            self.k.silu_mul_fused(&act, &silu, m_total, inter, &self.stream)?;
             match m.routed_down.dtype {
                 GemmDType::Fp8 => {
                     let aq = self.dev.alloc(m_total.max(1) * inter)?;
                     let asf = self.dev.alloc(m_total.max(1) * (inter / 128))?;
-                    self.k.quant_per_token_group(
-                        &silu,
-                        &aq,
-                        &asf,
-                        m_total,
-                        inter,
-                        128,
-                        &self.stream,
-                    )?;
+                    self.k.quant_per_token_group(&silu, &aq, &asf, m_total, inter, 128, &self.stream)?;
                     self.k.gemm_fp8_grouped_nt(
                         &aq,
                         &asf,
@@ -2267,22 +1774,8 @@ impl DeviceModel {
                                     let q0 = ex * hidden * inter / 2;
                                     let q = dw.q.as_ref().unwrap().slice(q0, hidden * inter / 2)?;
                                     let sf0 = ex * hidden * inter.div_ceil(16);
-                                    let sf = dw
-                                        .sf
-                                        .as_ref()
-                                        .unwrap()
-                                        .slice(sf0, hidden * inter.div_ceil(16))?;
-                                    self.k.gemm_nvfp4_nt(
-                                        &a,
-                                        &q,
-                                        &sf,
-                                        None,
-                                        &d,
-                                        cnt,
-                                        hidden,
-                                        inter,
-                                        &self.stream,
-                                    )?;
+                                    let sf = dw.sf.as_ref().unwrap().slice(sf0, hidden * inter.div_ceil(16))?;
+                                    self.k.gemm_nvfp4_nt(&a, &q, &sf, None, &d, cnt, hidden, inter, &self.stream)?;
                                 }
                                 GemmDType::Bf16 => {
                                     let a16 = self.dev.alloc(cnt * inter * 2)?;
@@ -2319,8 +1812,7 @@ impl DeviceModel {
             let y = self.ws.h.slice(c0 * hidden * 4, cs * hidden * 4)?;
             // combine writes y; then the residual add happens per chunk.
             let y_buf = self.ws.swa_out.slice(0, cs * hidden * 4)?;
-            self.k
-                .moe_combine(&down, &map, &topk_w, &y_buf, cs, hidden, ki, &self.stream)?;
+            self.k.moe_combine(&down, &map, &topk_w, &y_buf, cs, hidden, ki, &self.stream)?;
             self.k.add(&y_buf, &y, cs * hidden, &self.stream)?;
             // Shared experts (unweighted sum, dense; transient staging —
             // the masked decode buffers are capacity-sized, not chunk-sized).
@@ -2337,10 +1829,7 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Decode MoE over one token (input `ws.x`, output `ws.moe_y`) — the
-    /// uniform masked-capacity path shared by eager and captured graphs.
-    /// Capacity 1 per expert never drops (a token's top-k experts are
-    /// distinct).
+    /// Decode MoE over one token (input `ws.x`, output `ws.moe_y`) — the uniform masked-capacity path shared by eager and captured graphs. Capacity 1 per expert never drops (a token's top-k experts are distinct).
     fn moe_decode(&self, m: &MoeW) -> Result<()> {
         let cfg = &self.cfg;
         let hidden = cfg.moe.hidden;
@@ -2395,15 +1884,7 @@ impl DeviceModel {
             GemmDType::Fp8 => {
                 let aq = self.ws.moe_aq.as_ref().unwrap();
                 let asf = self.ws.moe_asf.as_ref().unwrap();
-                self.k.quant_per_token_group(
-                    &self.ws.moe_perm,
-                    aq,
-                    asf,
-                    rows,
-                    hidden,
-                    128,
-                    &self.stream,
-                )?;
+                self.k.quant_per_token_group(&self.ws.moe_perm, aq, asf, rows, hidden, 128, &self.stream)?;
                 self.k.gemm_grouped_masked_nt(
                     aq,
                     Some(asf),
@@ -2421,8 +1902,7 @@ impl DeviceModel {
             }
             GemmDType::Bf16 => {
                 let a16 = self.ws.moe_a16.as_ref().unwrap();
-                self.k
-                    .f32_to_bf16(&self.ws.moe_perm, a16, rows * hidden, &self.stream)?;
+                self.k.f32_to_bf16(&self.ws.moe_perm, a16, rows * hidden, &self.stream)?;
                 self.k.gemm_grouped_masked_nt(
                     a16,
                     None,
@@ -2485,15 +1965,7 @@ impl DeviceModel {
             GemmDType::Fp8 => {
                 let aq = self.ws.moe_aq2.as_ref().unwrap();
                 let asf = self.ws.moe_asf2.as_ref().unwrap();
-                self.k.quant_per_token_group(
-                    &self.ws.moe_silu,
-                    aq,
-                    asf,
-                    rows,
-                    inter,
-                    128,
-                    &self.stream,
-                )?;
+                self.k.quant_per_token_group(&self.ws.moe_silu, aq, asf, rows, inter, 128, &self.stream)?;
                 self.k.gemm_grouped_masked_nt(
                     aq,
                     Some(asf),
@@ -2510,14 +1982,10 @@ impl DeviceModel {
                 )?;
             }
             GemmDType::Bf16 => {
-                let a16_full = self
-                    .ws
-                    .moe_a16
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("BF16 staging missing for masked down"))?;
+                let a16_full =
+                    self.ws.moe_a16.as_ref().ok_or_else(|| Error::internal("BF16 staging missing for masked down"))?;
                 let a16 = a16_full.slice(0, rows * inter * 2)?;
-                self.k
-                    .f32_to_bf16(&self.ws.moe_silu, &a16, rows * inter, &self.stream)?;
+                self.k.f32_to_bf16(&self.ws.moe_silu, &a16, rows * inter, &self.stream)?;
                 self.k.gemm_grouped_masked_nt(
                     &a16,
                     None,
@@ -2577,11 +2045,7 @@ impl DeviceModel {
     // Decode — the uniform _dev kernel path (eager == captured graph)
     // ------------------------------------------------------------------
 
-    /// The decode step's kernel sequence — **only kernel launches**, no
-    /// host transfers or synchronization, so the identical function serves
-    /// eager execution and CUDA/HIP-graph capture. All varying scalars
-    /// come from `ws.params` (written by `di_step_params_kernel` from the
-    /// host-uploaded `{pos, start}` pair).
+    /// The decode step's kernel sequence — **only kernel launches**, no host transfers or synchronization, so the identical function serves eager execution and CUDA/HIP-graph capture. All varying scalars come from `ws.params` (written by `di_step_params_kernel` from the host-uploaded `{pos, start}` pair).
     fn decode_step_kernels(&self, seq: u32) -> Result<()> {
         let cfg = &self.cfg;
         let s = &self.stream;
@@ -2597,96 +2061,32 @@ impl DeviceModel {
         let topk = self.geo.topk;
         let sm_eff = cfg.sm_scale() * deepinfer_dsa::mscale(cfg.dsa.topk_tokens);
         let splits = topk.div_ceil(deepinfer_kernels::DECODE_CHUNK).max(1);
-        let st_seq = self
-            .seqs
-            .get(&seq)
-            .ok_or_else(|| Error::internal("seq missing"))?;
+        let st_seq = self.seqs.get(&seq).ok_or_else(|| Error::internal("seq missing"))?;
         let start = st_seq.start;
 
-        self.k.step_params(
-            &self.ws.p_pos,
-            &self.ws.params,
-            cfg.cross_attn_window,
-            cfg.swa_window,
-            qb,
-            topk,
-            s,
-        )?;
-        self.k.pos_fill(
-            &self.ws.pos_q,
-            &self.ws.pos_kv,
-            &self.ws.p_pos,
-            cfg.n_heads,
-            s,
-        )?;
+        self.k.step_params(&self.ws.p_pos, &self.ws.params, cfg.cross_attn_window, cfg.swa_window, qb, topk, s)?;
+        self.k.pos_fill(&self.ws.pos_q, &self.ws.pos_kv, &self.ws.p_pos, cfg.n_heads, s)?;
 
         for l in 0..cfg.n_self_layers {
             let (w, state) = &self.self_layers[l];
-            self.k.rmsnorm(
-                &self.ws.h,
-                &w.attn_norm,
-                &self.ws.x,
-                1,
-                hidden,
-                cfg.rms_eps,
-                s,
-            )?;
+            self.k.rmsnorm(&self.ws.h, &w.attn_norm, &self.ws.x, 1, hidden, cfg.rms_eps, s)?;
             self.gemm(&w.fused_qkv, &self.ws.x, &self.ws.fused, 1)?;
             let kv_slice = self.ws.fused.slice(cfg.q_lora_rank * 4, hd * 4)?;
-            self.k.rmsnorm_latent(
-                &kv_slice,
-                &w.kv_norm,
-                1,
-                hd,
-                latent,
-                crate::weights::V41_RMS_EPS,
-                s,
-            )?;
+            self.k.rmsnorm_latent(&kv_slice, &w.kv_norm, 1, hd, latent, crate::weights::V41_RMS_EPS, s)?;
             let qa_slice = self.ws.fused.slice(0, cfg.q_lora_rank * 4)?;
             self.gemm(&w.q_b, &qa_slice, &self.ws.q, 1)?;
-            self.k.rope(
-                &self.root.rope_cs,
-                &self.ws.pos_q,
-                &self.ws.q,
-                cfg.n_heads,
-                hd,
-                latent,
-                half,
-                false,
-                s,
-            )?;
-            self.k.rope(
-                &self.root.rope_cs,
-                &self.ws.pos_kv,
-                &kv_slice,
-                1,
-                hd,
-                latent,
-                half,
-                false,
-                s,
-            )?;
+            self.k.rope(&self.root.rope_cs, &self.ws.pos_q, &self.ws.q, cfg.n_heads, hd, latent, half, false, s)?;
+            self.k.rope(&self.root.rope_cs, &self.ws.pos_kv, &kv_slice, 1, hd, latent, half, false, s)?;
             match self.fmt {
-                DevCacheFormat::Fp8Group32 => {
-                    self.k
-                        .kv_encode_fp8_dev(&kv_slice, &state.kv, &self.ws.params, hd, s)?
-                }
-                DevCacheFormat::Fp4Group16 => {
-                    self.k
-                        .kv_encode_fp4_dev(&kv_slice, &state.kv, &self.ws.params, hd, s)?
-                }
-                DevCacheFormat::F32 => {
-                    self.k
-                        .append_row(&kv_slice, &state.kv, &self.ws.params, hd, s)?
-                }
+                DevCacheFormat::Fp8Group32 => self.k.kv_encode_fp8_dev(&kv_slice, &state.kv, &self.ws.params, hd, s)?,
+                DevCacheFormat::Fp4Group16 => self.k.kv_encode_fp4_dev(&kv_slice, &state.kv, &self.ws.params, hd, s)?,
+                DevCacheFormat::F32 => self.k.append_row(&kv_slice, &state.kv, &self.ws.params, hd, s)?,
             }
             // DSA indexer (projections consume the RAW residual row).
             self.gemm(&w.wq, &self.ws.h, &self.ws.q_idx, 1)?;
             self.gemm(&w.wk, &self.ws.h, &self.ws.k_new, 1)?;
-            self.k
-                .append_row(&self.ws.k_new, &state.k_raw, &self.ws.params, idx_dim, s)?;
-            self.k
-                .append_norm_row(&self.ws.k_new, &state.k_norm, &self.ws.params, nh, ihd, s)?;
+            self.k.append_row(&self.ws.k_new, &state.k_raw, &self.ws.params, idx_dim, s)?;
+            self.k.append_norm_row(&self.ws.k_new, &state.k_norm, &self.ws.params, nh, ihd, s)?;
             self.k.conv_feat_dev(
                 &state.k_raw,
                 &state.feat,
@@ -2697,15 +2097,10 @@ impl DeviceModel {
                 idx_dim,
                 s,
             )?;
-            self.k
-                .conv_gated_norm_dev(&state.feat, &w.conv_gain, &self.ws.params, idx_dim, s)?;
+            self.k.conv_gated_norm_dev(&state.feat, &w.conv_gain, &self.ws.params, idx_dim, s)?;
             {
-                let k_norm_seq = state
-                    .k_norm
-                    .slice(start * idx_dim * 4, (self.max_rows - start) * idx_dim * 4)?;
-                let k_u8_seq = state
-                    .k_u8
-                    .slice(start * idx_dim, (self.max_rows - start) * idx_dim)?;
+                let k_norm_seq = state.k_norm.slice(start * idx_dim * 4, (self.max_rows - start) * idx_dim * 4)?;
+                let k_u8_seq = state.k_u8.slice(start * idx_dim, (self.max_rows - start) * idx_dim)?;
                 self.k.lightning_block_quant_dev(
                     &k_norm_seq,
                     &k_u8_seq,
@@ -2723,8 +2118,7 @@ impl DeviceModel {
                 let src = self.ws.q_idx.slice(0, idx_dim * 4)?;
                 self.dev.memcpy_dtod_async(&dst, &src, s)?;
             }
-            self.k
-                .indexer_rmsnorm_per_head(&self.ws.q_idx_n, 1, nh, ihd, s)?;
+            self.k.indexer_rmsnorm_per_head(&self.ws.q_idx_n, 1, nh, ihd, s)?;
             self.k.lightning_quant(
                 &self.ws.q_idx_n,
                 &self.ws.q_idx_u8,
@@ -2736,12 +2130,8 @@ impl DeviceModel {
                 s,
             )?;
             {
-                let k_norm_seq = state
-                    .k_norm
-                    .slice(start * idx_dim * 4, (self.max_rows - start) * idx_dim * 4)?;
-                let k_u8_seq = state
-                    .k_u8
-                    .slice(start * idx_dim, (self.max_rows - start) * idx_dim)?;
+                let k_norm_seq = state.k_norm.slice(start * idx_dim * 4, (self.max_rows - start) * idx_dim * 4)?;
+                let k_u8_seq = state.k_u8.slice(start * idx_dim, (self.max_rows - start) * idx_dim)?;
                 self.k.thunder_logits_dev(
                     &self.ws.q_idx_n,
                     &self.ws.q_idx_u8,
@@ -2760,9 +2150,7 @@ impl DeviceModel {
                     self.max_rows,
                     s,
                 )?;
-                let feat_seq = state
-                    .feat
-                    .slice(start * idx_dim * 4, (self.max_rows - start) * idx_dim * 4)?;
+                let feat_seq = state.feat.slice(start * idx_dim * 4, (self.max_rows - start) * idx_dim * 4)?;
                 self.k.dot_scores_dev(
                     &self.ws.q_idx,
                     &feat_seq,
@@ -2775,16 +2163,7 @@ impl DeviceModel {
                 )?;
             }
             self.k.qmean(&self.ws.h, &self.ws.mean, 1, hidden, s)?;
-            self.k.gate_logits(
-                &self.ws.h,
-                &self.ws.mean,
-                &w.gate_proj,
-                &self.ws.gt,
-                &self.ws.gc,
-                1,
-                hidden,
-                s,
-            )?;
+            self.k.gate_logits(&self.ws.h, &self.ws.mean, &w.gate_proj, &self.ws.gt, &self.ws.gc, 1, hidden, s)?;
             self.k.gate_blend_dev(
                 &self.ws.gt,
                 &self.ws.gc,
@@ -2795,14 +2174,7 @@ impl DeviceModel {
                 self.max_rows,
                 s,
             )?;
-            self.k.causal_window_clip_dev(
-                &self.ws.scores,
-                &self.ws.params,
-                1,
-                self.max_rows,
-                window,
-                s,
-            )?;
+            self.k.causal_window_clip_dev(&self.ws.scores, &self.ws.params, 1, self.max_rows, window, s)?;
             self.k.select_top_k_dev(
                 &self.ws.scores,
                 &self.ws.cands_a,
@@ -2815,10 +2187,7 @@ impl DeviceModel {
                 s,
             )?;
             {
-                let kv_seq = state.kv.slice(
-                    start * self.kv_row_bytes,
-                    (self.max_rows - start) * self.kv_row_bytes,
-                )?;
+                let kv_seq = state.kv.slice(start * self.kv_row_bytes, (self.max_rows - start) * self.kv_row_bytes)?;
                 if self.fmt == DevCacheFormat::Fp4Group16 {
                     self.k.mla_decode_fp4_partial(
                         &self.ws.q,
@@ -2870,37 +2239,16 @@ impl DeviceModel {
                     s,
                 )?;
             }
-            self.k.rope(
-                &self.root.rope_cs,
-                &self.ws.pos_q,
-                &self.ws.attn,
-                cfg.n_heads,
-                hd,
-                latent,
-                half,
-                true,
-                s,
-            )?;
+            self.k.rope(&self.root.rope_cs, &self.ws.pos_q, &self.ws.attn, cfg.n_heads, hd, latent, half, true, s)?;
             let r = (cfg.n_heads / cfg.o_groups) * hd;
             for g in 0..cfg.o_groups {
                 let a = self.ws.attn.slice(g * r * 4, r * 4)?;
-                let d = self
-                    .ws
-                    .wv_lora
-                    .slice(g * cfg.o_lora_rank * 4, cfg.o_lora_rank * 4)?;
+                let d = self.ws.wv_lora.slice(g * cfg.o_lora_rank * 4, cfg.o_lora_rank * 4)?;
                 self.gemm(&w.wv[g], &a, &d, 1)?;
             }
             self.gemm(&w.wo, &self.ws.wv_lora, &self.ws.proj, 1)?;
             self.k.add(&self.ws.proj, &self.ws.h, hidden, s)?;
-            self.k.rmsnorm(
-                &self.ws.h,
-                &w.ffn_norm,
-                &self.ws.x,
-                1,
-                hidden,
-                cfg.rms_eps,
-                s,
-            )?;
+            self.k.rmsnorm(&self.ws.h, &w.ffn_norm, &self.ws.x, 1, hidden, cfg.rms_eps, s)?;
             self.moe_decode(&w.moe)?;
             self.k.add(&self.ws.moe_y, &self.ws.h, hidden, s)?;
         }
@@ -2916,19 +2264,10 @@ impl DeviceModel {
             let p_cross_qoff = self.pcell(DecodeParams::CROSS_QOFF)?;
             for l in 0..cfg.n_cross_layers {
                 let w = &self.cross_layers[l];
-                self.k.rmsnorm(
-                    &self.ws.h,
-                    &w.attn_norm,
-                    &self.ws.x,
-                    1,
-                    hidden,
-                    cfg.rms_eps,
-                    s,
-                )?;
+                self.k.rmsnorm(&self.ws.h, &w.attn_norm, &self.ws.x, 1, hidden, cfg.rms_eps, s)?;
                 // Ring append at the device-read slot, then gather + SWA.
                 let ring = &self.seqs[&seq].rings[l];
-                self.k
-                    .append_row(&self.ws.x, ring, &p_swa_slot, hidden, s)?;
+                self.k.append_row(&self.ws.x, ring, &p_swa_slot, hidden, s)?;
                 self.k.gather_rows(
                     ring,
                     &self.ws.swa_stage,
@@ -2951,17 +2290,7 @@ impl DeviceModel {
                     s,
                 )?;
                 self.gemm(&w.q_proj, &self.ws.x, &self.ws.q, 1)?;
-                self.k.rope(
-                    &self.root.rope_cs,
-                    &self.ws.pos_q,
-                    &self.ws.q,
-                    cfg.n_heads,
-                    hd,
-                    latent,
-                    half,
-                    false,
-                    s,
-                )?;
+                self.k.rope(&self.root.rope_cs, &self.ws.pos_q, &self.ws.q, cfg.n_heads, hd, latent, half, false, s)?;
                 // Cross window: gather into the fixed staging buffer.
                 let kv_arena = &self.self_layers[last].1.kv;
                 self.k.gather_rows(
@@ -3001,61 +2330,31 @@ impl DeviceModel {
                 self.gemm(&w.o_proj, &self.ws.attn, &self.ws.proj, 1)?;
                 self.k.add(&self.ws.proj, &self.ws.h, hidden, s)?;
                 self.k.add(&self.ws.swa_out, &self.ws.h, hidden, s)?;
-                self.k.rmsnorm(
-                    &self.ws.h,
-                    &w.ffn_norm,
-                    &self.ws.x,
-                    1,
-                    hidden,
-                    cfg.rms_eps,
-                    s,
-                )?;
+                self.k.rmsnorm(&self.ws.h, &w.ffn_norm, &self.ws.x, 1, hidden, cfg.rms_eps, s)?;
                 self.moe_decode(&w.moe)?;
                 self.k.add(&self.ws.moe_y, &self.ws.h, hidden, s)?;
             }
         }
 
         // Final norm + LM head.
-        self.k.rmsnorm(
-            &self.ws.h,
-            &self.root.final_norm,
-            &self.ws.x,
-            1,
-            hidden,
-            cfg.rms_eps,
-            s,
-        )?;
+        self.k.rmsnorm(&self.ws.h, &self.root.final_norm, &self.ws.x, 1, hidden, cfg.rms_eps, s)?;
         let x1 = self.ws.x.slice(0, hidden * 4)?;
         self.gemm(&self.root.lm_head, &x1, &self.ws.logits, 1)?;
         Ok(())
     }
 
-    /// Host-side decode inputs: the embedded row and the `{pos, start}`
-    /// parameter pair. Everything else is computed on the device.
+    /// Host-side decode inputs: the embedded row and the `{pos, start}` parameter pair. Everything else is computed on the device.
     fn upload_decode_inputs(&self, token: u32, pos: usize, start: usize) -> Result<()> {
         let cfg = &self.cfg;
-        ensure!(
-            (token as usize) < cfg.vocab_size,
-            OutOfRange,
-            "token {token} outside the vocabulary"
-        );
-        self.stream
-            .write_async(&self.dev, &self.ws.tokens, &[token])?;
-        self.k.gather_indexed(
-            &self.root.embed,
-            &self.ws.h,
-            &self.ws.tokens,
-            1,
-            cfg.hidden_size * 4,
-            &self.stream,
-        )?;
+        ensure!((token as usize) < cfg.vocab_size, OutOfRange, "token {token} outside the vocabulary");
+        self.stream.write_async(&self.dev, &self.ws.tokens, &[token])?;
+        self.k.gather_indexed(&self.root.embed, &self.ws.h, &self.ws.tokens, 1, cfg.hidden_size * 4, &self.stream)?;
         let cell: [i32; 2] = [pos as i32, start as i32];
         self.stream.write_async(&self.dev, &self.ws.p_pos, &cell)?;
         Ok(())
     }
 
-    /// Reads the logits + residual after a decode step and advances the
-    /// sequence length.
+    /// Reads the logits + residual after a decode step and advances the sequence length.
     fn finish_decode(&mut self, seq: u32) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.cfg;
         self.stream.synchronize()?;
@@ -3072,19 +2371,12 @@ impl DeviceModel {
     // Public API
     // ------------------------------------------------------------------
 
-    /// Prefills `tokens` for `seq` (appending to any existing state) and
-    /// returns the next-token logits `[vocab]` for the final position.
+    /// Prefills `tokens` for `seq` (appending to any existing state) and returns the next-token logits `[vocab]` for the final position.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on an empty prompt;
-    /// [`Error::OutOfRange`] on out-of-vocabulary tokens;
-    /// [`Error::CapacityExceeded`] over the position / chunk bounds.
+    /// [`Error::InvalidArgument`] on an empty prompt; [`Error::OutOfRange`] on out-of-vocabulary tokens; [`Error::CapacityExceeded`] over the position / chunk bounds.
     pub fn prefill(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(
-            !tokens.is_empty(),
-            InvalidArgument,
-            "prefill requires at least one prompt token"
-        );
+        ensure!(!tokens.is_empty(), InvalidArgument, "prefill requires at least one prompt token");
         let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "gpu_prefill")?;
         prof.arg("tokens", tokens.len().to_string());
         let out = self.prefill_forward(seq, tokens);
@@ -3093,14 +2385,10 @@ impl DeviceModel {
         Ok(logits)
     }
 
-    /// Decodes one `token` for `seq` (appends to the caches) and returns
-    /// the next-token logits `[vocab]`. When decode graphs are enabled
-    /// (see [`DeviceModel::enable_decode_graph`]) the per-sequence step is
-    /// captured once and replayed.
+    /// Decodes one `token` for `seq` (appends to the caches) and returns the next-token logits `[vocab]`. When decode graphs are enabled (see [`DeviceModel::enable_decode_graph`]) the per-sequence step is captured once and replayed.
     ///
     /// # Errors
-    /// [`Error::OutOfRange`] on out-of-vocabulary tokens;
-    /// [`Error::CapacityExceeded`] over the position bound.
+    /// [`Error::OutOfRange`] on out-of-vocabulary tokens; [`Error::CapacityExceeded`] over the position bound.
     pub fn decode_step(&mut self, seq: u32, token: u32) -> Result<Vec<f32>> {
         ensure!(
             (token as usize) < self.cfg.vocab_size,
@@ -3114,12 +2402,7 @@ impl DeviceModel {
                 let st = &self.seqs[&seq];
                 (st.len, st.start)
             };
-            ensure!(
-                start + len < self.max_rows,
-                CapacityExceeded,
-                "cache capacity exceeded ({})",
-                self.max_rows
-            );
+            ensure!(start + len < self.max_rows, CapacityExceeded, "cache capacity exceeded ({})", self.max_rows);
             ensure!(
                 len < self.cfg.max_position_embeddings,
                 CapacityExceeded,
@@ -3156,32 +2439,18 @@ impl DeviceModel {
         self.finish_decode(seq).map(|(l, _)| l)
     }
 
-    /// Rolls back the newest `n` tokens of `seq` (MTP rejection). Device
-    /// caches are append-only with position-keyed rows, so truncating the
-    /// logical length is exact: surviving rows keep their slots, stale
-    /// rows are unreachable, and re-appended rows overwrite them. A
-    /// captured decode graph stays valid (it reads the position from the
-    /// device cell every replay).
+    /// Rolls back the newest `n` tokens of `seq` (MTP rejection). Device caches are append-only with position-keyed rows, so truncating the logical length is exact: surviving rows keep their slots, stale rows are unreachable, and re-appended rows overwrite them. A captured decode graph stays valid (it reads the position from the device cell every replay).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] when `n` exceeds the stored length.
     pub fn rollback_seq(&mut self, seq: u32, n: usize) -> Result<()> {
-        let st = self
-            .seqs
-            .get_mut(&seq)
-            .ok_or_else(|| Error::invalid("rollback on unknown sequence {seq}"))?;
-        ensure!(
-            n <= st.len,
-            InvalidArgument,
-            "cannot roll back {n} tokens: sequence {seq} only holds {}",
-            st.len
-        );
+        let st = self.seqs.get_mut(&seq).ok_or_else(|| Error::invalid("rollback on unknown sequence {seq}"))?;
+        ensure!(n <= st.len, InvalidArgument, "cannot roll back {n} tokens: sequence {seq} only holds {}", st.len);
         st.len -= n;
         Ok(())
     }
 
-    /// Clears all sequence state (arena bump pointer, rings, graphs).
-    /// Weights stay resident.
+    /// Clears all sequence state (arena bump pointer, rings, graphs). Weights stay resident.
     pub fn reset(&mut self) {
         self.seqs.clear();
         self.graph = None;
@@ -3192,8 +2461,7 @@ impl DeviceModel {
         self.seqs.values().map(|s| s.len).sum()
     }
 
-    /// Attaches a vocabulary byte table for structured-output masking
-    /// (same contract as the CPU model; consumed by host-side samplers).
+    /// Attaches a vocabulary byte table for structured-output masking (same contract as the CPU model; consumed by host-side samplers).
     pub fn set_vocab_bytes(&mut self, vocab_bytes: Vec<Vec<u8>>) {
         self.vocab_bytes = Some(vocab_bytes);
     }
@@ -3203,18 +2471,13 @@ impl DeviceModel {
         self.vocab_bytes.as_deref()
     }
 
-    /// Derives a vocabulary byte table from a tokenizer (CPU-model
-    /// semantics; see `DeepSeekModel::vocab_bytes_from_tokenizer`).
+    /// Derives a vocabulary byte table from a tokenizer (CPU-model semantics; see `DeepSeekModel::vocab_bytes_from_tokenizer`).
     ///
     /// # Errors
     /// [`Error::OutOfRange`] on a bad `eos_id`.
     pub fn vocab_bytes_from_tokenizer(tok: &dyn Tokenizer, eos_id: u32) -> Result<Vec<Vec<u8>>> {
         let vocab = tok.vocab_size();
-        ensure!(
-            vocab >= 1 && (eos_id as usize) < vocab,
-            OutOfRange,
-            "eos_id {eos_id} outside vocab [0, {vocab})"
-        );
+        ensure!(vocab >= 1 && (eos_id as usize) < vocab, OutOfRange, "eos_id {eos_id} outside vocab [0, {vocab})");
         let mut out = Vec::with_capacity(vocab);
         if vocab == 256 {
             for t in 0..256u32 {
@@ -3222,9 +2485,9 @@ impl DeviceModel {
             }
         } else {
             for t in 0..vocab as u32 {
-                let s = tok.decode(&[t]).map_err(|e| {
-                    Error::Checkpoint(format!("decoding token {t} for vocab bytes: {e}"))
-                })?;
+                let s = tok
+                    .decode(&[t])
+                    .map_err(|e| Error::Checkpoint(format!("decoding token {t} for vocab bytes: {e}")))?;
                 out.push(s.into_bytes());
             }
         }
@@ -3232,14 +2495,10 @@ impl DeviceModel {
         Ok(out)
     }
 
-    /// Greedy / sampled generation loop (host-side sampling via
-    /// `deepinfer-sampler` — batch-invariant by construction). Returns the
-    /// generated token ids (prompt excluded). EOS terminates when the
-    /// sampler picks it.
+    /// Greedy / sampled generation loop (host-side sampling via `deepinfer-sampler` — batch-invariant by construction). Returns the generated token ids (prompt excluded). EOS terminates when the sampler picks it.
     ///
     /// # Errors
-    /// Propagates [`DeviceModel::prefill`] / [`DeviceModel::decode_step`]
-    /// and sampler validation.
+    /// Propagates [`DeviceModel::prefill`] / [`DeviceModel::decode_step`] and sampler validation.
     pub fn generate(
         &mut self,
         seq: u32,
@@ -3250,11 +2509,7 @@ impl DeviceModel {
         eos: Option<u32>,
     ) -> Result<Vec<u32>> {
         params.validate(self.cfg.vocab_size)?;
-        ensure!(
-            !prompt.is_empty(),
-            InvalidArgument,
-            "generate requires a non-empty prompt"
-        );
+        ensure!(!prompt.is_empty(), InvalidArgument, "generate requires a non-empty prompt");
         ensure!(max_tokens >= 1, InvalidArgument, "max_tokens must be >= 1");
         let sampler = deepinfer_sampler::Sampler::new(params.clone());
         let mut rng = deepinfer_sampler::Sampler::seq_rng(seed, seq as u64);
@@ -3263,9 +2518,7 @@ impl DeviceModel {
         for _ in 0..max_tokens {
             let tok = sampler.sample(&logits, None, &mut rng)?;
             if tok as usize >= self.cfg.vocab_size {
-                return Err(Error::internal(
-                    "sampler produced an out-of-vocabulary token",
-                ));
+                return Err(Error::internal("sampler produced an out-of-vocabulary token"));
             }
             out.push(tok);
             if Some(tok) == eos {
@@ -3281,9 +2534,7 @@ impl DeviceModel {
 mod tests {
     use super::*;
 
-    /// A tiny config whose dimensions are all 128-multiples (exercises the
-    /// FP8 GEMM path end-to-end) and whose quant blocks are small (exercises
-    /// the lightning quant both sides).
+    /// A tiny config whose dimensions are all 128-multiples (exercises the FP8 GEMM path end-to-end) and whose quant blocks are small (exercises the lightning quant both sides).
     fn fp8_tiny(cache: CacheFormat) -> ModelConfig {
         ModelConfig {
             hidden_size: 128,
@@ -3327,11 +2578,7 @@ mod tests {
                 group_size: 1,
                 use_noaux_tc_bias: true,
             },
-            mtp: deepinfer_mtp::MtpConfig {
-                hidden: 128,
-                vocab: 256,
-                draft_len: 2,
-            },
+            mtp: deepinfer_mtp::MtpConfig { hidden: 128, vocab: 256, draft_len: 2 },
         }
     }
 
@@ -3354,14 +2601,8 @@ mod tests {
     #[test]
     fn cache_format_mapping() {
         assert_eq!(dev_cache_format(CacheFormat::Bf16), DevCacheFormat::F32);
-        assert_eq!(
-            dev_cache_format(CacheFormat::Fp8Group32),
-            DevCacheFormat::Fp8Group32
-        );
-        assert_eq!(
-            dev_cache_format(CacheFormat::Fp4Group16),
-            DevCacheFormat::Fp4Group16
-        );
+        assert_eq!(dev_cache_format(CacheFormat::Fp8Group32), DevCacheFormat::Fp8Group32);
+        assert_eq!(dev_cache_format(CacheFormat::Fp4Group16), DevCacheFormat::Fp4Group16);
         assert_eq!(kv_row_bytes(DevCacheFormat::F32, 512), 2048);
         assert_eq!(kv_row_bytes(DevCacheFormat::Fp8Group32, 512), 528);
         assert_eq!(kv_row_bytes(DevCacheFormat::Fp4Group16, 512), 288);
@@ -3412,8 +2653,7 @@ mod tests {
         worst
     }
 
-    /// F32-precision DeviceModel vs the CPU golden model on the tiny
-    /// config: prefill + decode steps.
+    /// F32-precision DeviceModel vs the CPU golden model on the tiny config: prefill + decode steps.
     #[test]
     fn device_f32_matches_cpu_tiny() {
         let Some(dev) = gpu_device() else { return };
@@ -3440,8 +2680,7 @@ mod tests {
         assert_eq!(gpu.total_cached_tokens(), 10);
     }
 
-    /// Auto precision (FP8 everywhere at 128-multiple dims) with the FP8
-    /// KV cache: finite outputs and loose agreement with the CPU.
+    /// Auto precision (FP8 everywhere at 128-multiple dims) with the FP8 KV cache: finite outputs and loose agreement with the CPU.
     #[test]
     fn device_fp8_auto_smoke() {
         let Some(dev) = gpu_device() else { return };
@@ -3481,9 +2720,7 @@ mod tests {
         assert!(e < 0.3, "fp4 decode rel err {e}");
     }
 
-    /// Graph decode replay is bit-identical to the eager decode path, and
-    /// the graph survives sequence growth (all varying scalars are
-    /// device-read).
+    /// Graph decode replay is bit-identical to the eager decode path, and the graph survives sequence growth (all varying scalars are device-read).
     #[test]
     fn decode_graph_replay_matches_eager() {
         let Some(dev) = gpu_device() else { return };
@@ -3507,18 +2744,13 @@ mod tests {
         let mut t = 9u32;
         for step in 0..6 {
             let l = graphed.decode_step(1, t).unwrap();
-            assert_eq!(
-                l, eager_logits[step],
-                "graph replay diverged from eager at step {step}"
-            );
+            assert_eq!(l, eager_logits[step], "graph replay diverged from eager at step {step}");
             t = deepinfer_core::math::argmax(&l).unwrap() as u32;
         }
         assert_eq!(graphed.seq_len(1), prompt.len() + 6);
     }
 
-    /// Rollback on the device: append, roll back, re-append — the state
-    /// must reproduce the no-rollback logits bit-for-bit (append-only
-    /// caches with position-keyed rows).
+    /// Rollback on the device: append, roll back, re-append — the state must reproduce the no-rollback logits bit-for-bit (append-only caches with position-keyed rows).
     #[test]
     fn rollback_restores_exact_state() {
         let Some(dev) = gpu_device() else { return };
@@ -3567,9 +2799,7 @@ mod tests {
         }
     }
 
-    /// The paged multi-sequence serve engine vs the single-sequence device
-    /// path (itself CPU-validated): two sequences interleaved through one
-    /// paged cache, rollback exactness, detach/re-attach.
+    /// The paged multi-sequence serve engine vs the single-sequence device path (itself CPU-validated): two sequences interleaved through one paged cache, rollback exactness, detach/re-attach.
     #[test]
     fn serve_engine_multi_sequence() {
         let Some(dev) = gpu_device() else { return };
@@ -3628,11 +2858,7 @@ mod tests {
         assert!(e < 5e-2, "re-attached prefill rel err {e}");
     }
 
-    /// The spec-decode surface of the serve engine: `serve_verify`
-    /// returns one row per draft position and matches the sequential
-    /// `serve_decode` rows within tolerance; `serve_decode_out` also
-    /// reads the residual hidden anchor; `draft_step` proposes valid
-    /// tokens; rollback undoes the chain.
+    /// The spec-decode surface of the serve engine: `serve_verify` returns one row per draft position and matches the sequential `serve_decode` rows within tolerance; `serve_decode_out` also reads the residual hidden anchor; `draft_step` proposes valid tokens; rollback undoes the chain.
     #[test]
     fn serve_spec_decode_surface() {
         let Some(dev) = gpu_device() else { return };
@@ -3657,9 +2883,7 @@ mod tests {
         let mut chain = vec![d.token];
         let h = out[0].hidden.clone();
         for _ in 0..2 {
-            let nd = gpu
-                .draft_step(chain.last().copied().unwrap_or(0), &h)
-                .unwrap();
+            let nd = gpu.draft_step(chain.last().copied().unwrap_or(0), &h).unwrap();
             chain.push(nd.token);
         }
         let rows = gpu.serve_verify(1, &chain).unwrap();
@@ -3691,11 +2915,7 @@ mod tests {
         let _ = anchor;
     }
 
-    /// G5 slim verification: `serve_verify_greedy_slim` returns exactly
-    /// the CPU `verify_greedy` outcome over `[anchor, serve_verify
-    /// rows..]` for whatever acceptance shape occurs (plain chains and
-    /// mutated chains), advances the sequence identically, and honors
-    /// the byte-mode vocabulary cap.
+    /// G5 slim verification: `serve_verify_greedy_slim` returns exactly the CPU `verify_greedy` outcome over `[anchor, serve_verify rows..]` for whatever acceptance shape occurs (plain chains and mutated chains), advances the sequence identically, and honors the byte-mode vocabulary cap.
     #[test]
     fn serve_verify_greedy_slim_matches_host() {
         use deepinfer_mtp::DraftToken;
@@ -3705,14 +2925,7 @@ mod tests {
         let prompt: Vec<u32> = (0..6u32).map(|t| (t * 61) % 250).collect();
         gpu.serve_configure(4, 64, 8).unwrap();
         let drafts_of = |chain: &[u32]| -> Vec<DraftToken> {
-            chain
-                .iter()
-                .map(|&t| DraftToken {
-                    token: t,
-                    confidence: 1.0,
-                    logits: vec![0.0; cfg.vocab_size],
-                })
-                .collect()
+            chain.iter().map(|&t| DraftToken { token: t, confidence: 1.0, logits: vec![0.0; cfg.vocab_size] }).collect()
         };
         for case in 0..4u32 {
             let seq = 1 + case;
@@ -3725,9 +2938,7 @@ mod tests {
             let mut chain = Vec::new();
             let h = out[0].hidden.clone();
             for _ in 0..3 {
-                let d = gpu
-                    .draft_step(chain.last().copied().unwrap_or(5), &h)
-                    .unwrap();
+                let d = gpu.draft_step(chain.last().copied().unwrap_or(5), &h).unwrap();
                 chain.push(d.token);
             }
             let cap = if case >= 2 { 100usize } else { 0 };
@@ -3755,9 +2966,7 @@ mod tests {
             }
             let expected = deepinfer_mtp::verify_greedy(&drafts_of(&chain), &all).unwrap();
             // The slim path: same state, device argmaxes only.
-            let got = gpu
-                .serve_verify_greedy_slim(seq, &chain, anchor_pick, cap)
-                .unwrap();
+            let got = gpu.serve_verify_greedy_slim(seq, &chain, anchor_pick, cap).unwrap();
             assert_eq!(
                 got,
                 (expected.accepted, expected.next_token),
@@ -3772,15 +2981,7 @@ mod tests {
         }
     }
 
-    /// P0-1 device sampling: [`DeviceModel::serve_decode_sampled`] runs the
-    /// same forward as `serve_decode_out`, samples on device, and returns
-    /// `(token, anchor hidden)` without the `[vocab]` logits crossing
-    /// back. Greedy rows must equal the host argmax bitwise (the device
-    /// argmax compares the same f32 values); stochastic rows agree with
-    /// the CPU sampler up to `expf` rounding (distributional contract);
-    /// replays are bit-deterministic; the input-token semantics match
-    /// `serve_decode_out` (the batch token is appended; the sampled token
-    /// belongs to the next step).
+    /// P0-1 device sampling: [`DeviceModel::serve_decode_sampled`] runs the same forward as `serve_decode_out`, samples on device, and returns `(token, anchor hidden)` without the `[vocab]` logits crossing back. Greedy rows must equal the host argmax bitwise (the device argmax compares the same f32 values); stochastic rows agree with the CPU sampler up to `expf` rounding (distributional contract); replays are bit-deterministic; the input-token semantics match `serve_decode_out` (the batch token is appended; the sampled token belongs to the next step).
     #[test]
     fn serve_device_sampling() {
         let Some(dev) = gpu_device() else { return };
@@ -3800,17 +3001,11 @@ mod tests {
         let got = gpu
             .serve_decode_sampled(
                 &[(2, 5)],
-                &[deepinfer_kernels::SampleParams {
-                    temperature: 0.0,
-                    ..Default::default()
-                }],
+                &[deepinfer_kernels::SampleParams { temperature: 0.0, ..Default::default() }],
             )
             .unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(
-            got[0].token, am,
-            "greedy device sampling must equal the host argmax"
-        );
+        assert_eq!(got[0].token, am, "greedy device sampling must equal the host argmax");
         assert_eq!(gpu.serve_len(2), prompt.len() + 1, "input token appended");
         let e = rel_err(&host[0].hidden, &got[0].hidden);
         assert!(e < 1e-3, "sampled anchor hidden rel err {e}");
@@ -3831,13 +3026,8 @@ mod tests {
         for k in 0..n {
             let host = gpu.serve_decode_out(&[(1, 7)]).unwrap();
             let u = deepinfer_core::rng::Philox::new(0x5EED, k as u64).next_f32();
-            let cpu_tok = cpu
-                .sample(
-                    &host[0].logits,
-                    None,
-                    &mut deepinfer_core::rng::Philox::new(0x5EED, k as u64),
-                )
-                .unwrap();
+            let cpu_tok =
+                cpu.sample(&host[0].logits, None, &mut deepinfer_core::rng::Philox::new(0x5EED, k as u64)).unwrap();
             let dev = gpu
                 .serve_decode_sampled(
                     &[(2, 7)],
@@ -3856,10 +3046,7 @@ mod tests {
                 agree += 1;
             }
         }
-        assert!(
-            agree * 10 >= n * 9,
-            "device/host sampler agreement {agree}/{n} (expf-rounding tolerance)"
-        );
+        assert!(agree * 10 >= n * 9, "device/host sampler agreement {agree}/{n} (expf-rounding tolerance)");
 
         // Replay determinism from the same state.
         let fixed = deepinfer_kernels::SampleParams {
@@ -3882,29 +3069,18 @@ mod tests {
         assert!(gpu
             .serve_decode_sampled(
                 &[(2, 0)],
-                &[deepinfer_kernels::SampleParams {
-                    temperature: 1.0,
-                    u: 1.5,
-                    ..Default::default()
-                }]
+                &[deepinfer_kernels::SampleParams { temperature: 1.0, u: 1.5, ..Default::default() }]
             )
             .is_err());
         assert!(gpu
             .serve_decode_sampled(
                 &[(2, 0)],
-                &[deepinfer_kernels::SampleParams {
-                    temperature: 1.0,
-                    top_p: 0.0,
-                    ..Default::default()
-                }]
+                &[deepinfer_kernels::SampleParams { temperature: 1.0, top_p: 0.0, ..Default::default() }]
             )
             .is_err());
     }
 
-    /// P0-4 NVFP4 weight-only precision: a model uploaded with
-    /// `Precision::Nvfp4` runs every GEMM's B side as e2m1 nibbles with
-    /// per-16 E4M3 scales (the A side stays f32) and matches the F32
-    /// reference within the 4-bit weight-quantization envelope.
+    /// P0-4 NVFP4 weight-only precision: a model uploaded with `Precision::Nvfp4` runs every GEMM's B side as e2m1 nibbles with per-16 E4M3 scales (the A side stays f32) and matches the F32 reference within the 4-bit weight-quantization envelope.
     #[test]
     fn nvfp4_precision_end_to_end() {
         let Some(dev) = gpu_device() else { return };
@@ -3916,10 +3092,7 @@ mod tests {
         let la = f32m.prefill(1, &prompt).unwrap();
         let lb = nvm.prefill(1, &prompt).unwrap();
         let e = rel_err(&la, &lb);
-        assert!(
-            e < 0.35,
-            "nvfp4 prefill rel err {e} exceeds the 4-bit weight envelope"
-        );
+        assert!(e < 0.35, "nvfp4 prefill rel err {e} exceeds the 4-bit weight envelope");
         // Decode stays coherent across steps.
         let (mut ta, mut tb) = (5u32, 5u32);
         for _ in 0..4 {
@@ -3938,12 +3111,7 @@ mod tests {
         assert_eq!(nvm.serve_len(1), prompt.len() + 1);
     }
 
-    /// P0-3 fused device draft: `draft_step_fused` runs the MTP module
-    /// on the GPU and must agree with the host `draft_step` (same
-    /// weights, same inputs) on the picked token, with the confidence
-    /// within the GEMV-vs-host reduction tolerance. The returned logits
-    /// are empty (nothing vocabulary-sized crossed back), and replays
-    /// are deterministic.
+    /// P0-3 fused device draft: `draft_step_fused` runs the MTP module on the GPU and must agree with the host `draft_step` (same weights, same inputs) on the picked token, with the confidence within the GEMV-vs-host reduction tolerance. The returned logits are empty (nothing vocabulary-sized crossed back), and replays are deterministic.
     #[test]
     fn draft_step_fused_matches_host() {
         let Some(dev) = gpu_device() else { return };
@@ -3958,20 +3126,11 @@ mod tests {
         for anchor_tok in [0u32, 3, 17, 120] {
             let host = gpu.draft_step(anchor_tok, &h).unwrap();
             let fused = gpu.draft_step_fused(anchor_tok, &h).unwrap();
-            assert_eq!(
-                fused.token, host.token,
-                "fused draft pick diverged at anchor {anchor_tok}"
-            );
+            assert_eq!(fused.token, host.token, "fused draft pick diverged at anchor {anchor_tok}");
             let dc = fused.confidence;
             let hc = host.confidence;
-            assert!(
-                (dc - hc).abs() <= 1e-3 * hc.max(1e-3),
-                "confidence drift {dc} vs {hc}"
-            );
-            assert!(
-                fused.logits.is_empty(),
-                "the fused path must not materialize draft logits"
-            );
+            assert!((dc - hc).abs() <= 1e-3 * hc.max(1e-3), "confidence drift {dc} vs {hc}");
+            assert!(fused.logits.is_empty(), "the fused path must not materialize draft logits");
             assert!(dc > 0.0 && dc <= 1.0 + 1e-5);
         }
         // Replay determinism.
@@ -3983,11 +3142,7 @@ mod tests {
         assert!(gpu.draft_step_fused(0, &h[..3]).is_err());
     }
 
-    /// P0-2 serve graphs: prefill chunks, verify chains and decode batches
-    /// at bucketed shapes are captured once and replayed bit-compatibly
-    /// with the eager launches (same weights, same inputs). Replays reuse
-    /// the captured graph (the bucket table does not grow), and a
-    /// rolled-back sequence re-decodes identically through the graph.
+    /// P0-2 serve graphs: prefill chunks, verify chains and decode batches at bucketed shapes are captured once and replayed bit-compatibly with the eager launches (same weights, same inputs). Replays reuse the captured graph (the bucket table does not grow), and a rolled-back sequence re-decodes identically through the graph.
     #[test]
     fn serve_graph_replay_matches_eager() {
         let Some(dev) = gpu_device() else { return };
@@ -4004,27 +3159,17 @@ mod tests {
         // Prefill bucket (sq = 64): capture on first use, replay after.
         eager.serve_attach(1).unwrap();
         graphed.serve_attach(1).unwrap();
-        let prompt: Vec<u32> = (0..64u32)
-            .map(|t| (t * 37) % (cfg.vocab_size as u32 - 1))
-            .collect();
+        let prompt: Vec<u32> = (0..64u32).map(|t| (t * 37) % (cfg.vocab_size as u32 - 1)).collect();
         let le = eager.serve_prefill(1, &prompt).unwrap();
         let lg = graphed.serve_prefill(1, &prompt).unwrap();
         let e = rel_err(&le, &lg);
         assert!(e < 5e-2, "graphed prefill rel err {e}");
-        assert_eq!(
-            graphed.serve_graphs_captured(),
-            1,
-            "the 64-token prefill bucket must be captured"
-        );
+        assert_eq!(graphed.serve_graphs_captured(), 1, "the 64-token prefill bucket must be captured");
         eager.serve_attach(2).unwrap();
         graphed.serve_attach(2).unwrap();
         let le2 = eager.serve_prefill(2, &prompt).unwrap();
         let lg2 = graphed.serve_prefill(2, &prompt).unwrap();
-        assert_eq!(
-            graphed.serve_graphs_captured(),
-            1,
-            "the second 64-token prefill must replay, not recapture"
-        );
+        assert_eq!(graphed.serve_graphs_captured(), 1, "the second 64-token prefill must replay, not recapture");
         assert!(rel_err(&le2, &lg2) < 5e-2, "replayed prefill diverged");
 
         // Decode bucket (sq = 1, b = 2): captured, replayed, and the
@@ -4040,10 +3185,7 @@ mod tests {
             ta = deepinfer_core::math::argmax(&gg[0]).unwrap() as u32;
             tb = deepinfer_core::math::argmax(&gg[1]).unwrap() as u32;
         }
-        assert!(
-            graphed.serve_graphs_captured() >= 2,
-            "the (1, 2) decode bucket must be captured"
-        );
+        assert!(graphed.serve_graphs_captured() >= 2, "the (1, 2) decode bucket must be captured");
         let graphs_after_decode = graphed.serve_graphs_captured();
 
         // Verify-chain bucket (sq = 3): one graph replay for the chain.
@@ -4078,14 +3220,7 @@ mod tests {
         assert!(rel_err(&le, &lg3) < 5e-2, "eager prefill after disable");
     }
 
-    /// The GPU prefix cache: block-granular page sharing over the paged
-    /// pools. Sequence 1 prefills a 130-token prompt (two full blocks);
-    /// sequence 2 re-prefills the same prompt and must (a) register a
-    /// hit, (b) match the cold logits, (c) decode identically. A
-    /// rollback below the frozen prefix (copy-on-write) stays exact
-    /// against a cold replay, detaching a donor keeps shared pages
-    /// alive for the next sequence, and the pressure valve frees tree
-    /// pages before allocations fail.
+    /// The GPU prefix cache: block-granular page sharing over the paged pools. Sequence 1 prefills a 130-token prompt (two full blocks); sequence 2 re-prefills the same prompt and must (a) register a hit, (b) match the cold logits, (c) decode identically. A rollback below the frozen prefix (copy-on-write) stays exact against a cold replay, detaching a donor keeps shared pages alive for the next sequence, and the pressure valve frees tree pages before allocations fail.
     #[test]
     fn serve_prefix_cache_reuse() {
         let Some(dev) = gpu_device() else { return };
@@ -4161,8 +3296,7 @@ mod tests {
         assert_eq!(gpu.serve_prefix_stats().nodes, 2);
     }
 
-    /// The prefix-cache pressure valve: a page-starved pool evicts
-    /// radix-tree leaves instead of failing the allocation.
+    /// The prefix-cache pressure valve: a page-starved pool evicts radix-tree leaves instead of failing the allocation.
     #[test]
     fn serve_prefix_cache_pressure_valve() {
         let Some(dev) = gpu_device() else { return };
@@ -4199,11 +3333,7 @@ mod tests {
         assert!(out[0].iter().all(|v| v.is_finite()));
     }
 
-    /// P1-6 hierarchical KV: a VRAM eviction **spills** to the host
-    /// tier, and a later re-prefill of the same prompt **pages back in**
-    /// instead of recomputing — the restored decode must match a
-    /// cold-prefill reference, the L2 counters must show the spill and
-    /// the page-in, and a disabled tier keeps the plain drop behavior.
+    /// P1-6 hierarchical KV: a VRAM eviction **spills** to the host tier, and a later re-prefill of the same prompt **pages back in** instead of recomputing — the restored decode must match a cold-prefill reference, the L2 counters must show the spill and the page-in, and a disabled tier keeps the plain drop behavior.
     #[test]
     fn serve_prefix_l2_spill_and_page_in() {
         let Some(dev) = gpu_device() else { return };
@@ -4245,11 +3375,7 @@ mod tests {
         std::env::remove_var("DEEPINFER_PREFIX_L2_BYTES");
     }
 
-    /// P2-11 P/D export/import: a block-aligned prompt transfers whole
-    /// (full adoption, zero local prefill) and a non-aligned prompt
-    /// transfers its full blocks with the tail prefilled locally —
-    /// both must reproduce the cold-prefill logits and continue
-    /// decoding identically.
+    /// P2-11 P/D export/import: a block-aligned prompt transfers whole (full adoption, zero local prefill) and a non-aligned prompt transfers its full blocks with the tail prefilled locally — both must reproduce the cold-prefill logits and continue decoding identically.
     #[test]
     fn serve_pd_export_import_roundtrip() {
         let Some(dev) = gpu_device() else { return };
@@ -4264,10 +3390,7 @@ mod tests {
         let cold_a = gpu.serve_prefill(1, &a).unwrap();
         let blocks = gpu.serve_pd_export(1, &a).unwrap();
         assert_eq!(blocks.len(), 2, "two full blocks");
-        assert!(
-            blocks.last().unwrap().rings.is_some(),
-            "the block-aligned endpoint carries rings"
-        );
+        assert!(blocks.last().unwrap().rings.is_some(), "the block-aligned endpoint carries rings");
         gpu.serve_attach(2).unwrap();
         let rows = gpu.serve_pd_import(2, &a, &blocks).unwrap();
         assert_eq!(rows, 128, "full adoption of the block-aligned prompt");
@@ -4308,11 +3431,7 @@ mod tests {
         let _ = cold_a;
     }
 
-    /// On-the-fly streaming (P2-11 follow-up): a block-by-block
-    /// `serve_pd_export_from` walk produces **byte-identical** units
-    /// to the transfer-at-completion export (the streaming contract
-    /// the prefill-role engine relies on), and the streamed chain
-    /// imports exactly like the whole-prompt one.
+    /// On-the-fly streaming (P2-11 follow-up): a block-by-block `serve_pd_export_from` walk produces **byte-identical** units to the transfer-at-completion export (the streaming contract the prefill-role engine relies on), and the streamed chain imports exactly like the whole-prompt one.
     #[test]
     fn serve_pd_streamed_export_matches_whole() {
         let Some(dev) = gpu_device() else { return };
@@ -4362,10 +3481,7 @@ mod tests {
         assert!(d_streamed[0].iter().all(|v| v.is_finite()));
     }
 
-    /// The NVSHMEM-style symmetric-buffer EP against a host-computed
-    /// reference (world = 1: the full dispatch -> group -> combine ->
-    /// reduce protocol over one rank; multi-rank needs the multi-GPU
-    /// variant below).
+    /// The NVSHMEM-style symmetric-buffer EP against a host-computed reference (world = 1: the full dispatch -> group -> combine -> reduce protocol over one rank; multi-rank needs the multi-GPU variant below).
     #[test]
     fn symmetric_ep_world1_protocol() {
         let Some(dev) = gpu_device() else { return };
@@ -4379,9 +3495,7 @@ mod tests {
         let ep = deepinfer_kernels::SymmetricEp::new(mesh, k, cap, tokens, hidden).unwrap();
         // Random FP8 payloads + routing.
         let mut rng = deepinfer_core::rng::Philox::new(7, 9);
-        let xq: Vec<u8> = (0..tokens * hidden)
-            .map(|_| (rng.next_u64_from_two() & 0xff) as u8)
-            .collect();
+        let xq: Vec<u8> = (0..tokens * hidden).map(|_| (rng.next_u64_from_two() & 0xff) as u8).collect();
         let xsf: Vec<u8> = (0..tokens * (hidden / 128)).map(|_| 0x80).collect();
         let mut topk_idx: Vec<i32> = Vec::new();
         for t in 0..tokens {
@@ -4390,9 +3504,7 @@ mod tests {
                 topk_idx.push((base + kk as i32) % e as i32);
             }
         }
-        let topk_w: Vec<f32> = (0..tokens * k)
-            .map(|i| 0.25 + (i % 7) as f32 / 28.0)
-            .collect();
+        let topk_w: Vec<f32> = (0..tokens * k).map(|i| 0.25 + (i % 7) as f32 / 28.0).collect();
         let xq_b = dev.alloc_from(&xq).unwrap();
         let xsf_b = dev.alloc_from(&xsf).unwrap();
         let idx_b = dev.alloc_from(&topk_idx).unwrap();
@@ -4407,14 +3519,10 @@ mod tests {
         // Step: reset -> dispatch -> group -> (stub expert GEMM: y row =
         // f(expert)) -> combine -> reduce.
         ep.reset_all(&kern).unwrap();
-        ep.dispatch(&kern, 0, &xq_b, &xsf_b, &idx_b, tokens, e, None)
-            .unwrap();
-        ep.group(&kern, 0, &counters, &aq, &asf, &meta2, &drops)
-            .unwrap();
+        ep.dispatch(&kern, 0, &xq_b, &xsf_b, &idx_b, tokens, e, None).unwrap();
+        ep.group(&kern, 0, &counters, &aq, &asf, &meta2, &drops).unwrap();
         // Stub: y[e*cap + r] = f(e) = (e+1) * 0.5 on every dim.
-        let y_host: Vec<f32> = (0..e * cap * hidden)
-            .map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5)
-            .collect();
+        let y_host: Vec<f32> = (0..e * cap * hidden).map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5).collect();
         let ys = dev.stream().unwrap();
         ys.synchronize().unwrap();
         dev.write(&y, &y_host).unwrap();
@@ -4440,9 +3548,7 @@ mod tests {
         }
     }
 
-    /// The FUSED symmetric-heap EP path (P1-9): dispatch -> group_fused
-    /// (into the heap's masked region via the slot map) -> expert outputs
-    /// written into the heap's `y` region -> publish (completion entries)
+    /// The FUSED symmetric-heap EP path (P1-9): dispatch -> group_fused (into the heap's masked region via the slot map) -> expert outputs written into the heap's `y` region -> publish (completion entries)
     /// -> reduce_remote (peers' y read directly). Checked against the same
     /// host reference as the legacy protocol test.
     #[test]
@@ -4457,13 +3563,9 @@ mod tests {
         let per = deepinfer_kernels::experts_per_rank(world, e);
         let mesh = deepinfer_kernels::PeerMesh::new(std::slice::from_ref(&dev)).unwrap();
         let kern = deepinfer_kernels::Kernels::new(&dev).unwrap();
-        let ep =
-            deepinfer_kernels::SymmetricEp::new_with_experts(mesh, k, cap, tokens, hidden, per)
-                .unwrap();
+        let ep = deepinfer_kernels::SymmetricEp::new_with_experts(mesh, k, cap, tokens, hidden, per).unwrap();
         let mut rng = deepinfer_core::rng::Philox::new(7, 9);
-        let xq: Vec<u8> = (0..tokens * hidden)
-            .map(|_| (rng.next_u64_from_two() & 0xff) as u8)
-            .collect();
+        let xq: Vec<u8> = (0..tokens * hidden).map(|_| (rng.next_u64_from_two() & 0xff) as u8).collect();
         let xsf: Vec<u8> = vec![0x80; tokens * (hidden / 128)];
         let mut topk_idx: Vec<i32> = Vec::new();
         for t in 0..tokens {
@@ -4472,16 +3574,12 @@ mod tests {
                 topk_idx.push((base + kk as i32) % e as i32);
             }
         }
-        let topk_w: Vec<f32> = (0..tokens * k)
-            .map(|i| 0.25 + (i % 7) as f32 / 28.0)
-            .collect();
+        let topk_w: Vec<f32> = (0..tokens * k).map(|i| 0.25 + (i % 7) as f32 / 28.0).collect();
         let xq_b = dev.alloc_from(&xq).unwrap();
         let xsf_b = dev.alloc_from(&xsf).unwrap();
         let idx_b = dev.alloc_from(&topk_idx).unwrap();
         let w_b = dev.alloc_from(&topk_w).unwrap();
-        let slot_map = dev
-            .alloc_from(&deepinfer_kernels::default_slot_map(world, e, 0))
-            .unwrap();
+        let slot_map = dev.alloc_from(&deepinfer_kernels::default_slot_map(world, e, 0)).unwrap();
         let out = dev.alloc(tokens * hidden * 4).unwrap();
         let fused = ep.fused_buffers(0).unwrap();
         let s = dev.stream().unwrap();
@@ -4489,20 +3587,16 @@ mod tests {
         // row = f(expert slot)) -> publish -> reduce_remote.
         ep.reset_all(&kern).unwrap();
         ep.reset_fused().unwrap();
-        ep.dispatch(&kern, 0, &xq_b, &xsf_b, &idx_b, tokens, e, None)
-            .unwrap();
+        ep.dispatch(&kern, 0, &xq_b, &xsf_b, &idx_b, tokens, e, None).unwrap();
         ep.group_fused(&kern, 0, &slot_map).unwrap();
         // Stub: y[slot*cap + r] = (slot + 1) * 0.5 on every dim (the same
         // f(expert) the legacy test uses; slots are the local expert ids,
         // which for world 1 equal the global ids).
-        let y_host: Vec<f32> = (0..per * cap * hidden)
-            .map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5)
-            .collect();
+        let y_host: Vec<f32> = (0..per * cap * hidden).map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5).collect();
         s.synchronize().unwrap();
         dev.write(&fused.y, &y_host).unwrap();
         ep.publish(&kern, 0).unwrap();
-        ep.reduce_remote(&kern, 0, &w_b, &idx_b, &out, tokens)
-            .unwrap();
+        ep.reduce_remote(&kern, 0, &w_b, &idx_b, &out, tokens).unwrap();
         s.synchronize().unwrap();
         let mut got = vec![0.0f32; tokens * hidden];
         dev.read(&out, &mut got).unwrap();
@@ -4517,18 +3611,12 @@ mod tests {
                     acc += topk_w[t * k + kk] * ((ei as f32 + 1.0) * 0.5);
                 }
                 let g = got[t * hidden + d];
-                assert!(
-                    (g - acc).abs() < 1e-4,
-                    "fused t={t} d={d} got {g} want {acc}"
-                );
+                assert!((g - acc).abs() < 1e-4, "fused t={t} d={d} got {g} want {acc}");
             }
         }
     }
 
-    /// The EPLB feedback loop on device: a routing histogram accumulated by
-    /// `topk_histogram` matches the host reference, and the derived
-    /// dispatch tables (rank/slot maps from `ep_routing`) drive a fused
-    /// step whose outputs match the reference for the remapped placement.
+    /// The EPLB feedback loop on device: a routing histogram accumulated by `topk_histogram` matches the host reference, and the derived dispatch tables (rank/slot maps from `ep_routing`) drive a fused step whose outputs match the reference for the remapped placement.
     #[test]
     fn ep_topk_histogram_and_eplb_routing() {
         let Some(dev) = gpu_device() else { return };
@@ -4546,8 +3634,7 @@ mod tests {
         let idx_b = dev.alloc_from(&topk_idx).unwrap();
         let hist = dev.alloc(e * 4).unwrap();
         dev.write(&hist, &vec![0i32; e]).unwrap();
-        kern.topk_histogram(&idx_b, &hist, tokens, k, e, &s)
-            .unwrap();
+        kern.topk_histogram(&idx_b, &hist, tokens, k, e, &s).unwrap();
         s.synchronize().unwrap();
         let mut got = vec![0i32; e];
         dev.read(&hist, &mut got).unwrap();
@@ -4562,15 +3649,10 @@ mod tests {
         let u64s: Vec<u64> = got.iter().map(|&c| c as u64).collect();
         let mut stats = deepinfer_eplb::ExpertStats::new(e, 4);
         stats.record(&u64s);
-        assert_eq!(
-            stats.average(),
-            u64s.iter().map(|&c| c as f64).collect::<Vec<_>>()
-        );
+        assert_eq!(stats.average(), u64s.iter().map(|&c| c as f64).collect::<Vec<_>>());
     }
 
-    /// Multi-rank symmetric EP (needs >= 2 same-backend devices; skipped
-    /// otherwise): the same protocol across a peer mesh, checked against
-    /// the block-ownership reference.
+    /// Multi-rank symmetric EP (needs >= 2 same-backend devices; skipped otherwise): the same protocol across a peer mesh, checked against the block-ownership reference.
     #[test]
     fn symmetric_ep_multirank_protocol() {
         let mut devs = Vec::new();
@@ -4599,10 +3681,8 @@ mod tests {
         let cap = 16usize; // per-rank channel capacity
         let world = 2usize;
         let mesh = deepinfer_kernels::PeerMesh::new(&devs).unwrap();
-        let kern: Vec<deepinfer_kernels::Kernels> = devs
-            .iter()
-            .map(|d| deepinfer_kernels::Kernels::new(d).unwrap())
-            .collect();
+        let kern: Vec<deepinfer_kernels::Kernels> =
+            devs.iter().map(|d| deepinfer_kernels::Kernels::new(d).unwrap()).collect();
         let ep = deepinfer_kernels::SymmetricEp::new(mesh, k, cap, tokens, hidden).unwrap();
         // Routing: token t on rank r routes experts so both ranks send.
         let mut topk_idx: Vec<i32> = Vec::new();
@@ -4612,16 +3692,12 @@ mod tests {
                 topk_idx.push(ex);
             }
         }
-        let topk_w: Vec<f32> = (0..tokens * k)
-            .map(|i| 0.125 + (i % 5) as f32 / 40.0)
-            .collect();
+        let topk_w: Vec<f32> = (0..tokens * k).map(|i| 0.125 + (i % 5) as f32 / 40.0).collect();
         // Block-contiguous ownership is exercised implicitly through
         // the kernels' `owner(e) = e * world / E` routing.
         let mut bufs = Vec::new();
         for r in 0..world {
-            let xq: Vec<u8> = (0..tokens * hidden)
-                .map(|i| ((i + r * 17) % 251) as u8)
-                .collect();
+            let xq: Vec<u8> = (0..tokens * hidden).map(|i| ((i + r * 17) % 251) as u8).collect();
             let xsf: Vec<u8> = vec![0x80; tokens * (hidden / 128)];
             let xq_b = devs[r].alloc_from(&xq).unwrap();
             let xsf_b = devs[r].alloc_from(&xsf).unwrap();
@@ -4634,27 +3710,21 @@ mod tests {
             let asf = devs[r].alloc(e * cap * (hidden / 128)).unwrap();
             let y = devs[r].alloc(e * cap * hidden * 4).unwrap();
             let out = devs[r].alloc(tokens * hidden * 4).unwrap();
-            bufs.push((
-                xq_b, xsf_b, idx_b, w_b, counters, meta2, drops, aq, asf, y, out,
-            ));
+            bufs.push((xq_b, xsf_b, idx_b, w_b, counters, meta2, drops, aq, asf, y, out));
         }
         ep.reset_all(&kern[0]).unwrap();
         for r in 0..world {
             let (xq_b, xsf_b, idx_b, _, _, _, drops, _, _, _, _) = &bufs[r];
-            ep.dispatch(&kern[r], r, xq_b, xsf_b, idx_b, tokens, e, None)
-                .unwrap();
+            ep.dispatch(&kern[r], r, xq_b, xsf_b, idx_b, tokens, e, None).unwrap();
             let _ = drops;
         }
         for r in 0..world {
             let (_, _, _, _, counters, meta2, drops, aq, asf, _, _) = &bufs[r];
-            ep.group(&kern[r], r, counters, aq, asf, meta2, drops)
-                .unwrap();
+            ep.group(&kern[r], r, counters, aq, asf, meta2, drops).unwrap();
         }
         // Stub expert outputs on each rank: y[e*cap + rank] = f(e).
         for r in 0..world {
-            let y_host: Vec<f32> = (0..e * cap * hidden)
-                .map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5)
-                .collect();
+            let y_host: Vec<f32> = (0..e * cap * hidden).map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5).collect();
             let (_, _, _, _, _, _, _, _, _, y, _) = &bufs[r];
             devs[r].stream().unwrap().synchronize().unwrap();
             devs[r].write(y, &y_host).unwrap();
@@ -4681,18 +3751,13 @@ mod tests {
                         acc += topk_w[t * k + kk] * ((ex as f32 + 1.0) * 0.5);
                     }
                     let g = got[t * hidden + d];
-                    assert!(
-                        (g - acc).abs() < 1e-4,
-                        "rank {r} t={t} d={d} got {g} want {acc}"
-                    );
+                    assert!((g - acc).abs() < 1e-4, "rank {r} t={t} d={d} got {g} want {acc}");
                 }
             }
         }
     }
 
-    /// The tcgen05 (5th-gen tensor core) GEMM vs the portable kernel
-    /// (Blackwell-class CUDA only; skipped elsewhere). Both run the exact
-    /// DeepGEMM 1d1d recipe; only the accumulation order differs.
+    /// The tcgen05 (5th-gen tensor core) GEMM vs the portable kernel (Blackwell-class CUDA only; skipped elsewhere). Both run the exact DeepGEMM 1d1d recipe; only the accumulation order differs.
     #[test]
     fn tcgen05_gemm_matches_portable() {
         let Some(dev) = gpu_device() else { return };
@@ -4728,10 +3793,8 @@ mod tests {
         let d1 = dev.alloc(m * n * 4).unwrap();
         let d2 = dev.alloc(m * n * 4).unwrap();
         let s = dev.stream().unwrap();
-        k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s)
-            .unwrap();
-        k.gemm_fp8_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
-            .unwrap();
+        k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s).unwrap();
+        k.gemm_fp8_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s).unwrap();
         s.synchronize().unwrap();
         let mut g1 = vec![0.0f32; m * n];
         let mut g2 = vec![0.0f32; m * n];
@@ -4742,12 +3805,7 @@ mod tests {
         assert!(g2.iter().all(|v| v.is_finite()));
     }
 
-    /// The tcgen05 NVFP4 GEMM (`mxf4nvf4` scale_vec::4X — both operands
-    /// e2m1 with per-16 E4M3 scales) vs the portable weight-only kernel
-    /// (Blackwell-class CUDA only; skipped elsewhere). The tolerance
-    /// absorbs the activation's 4-bit rounding on top of the
-    /// accumulation-order difference; `golden_run --record/--verify`
-    /// pins the production bound on first hardware contact.
+    /// The tcgen05 NVFP4 GEMM (`mxf4nvf4` scale_vec::4X — both operands e2m1 with per-16 E4M3 scales) vs the portable weight-only kernel (Blackwell-class CUDA only; skipped elsewhere). The tolerance absorbs the activation's 4-bit rounding on top of the accumulation-order difference; `golden_run --record/--verify` pins the production bound on first hardware contact.
     #[test]
     fn tcgen05_nvfp4_gemm_matches_portable() {
         let Some(dev) = gpu_device() else { return };
@@ -4787,10 +3845,8 @@ mod tests {
         let d2 = dev.alloc(m * n * 4).unwrap();
         let s = dev.stream().unwrap();
         k.quant_nvfp4_act(&a_b, &aq_b, &asf_b, m, kk, &s).unwrap();
-        k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s)
-            .unwrap();
-        k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
-            .unwrap();
+        k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s).unwrap();
+        k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s).unwrap();
         s.synchronize().unwrap();
         let mut g1 = vec![0.0f32; m * n];
         let mut g2 = vec![0.0f32; m * n];
@@ -4801,9 +3857,7 @@ mod tests {
         assert!(g2.iter().all(|v| v.is_finite()));
     }
 
-    /// G4 grouped tcgen05: the grouped-contiguous FP8 GEMM vs the
-    /// portable grouped kernel (Blackwell only; skipped elsewhere) —
-    /// same tolerance class as the dense tcgen05-vs-portable golden.
+    /// G4 grouped tcgen05: the grouped-contiguous FP8 GEMM vs the portable grouped kernel (Blackwell only; skipped elsewhere) — same tolerance class as the dense tcgen05-vs-portable golden.
     #[test]
     fn tcgen05_grouped_gemm_matches_portable() {
         let Some(dev) = gpu_device() else { return };
@@ -4828,9 +3882,7 @@ mod tests {
             }))
             .collect();
         let mut rng = deepinfer_core::rng::Philox::new(9, 4);
-        let a: Vec<f32> = (0..m_total * kk)
-            .map(|_| rng.next_f32() * 2.0 - 1.0)
-            .collect();
+        let a: Vec<f32> = (0..m_total * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
         let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
         let mut bq_all = Vec::new();
         let mut bsf_all = Vec::new();
@@ -4848,14 +3900,8 @@ mod tests {
         let d1 = dev.alloc(m_total * n * 4).unwrap();
         let d2 = dev.alloc(m_total * n * 4).unwrap();
         let s = dev.stream().unwrap();
-        k.gemm_fp8_grouped_nt(
-            &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s,
-        )
-        .unwrap();
-        k.gemm_fp8_grouped_nt_sm100(
-            &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s,
-        )
-        .unwrap();
+        k.gemm_fp8_grouped_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s).unwrap();
+        k.gemm_fp8_grouped_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s).unwrap();
         s.synchronize().unwrap();
         let mut r1 = vec![0.0f32; m_total * n];
         let mut r2 = vec![0.0f32; m_total * n];
@@ -4866,10 +3912,7 @@ mod tests {
         assert!(r2.iter().all(|v| v.is_finite()));
     }
 
-    /// G4 grouped tcgen05: the grouped-MASKED FP8 GEMM vs the portable
-    /// masked kernel (Blackwell only) — only each expert's valid rows
-    /// are written and compared; `masked_m` includes 0, partial and
-    /// saturated experts.
+    /// G4 grouped tcgen05: the grouped-MASKED FP8 GEMM vs the portable masked kernel (Blackwell only) — only each expert's valid rows are written and compared; `masked_m` includes 0, partial and saturated experts.
     #[test]
     fn tcgen05_masked_grouped_gemm_matches_portable() {
         let Some(dev) = gpu_device() else { return };
@@ -4919,10 +3962,7 @@ mod tests {
             &s,
         )
         .unwrap();
-        k.gemm_fp8_grouped_masked_nt_sm100(
-            &aq_b, &asf_b, &bq_b, &bsf_b, &mm_b, &d2, cap, n, kk, g, &s,
-        )
-        .unwrap();
+        k.gemm_fp8_grouped_masked_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &mm_b, &d2, cap, n, kk, g, &s).unwrap();
         s.synchronize().unwrap();
         let mut r1 = vec![0.0f32; rows * n];
         let mut r2 = vec![0.0f32; rows * n];
@@ -4939,22 +3979,15 @@ mod tests {
                 worst = worst.max(rel_err(&r1[base..base + n], &r2[base..base + n]));
             }
         }
-        assert!(
-            worst < 1e-3,
-            "masked grouped tcgen05 vs portable rel err {worst}"
-        );
+        assert!(worst < 1e-3, "masked grouped tcgen05 vs portable rel err {worst}");
         assert!(r2.iter().all(|v| v.is_finite()));
     }
 
-    /// The AMD MFMA FP8 GEMM vs the scalar path (Instinct + the
-    /// `DEEPINFER_AMD_MFMA=1` opt-in; skipped otherwise — the golden
-    /// harness is the first-contact validation vehicle).
+    /// The AMD MFMA FP8 GEMM vs the scalar path (Instinct + the `DEEPINFER_AMD_MFMA=1` opt-in; skipped otherwise — the golden harness is the first-contact validation vehicle).
     #[test]
     fn amd_mfma_matches_scalar() {
         let Some(dev) = gpu_device() else { return };
-        if dev.backend() != Backend::Hip
-            || std::env::var("DEEPINFER_AMD_MFMA").ok().as_deref() != Some("1")
-        {
+        if dev.backend() != Backend::Hip || std::env::var("DEEPINFER_AMD_MFMA").ok().as_deref() != Some("1") {
             eprintln!("note: non-HIP backend or DEEPINFER_AMD_MFMA!=1; MFMA test skipped");
             return;
         }
@@ -4972,10 +4005,8 @@ mod tests {
         let d1 = dev.alloc(m * n * 4).unwrap();
         let d2 = dev.alloc(m * n * 4).unwrap();
         let s = dev.stream().unwrap();
-        k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s)
-            .unwrap();
-        k.gemm_fp8_nt_mfma(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
-            .unwrap();
+        k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s).unwrap();
+        k.gemm_fp8_nt_mfma(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s).unwrap();
         s.synchronize().unwrap();
         let mut g1 = vec![0.0f32; m * n];
         let mut g2 = vec![0.0f32; m * n];

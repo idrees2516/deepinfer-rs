@@ -1,22 +1,12 @@
-//! Sliding-window expert statistics (EPLB's `ExpertStats` counterpart: the
-//! moving average of historical per-expert loads that feeds
-//! `rebalance_experts` as the `weight` vector).
+//! Sliding-window expert statistics (EPLB's `ExpertStats` counterpart: the moving average of historical per-expert loads that feeds `rebalance_experts` as the `weight` vector).
 
 /// Moving average of per-expert batch counts over a fixed-size window.
 ///
-/// `record` pushes one batch of per-expert counts into a ring buffer of at
-/// most `window` entries (the oldest entry is evicted on overflow);
-/// `average` returns the per-expert mean over the stored history (zeros
-/// when nothing is recorded yet). The SPEC struct fields are:
-/// `window` (capacity), `history` (stored batches, oldest first) and
-/// `counts` (running per-expert sum over exactly the stored history, kept
-/// incrementally so `average` is O(num_experts)).
+/// `record` pushes one batch of per-expert counts into a ring buffer of at most `window` entries (the oldest entry is evicted on overflow); `average` returns the per-expert mean over the stored history (zeros when nothing is recorded yet). The SPEC struct fields are: `window` (capacity), `history` (stored batches, oldest first) and `counts` (running per-expert sum over exactly the stored history, kept incrementally so `average` is O(num_experts)).
 ///
-/// Determinism: pure in-order `f64` accumulation (add on record, subtract
-/// on eviction) — identical call sequences produce bit-identical averages.
+/// Determinism: pure in-order `f64` accumulation (add on record, subtract on eviction) — identical call sequences produce bit-identical averages.
 ///
-/// Panics never: mismatched-length `record` calls are documented no-ops and
-/// `window == 0` stores nothing.
+/// Panics never: mismatched-length `record` calls are documented no-ops and `window == 0` stores nothing.
 #[derive(Debug, Clone)]
 pub struct ExpertStats {
     /// Maximum number of stored batches.
@@ -28,25 +18,14 @@ pub struct ExpertStats {
 }
 
 impl ExpertStats {
-    /// Creates statistics for `num_experts` experts with a sliding window
-    /// of `window` batches. `window == 0` disables history entirely (every
-    /// `record` is dropped, `average` always returns zeros).
+    /// Creates statistics for `num_experts` experts with a sliding window of `window` batches. `window == 0` disables history entirely (every `record` is dropped, `average` always returns zeros).
     pub fn new(num_experts: usize, window: usize) -> Self {
-        ExpertStats {
-            window,
-            history: Vec::new(),
-            counts: vec![0.0; num_experts],
-        }
+        ExpertStats { window, history: Vec::new(), counts: vec![0.0; num_experts] }
     }
 
     /// Records one batch of per-expert counts.
     ///
-    /// The entry is appended to the history; when the history exceeds
-    /// `window` entries the oldest is evicted and subtracted from the
-    /// running sums. A call whose `batch_counts.len()` differs from
-    /// `num_experts` is a documented **no-op** (the SPEC signature returns
-    /// no error; silently ignoring malformed batches keeps the statistics
-    /// well-formed without panicking).
+    /// The entry is appended to the history; when the history exceeds `window` entries the oldest is evicted and subtracted from the running sums. A call whose `batch_counts.len()` differs from `num_experts` is a documented **no-op** (the SPEC signature returns no error; silently ignoring malformed batches keeps the statistics well-formed without panicking).
     pub fn record(&mut self, batch_counts: &[u64]) {
         if batch_counts.len() != self.counts.len() || self.window == 0 {
             return;
@@ -64,8 +43,7 @@ impl ExpertStats {
         }
     }
 
-    /// Per-expert mean over the stored history: `counts[e] / len(history)`.
-    /// Returns zeros (one per expert) when no history is stored.
+    /// Per-expert mean over the stored history: `counts[e] / len(history)`. Returns zeros (one per expert) when no history is stored.
     pub fn average(&self) -> Vec<f64> {
         if self.history.is_empty() {
             return vec![0.0; self.counts.len()];
@@ -110,10 +88,7 @@ mod tests {
         assert_eq!(s.history[1], vec![50.0, 60.0]);
         assert_eq!(s.counts, vec![80.0, 100.0]);
         let avg = s.average();
-        assert!(
-            (avg[0] - 40.0).abs() < 1e-12 && (avg[1] - 50.0).abs() < 1e-12,
-            "average after eviction: {avg:?}"
-        );
+        assert!((avg[0] - 40.0).abs() < 1e-12 && (avg[1] - 50.0).abs() < 1e-12, "average after eviction: {avg:?}");
     }
 
     #[test]
@@ -144,9 +119,7 @@ mod tests {
             let mut s = ExpertStats::new(num_experts, window);
             let mut history: Vec<Vec<u64>> = Vec::new();
             for _ in 0..batches {
-                let b: Vec<u64> = (0..num_experts)
-                    .map(|_| rng.uniform_usize(0, 1000) as u64)
-                    .collect();
+                let b: Vec<u64> = (0..num_experts).map(|_| rng.uniform_usize(0, 1000) as u64).collect();
                 s.record(&b);
                 history.push(b);
                 if history.len() > window {
@@ -160,18 +133,11 @@ mod tests {
                 let mirrored = reference_average(window, &history);
                 assert_eq!(avg.len(), num_experts);
                 for e in 0..num_experts {
-                    assert!(
-                        (avg[e] - mirrored[e]).abs() < 1e-9,
-                        "expert {e}: {avg:?} vs {mirrored:?}"
-                    );
+                    assert!((avg[e] - mirrored[e]).abs() < 1e-9, "expert {e}: {avg:?} vs {mirrored:?}");
                     // ... and a direct recomputation (tolerance covers the
                     // incremental add/subtract rounding).
-                    let direct: f64 =
-                        history.iter().map(|h| h[e] as f64).sum::<f64>() / history.len() as f64;
-                    assert!(
-                        (avg[e] - direct).abs() < 1e-6,
-                        "expert {e}: {avg:?} vs direct {direct}"
-                    );
+                    let direct: f64 = history.iter().map(|h| h[e] as f64).sum::<f64>() / history.len() as f64;
+                    assert!((avg[e] - direct).abs() < 1e-6, "expert {e}: {avg:?} vs direct {direct}");
                     assert!(avg[e] >= 0.0 && avg[e].is_finite());
                 }
             }
@@ -183,8 +149,7 @@ mod tests {
     fn record_is_deterministic() {
         let mut a = ExpertStats::new(3, 3);
         let mut b = ExpertStats::new(3, 3);
-        let batches: Vec<Vec<u64>> =
-            vec![vec![1, 2, 3], vec![9, 8, 7], vec![4, 5, 6], vec![0, 1, 2]];
+        let batches: Vec<Vec<u64>> = vec![vec![1, 2, 3], vec![9, 8, 7], vec![4, 5, 6], vec![0, 1, 2]];
         for bth in &batches {
             a.record(bth);
             b.record(bth);

@@ -1,9 +1,4 @@
-//! The `.strata` v1.x container reader — the port of Strata's own
-//! `StrataFileReader` (`engine/src/artifact/strata_reader.cpp` +
-//! `strata_layout.hpp`), the artifact format of the native families
-//! (Hy4-Flash SQ-64/96/128, Inkling 2 Mini, Ling-3.2-Air, the
-//! Qwen4-35B-A3B Compact/Balanced/Ultra tiers, MTP and Vision
-//! shards):
+//! The `.strata` v1.x container reader — the port of Strata's own `StrataFileReader` (`engine/src/artifact/strata_reader.cpp` + `strata_layout.hpp`), the artifact format of the native families (Hy4-Flash SQ-64/96/128, Inkling 2 Mini, Ling-3.2-Air, the Qwen4-35B-A3B Compact/Balanced/Ultra tiers, MTP and Vision shards):
 //!
 //! * a 4 KiB **header frame** first: the `STRATA\0\1` magic, `flags`
 //!   (the low byte is the format minor version), the `profile`
@@ -71,15 +66,12 @@ pub mod section {
     pub const BODIES: u32 = 4;
 }
 
-/// Which one of the two header layouts a file uses
-/// (`StrataLayout`).
+/// Which one of the two header layouts a file uses (`StrataLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrataLayout {
-    /// Table at `0x10`, sections 4 KiB aligned, Section 3 exactly as
-    /// long as its entries (every file up to 0.2.22).
+    /// Table at `0x10`, sections 4 KiB aligned, Section 3 exactly as long as its entries (every file up to 0.2.22).
     Page4K,
-    /// Table at `0x20`, sections 16 KiB aligned, Section 3 padded
-    /// to 16 KiB (the later files).
+    /// Table at `0x20`, sections 16 KiB aligned, Section 3 padded to 16 KiB (the later files).
     Page16K,
 }
 
@@ -131,8 +123,7 @@ impl StrataProfile {
     }
 }
 
-/// One section-table entry (`StrataSectionEntry`): where the section
-/// sits, how long it is, its integrity sha, its id and flags.
+/// One section-table entry (`StrataSectionEntry`): where the section sits, how long it is, its integrity sha, its id and flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionEntry {
     /// Absolute file offset (page aligned, at or after the frame).
@@ -143,17 +134,14 @@ pub struct SectionEntry {
     pub sha256: [u8; 32],
     /// Must equal the section index.
     pub section_id: u32,
-    /// Bit 0 of Section 3's flags = the vram load order table is
-    /// present.
+    /// Bit 0 of Section 3's flags = the vram load order table is present.
     pub flags: u32,
 }
 
-/// One expert-directory row (`StrataExpertEntry`): one expert of
-/// one MoE layer, its codecs and its body span inside Section 4.
+/// One expert-directory row (`StrataExpertEntry`): one expert of one MoE layer, its codecs and its body span inside Section 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertEntry {
-    /// The expert's id (`oe_layer * n_experts + rank` ordering is
-    /// the reader's convention for the index in the directory).
+    /// The expert's id (`oe_layer * n_experts + rank` ordering is the reader's convention for the index in the directory).
     pub expert_id: u16,
     /// The [`crate::quant::SkCode`] id of the gate/up body.
     pub gu_code_id: u8,
@@ -184,8 +172,7 @@ pub struct StrataHeader {
     pub sections: Vec<SectionEntry>,
     /// The layout the evidence picked.
     pub layout: StrataLayout,
-    /// The `tile_layout_id` (16 KiB layout only; recorded, not
-    /// interpreted).
+    /// The `tile_layout_id` (16 KiB layout only; recorded, not interpreted).
     pub tile_layout_id: u16,
     /// The engram shard sha (the 32 bytes after the table).
     pub engram_shard_sha256: [u8; 32],
@@ -204,8 +191,7 @@ impl StrataHeader {
         &self.sections[id as usize]
     }
 
-    /// Whether Section 3's flag bit 0 is set (the vram load order
-    /// table follows the directory rows).
+    /// Whether Section 3's flag bit 0 is set (the vram load order table follows the directory rows).
     #[must_use]
     pub fn has_vram_order(&self) -> bool {
         self.section(section::EXPERTS).flags & 1 != 0
@@ -218,8 +204,7 @@ impl StrataHeader {
     }
 }
 
-/// A parsed `.strata` file: header + expert directory (+ the section
-/// reader). Tensor bodies are read on demand, bounded.
+/// A parsed `.strata` file: header + expert directory (+ the section reader). Tensor bodies are read on demand, bounded.
 #[derive(Debug)]
 pub struct StrataFile {
     path: PathBuf,
@@ -231,21 +216,14 @@ pub struct StrataFile {
 }
 
 impl StrataFile {
-    /// Opens and parses `path` (header frame, expert directory;
-    /// Section 0's raw bytes are kept).
+    /// Opens and parses `path` (header frame, expert directory; Section 0's raw bytes are kept).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on any malformed frame — short
-    /// frame, bad magic, wrong `num_sections`, an ambiguous or
-    /// impossible section table, an unknown profile — each named.
+    /// [`Error::InvalidArgument`] on any malformed frame — short frame, bad magic, wrong `num_sections`, an ambiguous or impossible section table, an unknown profile — each named.
     pub fn open(path: impl AsRef<Path>) -> Result<StrataFile> {
         let path = path.as_ref();
-        let mut f =
-            File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
-        let file_len = f
-            .metadata()
-            .map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?
-            .len();
+        let mut f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+        let file_len = f.metadata().map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?.len();
         let mut frame = vec![0u8; PAGE_4K as usize];
         read_at(&mut f, 0, &mut frame)
             .map_err(|e| Error::Io(format!("short read on the .strata 4 KiB header frame: {e}")))?;
@@ -264,14 +242,7 @@ impl StrataFile {
             (Vec::new(), Vec::new())
         };
 
-        Ok(StrataFile {
-            path: path.to_path_buf(),
-            file_len,
-            header,
-            experts,
-            vram_load_order,
-            manifest,
-        })
+        Ok(StrataFile { path: path.to_path_buf(), file_len, header, experts, vram_load_order, manifest })
     }
 
     /// The parsed header.
@@ -286,28 +257,22 @@ impl StrataFile {
         &self.experts
     }
 
-    /// The v1.1 vram load order table (empty unless Section 3's flag
-    /// bit 0 is set).
+    /// The v1.1 vram load order table (empty unless Section 3's flag bit 0 is set).
     #[must_use]
     pub fn vram_load_order(&self) -> &[u16] {
         &self.vram_load_order
     }
 
-    /// Section 0's raw bytes (the zstd-compressed manifest frame;
-    /// see [`StrataFile::manifest_is_zstd`] — the reader does not
-    /// decompress it).
+    /// Section 0's raw bytes (the zstd-compressed manifest frame; see [`StrataFile::manifest_is_zstd`] — the reader does not decompress it).
     #[must_use]
     pub fn manifest_bytes(&self) -> Option<&[u8]> {
         self.manifest.as_deref()
     }
 
-    /// Whether the manifest carries a zstd frame (magic
-    /// `28 B5 2F FD`).
+    /// Whether the manifest carries a zstd frame (magic `28 B5 2F FD`).
     #[must_use]
     pub fn manifest_is_zstd(&self) -> bool {
-        self.manifest
-            .as_ref()
-            .is_some_and(|m| m.len() >= 4 && m[..4] == [0x28, 0xb5, 0x2f, 0xfd])
+        self.manifest.as_ref().is_some_and(|m| m.len() >= 4 && m[..4] == [0x28, 0xb5, 0x2f, 0xfd])
     }
 
     /// The file's total length.
@@ -322,13 +287,10 @@ impl StrataFile {
         &self.path
     }
 
-    /// Reads one expert's body out of Section 4 (bounded by the
-    /// directory row; the row's `body_bytes` is trusted only up to
-    /// the section's bounds).
+    /// Reads one expert's body out of Section 4 (bounded by the directory row; the row's `body_bytes` is trusted only up to the section's bounds).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on out-of-range rows; [`Error::Io`]
-    /// on read failure.
+    /// [`Error::InvalidArgument`] on out-of-range rows; [`Error::Io`] on read failure.
     pub fn read_expert_body(&self, dir_index: usize, max: u64) -> Result<Vec<u8>> {
         ensure!(
             dir_index < self.experts.len(),
@@ -338,11 +300,7 @@ impl StrataFile {
         );
         let e = &self.experts[dir_index];
         let s4 = self.header.section(section::BODIES);
-        ensure!(
-            s4.byte_length > 0,
-            InvalidArgument,
-            "this file carries no expert bodies (Section 4 is empty)"
-        );
+        ensure!(s4.byte_length > 0, InvalidArgument, "this file carries no expert bodies (Section 4 is empty)");
         let body_end = e
             .body_offset
             .checked_add(u64::from(e.body_bytes))
@@ -359,8 +317,7 @@ impl StrataFile {
             "expert {dir_index}'s body is {} bytes (cap {max})",
             e.body_bytes
         );
-        let mut f = File::open(&self.path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
         let mut buf = vec![0u8; e.body_bytes as usize];
         read_at(&mut f, s4.file_offset + e.body_offset, &mut buf)
             .map_err(|e| Error::Io(format!("read expert body: {e}")))?;
@@ -368,24 +325,14 @@ impl StrataFile {
     }
 }
 
-/// Parses the 4 KiB header frame (the port of
-/// `strata_parse_header_frame`).
+/// Parses the 4 KiB header frame (the port of `strata_parse_header_frame`).
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] naming the failure.
 pub fn parse_header_frame(frame: &[u8], file_size: u64) -> Result<StrataHeader> {
     let need = (TABLE_OFFSET_16K + NUM_SECTIONS as u64 * SECTION_ENTRY_BYTES + 32) as usize;
-    ensure!(
-        frame.len() >= need,
-        InvalidArgument,
-        "short .strata header frame ({} of {need} bytes)",
-        frame.len()
-    );
-    ensure!(
-        frame[..8] == MAGIC,
-        InvalidArgument,
-        "invalid .strata magic (expected STRATA\\0\\x01)"
-    );
+    ensure!(frame.len() >= need, InvalidArgument, "short .strata header frame ({} of {need} bytes)", frame.len());
+    ensure!(frame[..8] == MAGIC, InvalidArgument, "invalid .strata magic (expected STRATA\\0\\x01)");
     let flags = le_u32(frame, 8);
     let profile = StrataProfile::from_id(le_u16(frame, 12))
         .ok_or_else(|| Error::invalid(format!("unknown .strata profile {}", le_u16(frame, 12))))?;
@@ -432,21 +379,12 @@ pub fn parse_header_frame(frame: &[u8], file_size: u64) -> Result<StrataHeader> 
     for i in 0..NUM_SECTIONS {
         sections.push(pick.sec[i].clone());
     }
-    let mut header = StrataHeader {
-        flags,
-        profile,
-        sections,
-        layout,
-        tile_layout_id: 0,
-        engram_shard_sha256: [0; 32],
-    };
+    let mut header = StrataHeader { flags, profile, sections, layout, tile_layout_id: 0, engram_shard_sha256: [0; 32] };
     if layout == StrataLayout::Page16K {
         header.tile_layout_id = le_u16(frame, 0x10);
     }
     let sha_at = table + NUM_SECTIONS * SECTION_ENTRY_BYTES as usize;
-    header
-        .engram_shard_sha256
-        .copy_from_slice(&frame[sha_at..sha_at + 32]);
+    header.engram_shard_sha256.copy_from_slice(&frame[sha_at..sha_at + 32]);
     Ok(header)
 }
 
@@ -466,17 +404,10 @@ impl Probe {
     }
 }
 
-/// Reads the section table at `table_off` and checks it against
-/// `page` (the port of `probe_table`).
+/// Reads the section table at `table_off` and checks it against `page` (the port of `probe_table`).
 fn probe_table(frame: &[u8], table_off: u64, page: u64, file_size: u64) -> Probe {
-    let mut p = Probe {
-        sec: Vec::new(),
-        aligned: true,
-        ids: true,
-        ranges: true,
-        any_section: false,
-        why: String::new(),
-    };
+    let mut p =
+        Probe { sec: Vec::new(), aligned: true, ids: true, ranges: true, any_section: false, why: String::new() };
     let base = table_off as usize;
     let mut sec = Vec::new();
     for i in 0..NUM_SECTIONS {
@@ -493,11 +424,7 @@ fn probe_table(frame: &[u8], table_off: u64, page: u64, file_size: u64) -> Probe
     }
     for (i, s) in sec.iter().enumerate() {
         if s.section_id != i as u32 {
-            note(
-                &mut p,
-                Note::Ids,
-                format!("entry {i} has section_id {}", s.section_id),
-            );
+            note(&mut p, Note::Ids, format!("entry {i} has section_id {}", s.section_id));
         }
         if s.byte_length == 0 {
             continue;
@@ -507,33 +434,13 @@ fn probe_table(frame: &[u8], table_off: u64, page: u64, file_size: u64) -> Probe
             note(
                 &mut p,
                 Note::Aligned,
-                format!(
-                    "Section {} is not {} KiB aligned (offset {})",
-                    i,
-                    page / 1024,
-                    s.file_offset
-                ),
+                format!("Section {} is not {} KiB aligned (offset {})", i, page / 1024, s.file_offset),
             );
         }
-        if s.file_offset < PAGE_4K
-            || s.file_offset
-                .checked_add(s.byte_length)
-                .is_none_or(|end| end < s.file_offset)
-        {
-            note(
-                &mut p,
-                Note::Ranges,
-                format!("Section {} has an impossible offset {}", i, s.file_offset),
-            );
+        if s.file_offset < PAGE_4K || s.file_offset.checked_add(s.byte_length).is_none_or(|end| end < s.file_offset) {
+            note(&mut p, Note::Ranges, format!("Section {} has an impossible offset {}", i, s.file_offset));
         } else if file_size != 0 && s.file_offset + s.byte_length > file_size {
-            note(
-                &mut p,
-                Note::Ranges,
-                format!(
-                    "Section {} ends past the end of the file (truncated file?)",
-                    i
-                ),
-            );
+            note(&mut p, Note::Ranges, format!("Section {} ends past the end of the file (truncated file?)", i));
         }
     }
     if p.ranges {
@@ -541,14 +448,7 @@ fn probe_table(frame: &[u8], table_off: u64, page: u64, file_size: u64) -> Probe
         nonempty.sort_by_key(|s| s.file_offset);
         for w in nonempty.windows(2) {
             if w[1].file_offset < w[0].file_offset + w[0].byte_length {
-                note(
-                    &mut p,
-                    Note::Ranges,
-                    format!(
-                        "Sections {} and {} overlap",
-                        w[0].section_id, w[1].section_id
-                    ),
-                );
+                note(&mut p, Note::Ranges, format!("Sections {} and {} overlap", w[0].section_id, w[1].section_id));
                 break;
             }
         }
@@ -579,23 +479,10 @@ fn note(p: &mut Probe, which: Note, msg: String) {
     }
 }
 
-/// Parses Section 3 into the expert directory (+ the vram order
-/// table when flag bit 0 is set). The 16 KiB layout's padded
-/// Section 3 needs the manifest's entry count, which this reader
-/// cannot decompress — such a file is refused with a named error
-/// unless the length happens to divide evenly (a caller may trim
-/// an all-zero tail), mirroring
-/// `strata_section3_entry_count`.
-fn parse_expert_directory(
-    header: &StrataHeader,
-    s3: &[u8],
-) -> Result<(Vec<ExpertEntry>, Vec<u16>)> {
+/// Parses Section 3 into the expert directory (+ the vram order table when flag bit 0 is set). The 16 KiB layout's padded Section 3 needs the manifest's entry count, which this reader cannot decompress — such a file is refused with a named error unless the length happens to divide evenly (a caller may trim an all-zero tail), mirroring `strata_section3_entry_count`.
+fn parse_expert_directory(header: &StrataHeader, s3: &[u8]) -> Result<(Vec<ExpertEntry>, Vec<u16>)> {
     let has_order = header.has_vram_order();
-    let entry = if has_order {
-        EXPERT_ENTRY_BYTES + EXPERT_VRAM_BYTES
-    } else {
-        EXPERT_ENTRY_BYTES
-    };
+    let entry = if has_order { EXPERT_ENTRY_BYTES + EXPERT_VRAM_BYTES } else { EXPERT_ENTRY_BYTES };
     if header.layout == StrataLayout::Page16K && s3.len() as u64 % entry != 0 {
         return Err(Error::invalid(format!(
             "this is a 16 KiB-layout .strata file whose Section 3 is padded; its expert count \
@@ -605,8 +492,7 @@ fn parse_expert_directory(
     }
     if s3.len() as u64 % entry != 0 {
         return Err(Error::invalid(if has_order {
-            "Section 3 v1.1 byte_length not a multiple of 34 B (32 B entry + 2 B vram_load_order)"
-                .to_string()
+            "Section 3 v1.1 byte_length not a multiple of 34 B (32 B entry + 2 B vram_load_order)".to_string()
         } else {
             "Section 3 byte_length not a multiple of 32 B StrataExpertEntry".to_string()
         }));
@@ -644,14 +530,9 @@ fn read_section(f: &mut File, file_len: u64, header: &StrataHeader, id: u32) -> 
         .file_offset
         .checked_add(s.byte_length)
         .ok_or_else(|| Error::invalid(format!("Section {id} size overflows")))?;
-    ensure!(
-        end <= file_len,
-        InvalidArgument,
-        "Section {id} ends past the end of the file (truncated file?)"
-    );
+    ensure!(end <= file_len, InvalidArgument, "Section {id} ends past the end of the file (truncated file?)");
     let mut buf = vec![0u8; s.byte_length as usize];
-    read_at(f, s.file_offset, &mut buf)
-        .map_err(|e| Error::Io(format!("short read on .strata Section {id}: {e}")))?;
+    read_at(f, s.file_offset, &mut buf).map_err(|e| Error::Io(format!("short read on .strata Section {id}: {e}")))?;
     Ok(buf)
 }
 
@@ -669,14 +550,5 @@ fn le_u32(b: &[u8], at: usize) -> u32 {
 }
 
 fn le_u64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
+    u64::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]])
 }

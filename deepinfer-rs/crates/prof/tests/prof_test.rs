@@ -1,22 +1,15 @@
-//! CPU-gold tests for the profiling crate: emitter determinism and JSON
-//! validity, span semantics, step markers, and the roofline ledger against
-//! hand-computed values (no GPU anywhere — the same auto-skip contract as
-//! the rest of the suite; here nothing is skipped, everything is CPU).
+//! CPU-gold tests for the profiling crate: emitter determinism and JSON validity, span semantics, step markers, and the roofline ledger against hand-computed values (no GPU anywhere — the same auto-skip contract as the rest of the suite; here nothing is skipped, everything is CPU).
 
 use deepinfer_prof::{
-    finish, init, preset, record_event, record_kernel, span, step_span, write_trace_json, Binding,
-    Category, WeightFormat,
+    finish, init, preset, record_event, record_kernel, span, step_span, write_trace_json, Binding, Category,
+    WeightFormat,
 };
 use std::sync::{Mutex, OnceLock};
 
-/// The profiler is a process-global; these tests must not interleave
-/// (they init/finish the shared session). One lock, held for the whole
-/// body of each global-state test.
+/// The profiler is a process-global; these tests must not interleave (they init/finish the shared session). One lock, held for the whole body of each global-state test.
 fn global() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// A minimal JSON syntax check (std-only: no serde in the workspace).
@@ -87,9 +80,7 @@ fn spans_record_categories_names_and_durations() {
     assert!(inner.dur_us >= 100.0, "inner dur {} < 100us", inner.dur_us);
     assert_eq!(gemm.dur_us, 42.5);
     // The kernel event carries its source args.
-    assert!(gemm
-        .args
-        .contains(&("src".to_string(), "modeled".to_string())));
+    assert!(gemm.args.contains(&("src".to_string(), "modeled".to_string())));
 
     let json = write_trace_json(&report);
     assert_valid_json(&json);
@@ -110,21 +101,9 @@ fn step_markers_are_sequential_user_annotations() {
     let report = finish();
     // 4 step markers + 4 spans.
     assert_eq!(report.events.len(), 8);
-    let steps: Vec<&str> = report
-        .events
-        .iter()
-        .filter(|e| e.cat == Category::UserAnnotation)
-        .map(|e| e.name.as_str())
-        .collect();
-    assert_eq!(
-        steps,
-        vec![
-            "ProfilerStep#1",
-            "ProfilerStep#2",
-            "ProfilerStep#3",
-            "ProfilerStep#4"
-        ]
-    );
+    let steps: Vec<&str> =
+        report.events.iter().filter(|e| e.cat == Category::UserAnnotation).map(|e| e.name.as_str()).collect();
+    assert_eq!(steps, vec!["ProfilerStep#1", "ProfilerStep#2", "ProfilerStep#3", "ProfilerStep#4"]);
     // Sorted dump puts all metadata first, then events by ts.
     let json = write_trace_json(&report);
     assert_valid_json(&json);
@@ -207,13 +186,7 @@ fn prefill_gemm_is_compute_bound_on_b200() {
 #[test]
 fn tiny_ops_hit_the_launch_floor() {
     let b200 = preset("b200").unwrap();
-    let op = deepinfer_prof::OpCost {
-        name: "add".into(),
-        flops: 1.0,
-        bytes: 1.0,
-        kernels: 3,
-        fmt: WeightFormat::Fp32,
-    };
+    let op = deepinfer_prof::OpCost { name: "add".into(), flops: 1.0, bytes: 1.0, kernels: 3, fmt: WeightFormat::Fp32 };
     assert_eq!(op.binding(b200), Binding::Serial);
     assert!((op.modeled_us(b200) - 3.0 * 0.8).abs() < 1e-12);
 }

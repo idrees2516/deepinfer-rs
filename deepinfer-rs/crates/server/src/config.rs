@@ -1,27 +1,16 @@
-//! Server configuration: JSON file, `DEEPINFER_SERVER_*` environment
-//! overrides, and programmatic defaults — plus validation so a bad
-//! config fails at startup, not mid-request.
+//! Server configuration: JSON file, `DEEPINFER_SERVER_*` environment overrides, and programmatic defaults — plus validation so a bad config fails at startup, not mid-request.
 
 use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
 
-/// Tessera backend proxy configuration (the "any model" leg of the
-/// tessera bridge — see `docs/TESSERA.md` and the
-/// `deepinfer-tessera` crate): when set, the server spawns a managed
-/// `tessera-serve` sidecar and proxies generation requests to it,
-/// either for every request (`route_all`) or for requests whose
-/// `model` field names the sidecar's model.
+/// Tessera backend proxy configuration (the "any model" leg of the tessera bridge — see `docs/TESSERA.md` and the `deepinfer-tessera` crate): when set, the server spawns a managed `tessera-serve` sidecar and proxies generation requests to it, either for every request (`route_all`) or for requests whose `model` field names the sidecar's model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TesseraConfig {
     /// The `tessera-serve` binary (PATH is used when bare).
     pub binary: String,
-    /// The model the sidecar serves: a tessera recipe id
-    /// (`qwen3-0.6b`), an `hf:<owner>/<name>` spec, or a checkpoint
-    /// directory path.
+    /// The model the sidecar serves: a tessera recipe id (`qwen3-0.6b`), an `hf:<owner>/<name>` spec, or a checkpoint directory path.
     pub model: String,
-    /// Route **every** generation request to the sidecar (benchmarks,
-    /// foreign-model-only deployments); `false` routes by the
-    /// request's `model` field only.
+    /// Route **every** generation request to the sidecar (benchmarks, foreign-model-only deployments); `false` routes by the request's `model` field only.
     pub route_all: bool,
     /// Fixed sidecar port; `None` probes a free loopback port.
     pub port: Option<u16>,
@@ -45,8 +34,7 @@ impl TesseraConfig {
     /// Parses the `tessera` config object.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed values or unknown
-    /// keys.
+    /// [`Error::InvalidArgument`] on malformed values or unknown keys.
     pub fn from_json(json: &Json) -> Result<TesseraConfig> {
         let Json::Obj(pairs) = json else {
             return Err(Error::invalid("tessera config must be an object"));
@@ -57,72 +45,41 @@ impl TesseraConfig {
                 "binary" => cfg.binary = str_val(val, "tessera.binary")?.to_string(),
                 "model" => cfg.model = str_val(val, "tessera.model")?.to_string(),
                 "route_all" => cfg.route_all = bool_val(val, "tessera.route_all")?,
-                "port" => {
-                    cfg.port = Some(u16::try_from(u64_val(val, "tessera.port")?).map_err(bad)?)
-                }
-                "ready_timeout_secs" => {
-                    cfg.ready_timeout_secs = u64_val(val, "tessera.ready_timeout_secs")?
-                }
-                other => {
-                    return Err(Error::invalid(format!(
-                        "unknown tessera config key {other:?}"
-                    )))
-                }
+                "port" => cfg.port = Some(u16::try_from(u64_val(val, "tessera.port")?).map_err(bad)?),
+                "ready_timeout_secs" => cfg.ready_timeout_secs = u64_val(val, "tessera.ready_timeout_secs")?,
+                other => return Err(Error::invalid(format!("unknown tessera config key {other:?}"))),
             }
         }
-        ensure!(
-            !cfg.model.is_empty(),
-            InvalidArgument,
-            "tessera config needs a model"
-        );
-        ensure!(
-            cfg.ready_timeout_secs >= 1,
-            InvalidArgument,
-            "tessera.ready_timeout_secs must be >= 1"
-        );
+        ensure!(!cfg.model.is_empty(), InvalidArgument, "tessera config needs a model");
+        ensure!(cfg.ready_timeout_secs >= 1, InvalidArgument, "tessera.ready_timeout_secs must be >= 1");
         Ok(cfg)
     }
 }
 
-/// The speculative backends NInfer ships (`--spec`), validated so a
-/// typo fails at config time instead of surfacing as a dead sidecar.
-/// DFlash2 is the recommended default (their flagship; needs
-/// companion drafter weights in the artifact).
+/// The speculative backends NInfer ships (`--spec`), validated so a typo fails at config time instead of surfacing as a dead sidecar. DFlash2 is the recommended default (their flagship; needs companion drafter weights in the artifact).
 pub const NINFER_SPEC_BACKENDS: &[&str] = &["mtp", "dflash", "dflash2", "dspark"];
 
-/// The `--draft-tokens` bound (1..=32): NInfer's own serving docs cap
-/// spec depth well below this, and the bound catches typo'd values
-/// like `999` at config time.
+/// The `--draft-tokens` bound (1..=32): NInfer's own serving docs cap spec depth well below this, and the bound catches typo'd values like `999` at config time.
 pub const NINFER_MAX_DRAFT_TOKENS: u32 = 32;
 
-/// NInfer sidecar proxy configuration (the managed native-CUDA engine
-/// for RTX 5090 / DGX Spark — see `deepinfer_tessera::ninfer` and
-/// `docs/ENGINES-2026.md`): when set, the server spawns a managed
-/// `ninfer-serve` child serving the v3 `.ninfer` artifact and proxies
-/// generation requests to it (model-matched, or `route_all`).
+/// NInfer sidecar proxy configuration (the managed native-CUDA engine for RTX 5090 / DGX Spark — see `deepinfer_tessera::ninfer` and `docs/ENGINES-2026.md`): when set, the server spawns a managed `ninfer-serve` child serving the v3 `.ninfer` artifact and proxies generation requests to it (model-matched, or `route_all`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NinferConfig {
     /// The `ninfer-serve` binary (PATH is used when bare).
     pub binary: String,
-    /// The v3 `.ninfer` artifact path (or name under NInfer's model
-    /// dir). The advertised model id defaults to its stem — the
-    /// routing key.
+    /// The v3 `.ninfer` artifact path (or name under NInfer's model dir). The advertised model id defaults to its stem — the routing key.
     pub artifact: String,
-    /// The public model id the sidecar advertises (`--model-id`);
-    /// `None` uses the artifact stem.
+    /// The public model id the sidecar advertises (`--model-id`); `None` uses the artifact stem.
     pub model_id: Option<String>,
-    /// Route **every** generation request to the sidecar;
-    /// `false` routes by the request's `model` field only.
+    /// Route **every** generation request to the sidecar; `false` routes by the request's `model` field only.
     pub route_all: bool,
     /// Fixed sidecar port; `None` probes a free loopback port.
     pub port: Option<u16>,
     /// How long to wait for the sidecar's `/health` after spawn.
     pub ready_timeout_secs: u64,
-    /// The speculative backend (`--spec`, one of
-    /// [`NINFER_SPEC_BACKENDS`]); `None` leaves NInfer's default.
+    /// The speculative backend (`--spec`, one of [`NINFER_SPEC_BACKENDS`]); `None` leaves NInfer's default.
     pub spec: Option<String>,
-    /// Draft tokens per step (`--draft-tokens`, 1..=
-    /// [`NINFER_MAX_DRAFT_TOKENS`]); `None` leaves NInfer's default.
+    /// Draft tokens per step (`--draft-tokens`, 1..= [`NINFER_MAX_DRAFT_TOKENS`]); `None` leaves NInfer's default.
     pub draft_tokens: Option<u32>,
 }
 
@@ -145,8 +102,7 @@ impl NinferConfig {
     /// Parses the `ninfer` config object.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed values, unknown keys,
-    /// or a missing artifact.
+    /// [`Error::InvalidArgument`] on malformed values, unknown keys, or a missing artifact.
     pub fn from_json(json: &Json) -> Result<NinferConfig> {
         let Json::Obj(pairs) = json else {
             return Err(Error::invalid("ninfer config must be an object"));
@@ -158,29 +114,16 @@ impl NinferConfig {
                 "artifact" => cfg.artifact = str_val(val, "ninfer.artifact")?.to_string(),
                 "model_id" => cfg.model_id = Some(str_val(val, "ninfer.model_id")?.to_string()),
                 "route_all" => cfg.route_all = bool_val(val, "ninfer.route_all")?,
-                "port" => {
-                    cfg.port = Some(u16::try_from(u64_val(val, "ninfer.port")?).map_err(bad)?)
-                }
-                "ready_timeout_secs" => {
-                    cfg.ready_timeout_secs = u64_val(val, "ninfer.ready_timeout_secs")?
-                }
+                "port" => cfg.port = Some(u16::try_from(u64_val(val, "ninfer.port")?).map_err(bad)?),
+                "ready_timeout_secs" => cfg.ready_timeout_secs = u64_val(val, "ninfer.ready_timeout_secs")?,
                 "spec" => cfg.spec = Some(str_val(val, "ninfer.spec")?.to_string()),
                 "draft_tokens" => {
-                    cfg.draft_tokens =
-                        Some(u32::try_from(u64_val(val, "ninfer.draft_tokens")?).map_err(bad)?)
+                    cfg.draft_tokens = Some(u32::try_from(u64_val(val, "ninfer.draft_tokens")?).map_err(bad)?)
                 }
-                other => {
-                    return Err(Error::invalid(format!(
-                        "unknown ninfer config key {other:?}"
-                    )))
-                }
+                other => return Err(Error::invalid(format!("unknown ninfer config key {other:?}"))),
             }
         }
-        ensure!(
-            !cfg.artifact.is_empty(),
-            InvalidArgument,
-            "ninfer config needs an artifact"
-        );
+        ensure!(!cfg.artifact.is_empty(), InvalidArgument, "ninfer config needs an artifact");
         Ok(cfg)
     }
 
@@ -189,21 +132,9 @@ impl NinferConfig {
     /// # Errors
     /// [`Error::InvalidArgument`] listing the first violated bound.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.artifact.is_empty(),
-            InvalidArgument,
-            "ninfer config needs an artifact"
-        );
-        ensure!(
-            !self.binary.is_empty(),
-            InvalidArgument,
-            "ninfer config needs a binary"
-        );
-        ensure!(
-            self.ready_timeout_secs >= 1,
-            InvalidArgument,
-            "ninfer.ready_timeout_secs must be >= 1"
-        );
+        ensure!(!self.artifact.is_empty(), InvalidArgument, "ninfer config needs an artifact");
+        ensure!(!self.binary.is_empty(), InvalidArgument, "ninfer config needs a binary");
+        ensure!(self.ready_timeout_secs >= 1, InvalidArgument, "ninfer.ready_timeout_secs must be >= 1");
         if let Some(spec) = &self.spec {
             ensure!(
                 NINFER_SPEC_BACKENDS.contains(&spec.as_str()),
@@ -222,41 +153,26 @@ impl NinferConfig {
     }
 }
 
-/// The managed `strata launch` sidecar configuration (the Strata
-/// lane — see `deepinfer_strata::sidecar` and `docs/STRATA.md`):
-/// when set, the server spawns the Strata Terminal's launcher
-/// (`strata launch --family <f> --model <m> --yes --no-tui --port
-/// <p> --output json`), waits for its OpenAI-shaped server, and
-/// proxies model-matched (or `route_all`) generation requests to it —
-/// every family the installed Strata knows (Qwen3.8-Flash-Next,
-/// Qwen3.6-35B-A3B, Qwen4-35B-A3B, Hy4-Flash, Inkling 2 Mini,
-/// Ling-3.2-Air, and whatever it adds next) becomes servable behind
-/// our API, the launcher downloading and tuning the model itself.
+/// The managed `strata launch` sidecar configuration (the Strata lane — see `deepinfer_strata::sidecar` and `docs/STRATA.md`): when set, the server spawns the Strata Terminal's launcher (`strata launch --family <f> --model <m> --yes --no-tui --port <p> --output json`), waits for its OpenAI-shaped server, and proxies model-matched (or `route_all`) generation requests to it — every family the installed Strata knows (Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen4-35B-A3B, Hy4-Flash, Inkling 2 Mini, Ling-3.2-Air, and whatever it adds next) becomes servable behind our API, the launcher downloading and tuning the model itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrataConfig {
     /// The `strata` binary (PATH is used when bare).
     pub binary: String,
-    /// The family selector (`qwen`, `qwen36`, `qwen4`, `hy4-flash`,
-    /// `inkling-2-mini`, … — whatever the installed Terminal knows).
+    /// The family selector (`qwen`, `qwen36`, `qwen4`, `hy4-flash`, `inkling-2-mini`, … — whatever the installed Terminal knows).
     pub family: String,
-    /// The model / pack selector (`q2_0`, `iq2_xs`, `ud-q4_k_xl`,
-    /// `sq-96`, …); `None` leaves Strata's default.
+    /// The model / pack selector (`q2_0`, `iq2_xs`, `ud-q4_k_xl`, `sq-96`, …); `None` leaves Strata's default.
     pub model: Option<String>,
     /// `--model-path`: serve files the user already has.
     pub model_path: Option<String>,
-    /// Route **every** generation request to the sidecar;
-    /// `false` routes by the request's `model` field only.
+    /// Route **every** generation request to the sidecar; `false` routes by the request's `model` field only.
     pub route_all: bool,
     /// Fixed sidecar port; `None` probes a free loopback port.
     pub port: Option<u16>,
     /// `--context 32k|64k|128k`.
     pub context: Option<String>,
-    /// The API key the Strata server requires (`--api-key-env`, the
-    /// key riding in that env var — the launch reply never carries
-    /// it).
+    /// The API key the Strata server requires (`--api-key-env`, the key riding in that env var — the launch reply never carries it).
     pub api_key: Option<String>,
-    /// Extra CLI arguments (`--parallel`, `--vision`, `--drafting`,
-    /// `--access`, …).
+    /// Extra CLI arguments (`--parallel`, `--vision`, `--drafting`, `--access`, …).
     pub extra_args: Vec<String>,
     /// How long to wait for the server's `/health` after spawn.
     pub ready_timeout_secs: u64,
@@ -283,8 +199,7 @@ impl StrataConfig {
     /// Parses the `strata` config object.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed values or unknown
-    /// keys.
+    /// [`Error::InvalidArgument`] on malformed values or unknown keys.
     pub fn from_json(json: &deepinfer_core::json::Json) -> Result<StrataConfig> {
         use deepinfer_core::json::Json;
         let Json::Obj(pairs) = json else {
@@ -296,13 +211,9 @@ impl StrataConfig {
                 "binary" => cfg.binary = str_val(val, "strata.binary")?.to_string(),
                 "family" => cfg.family = str_val(val, "strata.family")?.to_string(),
                 "model" => cfg.model = Some(str_val(val, "strata.model")?.to_string()),
-                "model_path" => {
-                    cfg.model_path = Some(str_val(val, "strata.model_path")?.to_string())
-                }
+                "model_path" => cfg.model_path = Some(str_val(val, "strata.model_path")?.to_string()),
                 "route_all" => cfg.route_all = bool_val(val, "strata.route_all")?,
-                "port" => {
-                    cfg.port = Some(u16::try_from(u64_val(val, "strata.port")?).map_err(bad)?)
-                }
+                "port" => cfg.port = Some(u16::try_from(u64_val(val, "strata.port")?).map_err(bad)?),
                 "context" => cfg.context = Some(str_val(val, "strata.context")?.to_string()),
                 "api_key" => cfg.api_key = Some(str_val(val, "strata.api_key")?.to_string()),
                 "extra_args" => {
@@ -313,21 +224,13 @@ impl StrataConfig {
                         match a {
                             Json::Str(s) => cfg.extra_args.push(s.clone()),
                             other => {
-                                return Err(Error::invalid(format!(
-                                    "strata.extra_args holds a non-string ({other:?})"
-                                )))
+                                return Err(Error::invalid(format!("strata.extra_args holds a non-string ({other:?})")))
                             }
                         }
                     }
                 }
-                "ready_timeout_secs" => {
-                    cfg.ready_timeout_secs = u64_val(val, "strata.ready_timeout_secs")?
-                }
-                other => {
-                    return Err(Error::invalid(format!(
-                        "unknown strata config key {other:?}"
-                    )))
-                }
+                "ready_timeout_secs" => cfg.ready_timeout_secs = u64_val(val, "strata.ready_timeout_secs")?,
+                other => return Err(Error::invalid(format!("unknown strata config key {other:?}"))),
             }
         }
         Ok(cfg)
@@ -338,21 +241,9 @@ impl StrataConfig {
     /// # Errors
     /// [`Error::InvalidArgument`] listing the first violated bound.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.family.is_empty(),
-            InvalidArgument,
-            "strata config needs a family"
-        );
-        ensure!(
-            !self.binary.is_empty(),
-            InvalidArgument,
-            "strata config needs a binary"
-        );
-        ensure!(
-            self.ready_timeout_secs >= 1,
-            InvalidArgument,
-            "strata.ready_timeout_secs must be >= 1"
-        );
+        ensure!(!self.family.is_empty(), InvalidArgument, "strata config needs a family");
+        ensure!(!self.binary.is_empty(), InvalidArgument, "strata config needs a binary");
+        ensure!(self.ready_timeout_secs >= 1, InvalidArgument, "strata.ready_timeout_secs must be >= 1");
         if let Some(context) = &self.context {
             ensure!(
                 matches!(context.as_str(), "32k" | "64k" | "128k"),
@@ -364,13 +255,7 @@ impl StrataConfig {
     }
 }
 
-/// Remote OpenAI-compatible endpoint attach configuration (the
-/// "any running engine" route — see `deepinfer_tessera::ninfer::OpenAiCompat`
-/// and `docs/ENGINES-2026.md`): when set, the server proxies
-/// model-matched (or `route_all`) generation requests to an
-/// already-running engine — a `vllm serve`, an `sglang launch_server`,
-/// a llama.cpp `llama-server`, an ollama, or a remote tessera-serve.
-/// No child process is managed on this path.
+/// Remote OpenAI-compatible endpoint attach configuration (the "any running engine" route — see `deepinfer_tessera::ninfer::OpenAiCompat` and `docs/ENGINES-2026.md`): when set, the server proxies model-matched (or `route_all`) generation requests to an already-running engine — a `vllm serve`, an `sglang launch_server`, a llama.cpp `llama-server`, an ollama, or a remote tessera-serve. No child process is managed on this path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompatConfig {
     /// The endpoint host.
@@ -379,19 +264,13 @@ pub struct CompatConfig {
     pub port: u16,
     /// The model the endpoint serves — the routing key.
     pub model: String,
-    /// Route **every** generation request to the endpoint;
-    /// `false` routes by the request's `model` field only.
+    /// Route **every** generation request to the endpoint; `false` routes by the request's `model` field only.
     pub route_all: bool,
 }
 
 impl Default for CompatConfig {
     fn default() -> Self {
-        CompatConfig {
-            host: "127.0.0.1".to_string(),
-            port: 8000,
-            model: String::new(),
-            route_all: false,
-        }
+        CompatConfig { host: "127.0.0.1".to_string(), port: 8000, model: String::new(), route_all: false }
     }
 }
 
@@ -399,8 +278,7 @@ impl CompatConfig {
     /// Parses the `compat` config object.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on malformed values, unknown keys,
-    /// or missing/empty `host`/`port`/`model`.
+    /// [`Error::InvalidArgument`] on malformed values, unknown keys, or missing/empty `host`/`port`/`model`.
     pub fn from_json(json: &Json) -> Result<CompatConfig> {
         let Json::Obj(pairs) = json else {
             return Err(Error::invalid("compat config must be an object"));
@@ -416,11 +294,7 @@ impl CompatConfig {
                 }
                 "model" => cfg.model = str_val(val, "compat.model")?.to_string(),
                 "route_all" => cfg.route_all = bool_val(val, "compat.route_all")?,
-                other => {
-                    return Err(Error::invalid(format!(
-                        "unknown compat config key {other:?}"
-                    )))
-                }
+                other => return Err(Error::invalid(format!("unknown compat config key {other:?}"))),
             }
         }
         ensure!(port_seen, InvalidArgument, "compat config needs a port");
@@ -433,23 +307,14 @@ impl CompatConfig {
     /// # Errors
     /// [`Error::InvalidArgument`] on an empty host/model or port 0.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.host.is_empty(),
-            InvalidArgument,
-            "compat config needs a host"
-        );
+        ensure!(!self.host.is_empty(), InvalidArgument, "compat config needs a host");
         ensure!(self.port >= 1, InvalidArgument, "compat.port must be >= 1");
-        ensure!(
-            !self.model.is_empty(),
-            InvalidArgument,
-            "compat config needs a model"
-        );
+        ensure!(!self.model.is_empty(), InvalidArgument, "compat config needs a model");
         Ok(())
     }
 }
 
-/// JSON-facing drafter choice (`"chain"`/`"block"`), mirroring
-/// [`crate::engine::SpecDrafter`].
+/// JSON-facing drafter choice (`"chain"`/`"block"`), mirroring [`crate::engine::SpecDrafter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpecDrafterChoice {
     /// The DSpark chain drafter.
@@ -496,8 +361,7 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Hard per-request wall-clock cap (stream + non-stream).
     pub request_timeout_secs: u64,
-    /// Cap applied to the client's `max_tokens` (OpenAI semantics:
-    /// absent means the cap).
+    /// Cap applied to the client's `max_tokens` (OpenAI semantics: absent means the cap).
     pub max_tokens_cap: usize,
     /// Optional bearer token; when set, `/v1/*` requires it.
     pub api_key: Option<String>,
@@ -507,69 +371,41 @@ pub struct ServerConfig {
     pub allow_origin: String,
     /// Scheduler knobs (continuous batching).
     pub scheduler: deepinfer_scheduler::SchedulerConfig,
-    /// DSpark speculation depth for the serve path: draft tokens
-    /// verified per step (0 disables speculative decoding; the default
-    /// matches `DEEPINFER_USE_NEXTN_DECODE`). Ignored when the engine
-    /// has no MTP weights.
+    /// DSpark speculation depth for the serve path: draft tokens verified per step (0 disables speculative decoding; the default matches `DEEPINFER_USE_NEXTN_DECODE`). Ignored when the engine has no MTP weights.
     pub spec_draft_len: usize,
-    /// Adapt each request's draft depth from its observed acceptance
-    /// rate (the vLLM dynamic-speculative-decoding controller; see
-    /// [`crate::engine::ServeTuning::spec_adaptive`]).
+    /// Adapt each request's draft depth from its observed acceptance rate (the vLLM dynamic-speculative-decoding controller; see [`crate::engine::ServeTuning::spec_adaptive`]).
     pub spec_adaptive: bool,
-    /// The speculative drafter: `"chain"` (DSpark MTP, default) or
-    /// `"block"` (DFlash parallel drafting; engines without a block
-    /// drafter keep the chain — see
-    /// [`crate::engine::ServeTuning::spec_drafter`]).
+    /// The speculative drafter: `"chain"` (DSpark MTP, default) or `"block"` (DFlash parallel drafting; engines without a block drafter keep the chain — see [`crate::engine::ServeTuning::spec_drafter`]).
     pub spec_drafter: SpecDrafterChoice,
-    /// E3 (EBM rerank): score every `n > 1` choice with the sequence
-    /// energy head and move the argmin-energy choice first (energies
-    /// in the response as `ebm_energy`). Non-streaming requests only.
+    /// E3 (EBM rerank): score every `n > 1` choice with the sequence energy head and move the argmin-energy choice first (energies in the response as `ebm_energy`). Non-streaming requests only.
     pub ebm_rerank: bool,
-    /// Prefix-cache token budget (SGLang-RadixAttention-style prompt
-    /// prefix reuse): the maximum number of prompt tokens covered by
-    /// live snapshots; 0 disables the feature.
+    /// Prefix-cache token budget (SGLang-RadixAttention-style prompt prefix reuse): the maximum number of prompt tokens covered by live snapshots; 0 disables the feature.
     pub prefix_cache_tokens: usize,
-    /// GPU device ordinal for this serving process (`None` = the first
-    /// device). The multi-GPU host plane: N processes pinned to N GPUs
-    /// (`DEEPINFER_SERVER_DEVICE_ORDINAL`).
+    /// GPU device ordinal for this serving process (`None` = the first device). The multi-GPU host plane: N processes pinned to N GPUs (`DEEPINFER_SERVER_DEVICE_ORDINAL`).
     pub device_ordinal: Option<usize>,
-    /// Multi-process topology tags (informational until the symmetric-EP
-    /// serving plane lands — see `docs/NEXT-UPGRADES.md`); surfaced in
-    /// `/health` and the Prometheus labels
-    /// (`DEEPINFER_SERVER_WORLD_SIZE` / `DEEPINFER_SERVER_WORLD_RANK`).
+    /// Multi-process topology tags (informational until the symmetric-EP serving plane lands — see `docs/NEXT-UPGRADES.md`); surfaced in `/health` and the Prometheus labels (`DEEPINFER_SERVER_WORLD_SIZE` / `DEEPINFER_SERVER_WORLD_RANK`).
     pub world_size: Option<usize>,
     /// This process's rank within [`ServerConfig::world_size`].
     pub world_rank: Option<usize>,
-    /// P/D disaggregation role: `monolithic` (default), `prefill` or
-    /// `decode` (see `docs/PD.md`).
+    /// P/D disaggregation role: `monolithic` (default), `prefill` or `decode` (see `docs/PD.md`).
     pub pd_role: String,
-    /// Prefill role: the P/D listener address
-    /// (`tcp://host:port` / `unix:///path`).
+    /// Prefill role: the P/D listener address (`tcp://host:port` / `unix:///path`).
     pub pd_listen: Option<String>,
     /// Decode role: the prefill peer address to connect.
     pub pd_peer: Option<String>,
-    /// Decode role: the comma-separated prefill **fleet** (multiple
-    /// peers; routed least-loaded-first with re-route on failure).
-    /// Takes precedence over `pd_peer` when set.
+    /// Decode role: the comma-separated prefill **fleet** (multiple peers; routed least-loaded-first with re-route on failure). Takes precedence over `pd_peer` when set.
     pub pd_peers: Option<String>,
-    /// Decode role: maximum prompts parked on the remote link
-    /// (admission cap on top of the prefill side's own).
+    /// Decode role: maximum prompts parked on the remote link (admission cap on top of the prefill side's own).
     pub pd_max_inflight: usize,
-    /// Maximum prompt tokens per request (token-budget admission
-    /// control): requests whose prompt encodes longer are rejected
-    /// with a `400` before they reach the scheduler.
+    /// Maximum prompt tokens per request (token-budget admission control): requests whose prompt encodes longer are rejected with a `400` before they reach the scheduler.
     pub max_prompt_tokens: usize,
-    /// Tessera sidecar proxy configuration; `None` serves the native
-    /// model only (see [`TesseraConfig`]).
+    /// Tessera sidecar proxy configuration; `None` serves the native model only (see [`TesseraConfig`]).
     pub tessera: Option<TesseraConfig>,
-    /// NInfer sidecar proxy configuration; `None` disables the route
-    /// (see [`NinferConfig`]).
+    /// NInfer sidecar proxy configuration; `None` disables the route (see [`NinferConfig`]).
     pub ninfer: Option<NinferConfig>,
-    /// Remote OpenAI-compatible endpoint attach; `None` disables the
-    /// route (see [`CompatConfig`]).
+    /// Remote OpenAI-compatible endpoint attach; `None` disables the route (see [`CompatConfig`]).
     pub compat: Option<CompatConfig>,
-    /// The managed `strata launch` sidecar configuration (`None`
-    /// serves no Strata lane).
+    /// The managed `strata launch` sidecar configuration (`None` serves no Strata lane).
     pub strata: Option<StrataConfig>,
 }
 
@@ -617,9 +453,7 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// Parses a config from a `deepinfer-server.json` document. Missing
-    /// fields keep the defaults; unknown fields are an error (typo
-    /// protection for production configs).
+    /// Parses a config from a `deepinfer-server.json` document. Missing fields keep the defaults; unknown fields are an error (typo protection for production configs).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] on malformed JSON or unknown keys.
@@ -632,57 +466,43 @@ impl ServerConfig {
             match key.as_str() {
                 "host" => cfg.host = str_val(val, "host")?.to_string(),
                 "port" => cfg.port = u16::try_from(u64_val(val, "port")?).map_err(bad)?,
-                "keepalive_idle_secs" => {
-                    cfg.keepalive_idle_secs = u64_val(val, "keepalive_idle_secs")?
-                }
-                "write_timeout_secs" => {
-                    cfg.write_timeout_secs = u64_val(val, "write_timeout_secs")?
-                }
+                "keepalive_idle_secs" => cfg.keepalive_idle_secs = u64_val(val, "keepalive_idle_secs")?,
+                "write_timeout_secs" => cfg.write_timeout_secs = u64_val(val, "write_timeout_secs")?,
                 "max_connections" => {
-                    cfg.max_connections =
-                        usize::try_from(u64_val(val, "max_connections")?).map_err(bad)?
+                    cfg.max_connections = usize::try_from(u64_val(val, "max_connections")?).map_err(bad)?
                 }
                 "max_body_bytes" => {
-                    cfg.max_body_bytes =
-                        usize::try_from(u64_val(val, "max_body_bytes")?).map_err(bad)?
+                    cfg.max_body_bytes = usize::try_from(u64_val(val, "max_body_bytes")?).map_err(bad)?
                 }
-                "request_timeout_secs" => {
-                    cfg.request_timeout_secs = u64_val(val, "request_timeout_secs")?
-                }
+                "request_timeout_secs" => cfg.request_timeout_secs = u64_val(val, "request_timeout_secs")?,
                 "max_tokens_cap" => {
-                    cfg.max_tokens_cap =
-                        usize::try_from(u64_val(val, "max_tokens_cap")?).map_err(bad)?
+                    cfg.max_tokens_cap = usize::try_from(u64_val(val, "max_tokens_cap")?).map_err(bad)?
                 }
                 "api_key" => cfg.api_key = Some(str_val(val, "api_key")?.to_string()),
                 "model_name" => cfg.model_name = str_val(val, "model_name")?.to_string(),
                 "allow_origin" => cfg.allow_origin = str_val(val, "allow_origin")?.to_string(),
                 "spec_draft_len" => {
-                    cfg.spec_draft_len =
-                        usize::try_from(u64_val(val, "spec_draft_len")?).map_err(bad)?
+                    cfg.spec_draft_len = usize::try_from(u64_val(val, "spec_draft_len")?).map_err(bad)?
                 }
                 "spec_adaptive" => cfg.spec_adaptive = bool_val(val, "spec_adaptive")?,
                 "ebm_rerank" => cfg.ebm_rerank = bool_val(val, "ebm_rerank")?,
                 "spec_drafter" => {
                     let raw = str_val(val, "spec_drafter")?;
-                    cfg.spec_drafter = SpecDrafterChoice::parse(raw).ok_or_else(|| {
-                        Error::invalid("spec_drafter must be \"chain\" or \"block\"")
-                    })?
+                    cfg.spec_drafter = SpecDrafterChoice::parse(raw)
+                        .ok_or_else(|| Error::invalid("spec_drafter must be \"chain\" or \"block\""))?
                 }
                 "prefix_cache_tokens" => {
-                    cfg.prefix_cache_tokens =
-                        usize::try_from(u64_val(val, "prefix_cache_tokens")?).map_err(bad)?
+                    cfg.prefix_cache_tokens = usize::try_from(u64_val(val, "prefix_cache_tokens")?).map_err(bad)?
                 }
                 "max_prompt_tokens" => {
-                    cfg.max_prompt_tokens =
-                        usize::try_from(u64_val(val, "max_prompt_tokens")?).map_err(bad)?
+                    cfg.max_prompt_tokens = usize::try_from(u64_val(val, "max_prompt_tokens")?).map_err(bad)?
                 }
                 "pd_role" => cfg.pd_role = str_val(val, "pd_role")?.to_string(),
                 "pd_listen" => cfg.pd_listen = Some(str_val(val, "pd_listen")?.to_string()),
                 "pd_peer" => cfg.pd_peer = Some(str_val(val, "pd_peer")?.to_string()),
                 "pd_peers" => cfg.pd_peers = Some(str_val(val, "pd_peers")?.to_string()),
                 "pd_max_inflight" => {
-                    cfg.pd_max_inflight =
-                        usize::try_from(u64_val(val, "pd_max_inflight")?).map_err(bad)?
+                    cfg.pd_max_inflight = usize::try_from(u64_val(val, "pd_max_inflight")?).map_err(bad)?
                 }
                 "tessera" => cfg.tessera = Some(TesseraConfig::from_json(val)?),
                 "ninfer" => cfg.ninfer = Some(NinferConfig::from_json(val)?),
@@ -696,32 +516,21 @@ impl ServerConfig {
                         match sk.as_str() {
                             "max_running_requests" => {
                                 cfg.scheduler.max_running_requests =
-                                    usize::try_from(u64_val(sv, "scheduler.max_running_requests")?)
-                                        .map_err(bad)?
+                                    usize::try_from(u64_val(sv, "scheduler.max_running_requests")?).map_err(bad)?
                             }
                             "max_batch_tokens" => {
                                 cfg.scheduler.max_batch_tokens =
-                                    usize::try_from(u64_val(sv, "scheduler.max_batch_tokens")?)
-                                        .map_err(bad)?
+                                    usize::try_from(u64_val(sv, "scheduler.max_batch_tokens")?).map_err(bad)?
                             }
                             "chunked_prefill_size" => {
                                 cfg.scheduler.chunked_prefill_size =
-                                    usize::try_from(u64_val(sv, "scheduler.chunked_prefill_size")?)
-                                        .map_err(bad)?
+                                    usize::try_from(u64_val(sv, "scheduler.chunked_prefill_size")?).map_err(bad)?
                             }
-                            other => {
-                                return Err(Error::invalid(format!(
-                                    "unknown scheduler key {other:?}"
-                                )))
-                            }
+                            other => return Err(Error::invalid(format!("unknown scheduler key {other:?}"))),
                         }
                     }
                 }
-                other => {
-                    return Err(Error::invalid(format!(
-                        "unknown server config key {other:?}"
-                    )))
-                }
+                other => return Err(Error::invalid(format!("unknown server config key {other:?}"))),
             }
         }
         cfg.validate()?;
@@ -733,17 +542,12 @@ impl ServerConfig {
     /// # Errors
     /// IO / JSON / validation errors.
     pub fn from_file(path: &std::path::Path) -> Result<ServerConfig> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| Error::Io(format!("cannot read {}: {e}", path.display())))?;
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error::Io(format!("cannot read {}: {e}", path.display())))?;
         ServerConfig::from_json(&Json::parse(&text)?)
     }
 
-    /// Applies `DEEPINFER_SERVER_*` environment overrides on top of
-    /// `self`: `HOST`, `PORT`, `API_KEY`, `MODEL_NAME`, `MAX_TOKENS_CAP`,
-    /// `REQUEST_TIMEOUT_SECS`, `MAX_CONNECTIONS`, `MAX_BODY_BYTES`,
-    /// `SCHED_MAX_RUNNING_REQUESTS`, `SCHED_MAX_BATCH_TOKENS`,
-    /// `SCHED_CHUNKED_PREFILL_SIZE`, `SPEC_DRAFT_LEN` (0 disables
-    /// speculative serving).
+    /// Applies `DEEPINFER_SERVER_*` environment overrides on top of `self`: `HOST`, `PORT`, `API_KEY`, `MODEL_NAME`, `MAX_TOKENS_CAP`, `REQUEST_TIMEOUT_SECS`, `MAX_CONNECTIONS`, `MAX_BODY_BYTES`, `SCHED_MAX_RUNNING_REQUESTS`, `SCHED_MAX_BATCH_TOKENS`, `SCHED_CHUNKED_PREFILL_SIZE`, `SPEC_DRAFT_LEN` (0 disables speculative serving).
     pub fn apply_env(mut self) -> ServerConfig {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         if let Some(v) = get("DEEPINFER_SERVER_HOST") {
@@ -1001,80 +805,28 @@ impl ServerConfig {
     /// # Errors
     /// [`Error::InvalidArgument`] listing the first violated bound.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.host.is_empty(),
-            InvalidArgument,
-            "host must not be empty"
-        );
-        ensure!(
-            self.keepalive_idle_secs >= 1,
-            InvalidArgument,
-            "keepalive_idle_secs must be >= 1"
-        );
-        ensure!(
-            self.write_timeout_secs >= 1,
-            InvalidArgument,
-            "write_timeout_secs must be >= 1"
-        );
-        ensure!(
-            self.max_connections >= 1,
-            InvalidArgument,
-            "max_connections must be >= 1"
-        );
-        ensure!(
-            self.max_body_bytes >= 1024,
-            InvalidArgument,
-            "max_body_bytes must be >= 1024"
-        );
-        ensure!(
-            self.request_timeout_secs >= 1,
-            InvalidArgument,
-            "request_timeout_secs must be >= 1"
-        );
-        ensure!(
-            self.max_tokens_cap >= 1,
-            InvalidArgument,
-            "max_tokens_cap must be >= 1"
-        );
-        ensure!(
-            self.max_prompt_tokens >= 1,
-            InvalidArgument,
-            "max_prompt_tokens must be >= 1"
-        );
+        ensure!(!self.host.is_empty(), InvalidArgument, "host must not be empty");
+        ensure!(self.keepalive_idle_secs >= 1, InvalidArgument, "keepalive_idle_secs must be >= 1");
+        ensure!(self.write_timeout_secs >= 1, InvalidArgument, "write_timeout_secs must be >= 1");
+        ensure!(self.max_connections >= 1, InvalidArgument, "max_connections must be >= 1");
+        ensure!(self.max_body_bytes >= 1024, InvalidArgument, "max_body_bytes must be >= 1024");
+        ensure!(self.request_timeout_secs >= 1, InvalidArgument, "request_timeout_secs must be >= 1");
+        ensure!(self.max_tokens_cap >= 1, InvalidArgument, "max_tokens_cap must be >= 1");
+        ensure!(self.max_prompt_tokens >= 1, InvalidArgument, "max_prompt_tokens must be >= 1");
         ensure!(
             self.prefix_cache_tokens <= 1 << 26,
             InvalidArgument,
             "prefix_cache_tokens must be <= 67108864 (64M tokens)"
         );
-        ensure!(
-            !self.model_name.is_empty(),
-            InvalidArgument,
-            "model_name must not be empty"
-        );
+        ensure!(!self.model_name.is_empty(), InvalidArgument, "model_name must not be empty");
         self.scheduler.validate()?;
         if let Some(key) = &self.api_key {
-            ensure!(
-                key.len() >= 8,
-                InvalidArgument,
-                "api_key must be at least 8 characters"
-            );
+            ensure!(key.len() >= 8, InvalidArgument, "api_key must be at least 8 characters");
         }
         if let Some(tessera) = &self.tessera {
-            ensure!(
-                !tessera.model.is_empty(),
-                InvalidArgument,
-                "tessera config needs a model"
-            );
-            ensure!(
-                !tessera.binary.is_empty(),
-                InvalidArgument,
-                "tessera config needs a binary"
-            );
-            ensure!(
-                tessera.ready_timeout_secs >= 1,
-                InvalidArgument,
-                "tessera.ready_timeout_secs must be >= 1"
-            );
+            ensure!(!tessera.model.is_empty(), InvalidArgument, "tessera config needs a model");
+            ensure!(!tessera.binary.is_empty(), InvalidArgument, "tessera config needs a binary");
+            ensure!(tessera.ready_timeout_secs >= 1, InvalidArgument, "tessera.ready_timeout_secs must be >= 1");
         }
         if let Some(strata) = &self.strata {
             strata.validate()?;
@@ -1095,18 +847,15 @@ impl ServerConfig {
 }
 
 fn str_val<'a>(v: &'a Json, name: &str) -> Result<&'a str> {
-    v.as_str()
-        .ok_or_else(|| Error::invalid(format!("{name} must be a string")))
+    v.as_str().ok_or_else(|| Error::invalid(format!("{name} must be a string")))
 }
 
 fn bool_val(v: &Json, name: &str) -> Result<bool> {
-    v.as_bool()
-        .ok_or_else(|| Error::invalid(format!("{name} must be a boolean")))
+    v.as_bool().ok_or_else(|| Error::invalid(format!("{name} must be a boolean")))
 }
 
 fn u64_val(v: &Json, name: &str) -> Result<u64> {
-    v.as_u64()
-        .ok_or_else(|| Error::invalid(format!("{name} must be a non-negative integer")))
+    v.as_u64().ok_or_else(|| Error::invalid(format!("{name} must be a non-negative integer")))
 }
 
 fn bad(e: std::num::TryFromIntError) -> Error {
@@ -1125,7 +874,8 @@ mod tests {
     #[test]
     fn json_round_trip_and_unknown_keys() {
         let cfg = ServerConfig::from_json(
-            &Json::parse(r#"{"port": 9200, "api_key": "sekret-key", "scheduler": {"max_running_requests": 8}}"#).unwrap(),
+            &Json::parse(r#"{"port": 9200, "api_key": "sekret-key", "scheduler": {"max_running_requests": 8}}"#)
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(cfg.port, 9200);
@@ -1139,11 +889,7 @@ mod tests {
 
     #[test]
     fn bind_addr_formats() {
-        let cfg = ServerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 8088,
-            ..ServerConfig::default()
-        };
+        let cfg = ServerConfig { host: "127.0.0.1".to_string(), port: 8088, ..ServerConfig::default() };
         assert_eq!(cfg.bind_addr(), "127.0.0.1:8088");
     }
     #[test]

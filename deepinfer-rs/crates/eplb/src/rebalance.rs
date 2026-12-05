@@ -1,5 +1,4 @@
-//! EPLB redundant-expert selection and expert placement
-//! (upstream: `deepseek-ai/EPLB`, `eplb/rebalance.py`).
+//! EPLB redundant-expert selection and expert placement (upstream: `deepseek-ai/EPLB`, `eplb/rebalance.py`).
 //!
 //! Two placement policies, selected exactly like upstream `rebalance_experts`:
 //!
@@ -16,32 +15,24 @@
 //!   (load desc, logical asc, instance ordinal asc) and LPT-scheduled onto
 //!   all `num_gpus` GPUs (least-loaded GPU wins, ties to the lower gpu id).
 //!
-//! The produced `phy2log` is GPU-major (GPU 0's instances in assignment
-//! order, then GPU 1's, ...), so co-located experts stay contiguous.
+//! The produced `phy2log` is GPU-major (GPU 0's instances in assignment order, then GPU 1's, ...), so co-located experts stay contiguous.
 
 use crate::EplbConfig;
 use deepinfer_core::{ensure, Result};
 
-/// The logical ↔ physical expert maps produced by [`rebalance_experts`]
-/// (upstream EPLB returns the equivalent `physical_to_logical_map` /
-/// `logical_count_by_physical_expert` pair).
+/// The logical ↔ physical expert maps produced by [`rebalance_experts`] (upstream EPLB returns the equivalent `physical_to_logical_map` / `logical_count_by_physical_expert` pair).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EplbMaps {
-    /// Logical expert id of every physical expert, GPU-major
-    /// (each GPU's instances contiguous, in assignment order). Length
-    /// `num_physical`.
+    /// Logical expert id of every physical expert, GPU-major (each GPU's instances contiguous, in assignment order). Length `num_physical`.
     pub phy2log: Vec<u32>,
-    /// Ascending list of physical expert ids hosting each logical expert.
-    /// Length `num_logical`.
+    /// Ascending list of physical expert ids hosting each logical expert. Length `num_logical`.
     pub log2phy: Vec<Vec<u32>>,
-    /// Number of physical copies of each logical expert (= the output of
-    /// [`get_redundant_experts`]). Length `num_logical`.
+    /// Number of physical copies of each logical expert (= the output of [`get_redundant_experts`]). Length `num_logical`.
     pub logcnt: Vec<u32>,
 }
 
 impl EplbMaps {
-    /// Structural consistency check: the maps agree in both directions and
-    /// the copy counts match. Concretely, for a valid `cfg`:
+    /// Structural consistency check: the maps agree in both directions and the copy counts match. Concretely, for a valid `cfg`:
     ///
     /// * `phy2log.len() == cfg.num_physical()`, `log2phy.len() ==
     ///   logcnt.len() == cfg.num_logical`;
@@ -50,18 +41,14 @@ impl EplbMaps {
     ///   with `phy2log[p] == e` (round-trip);
     /// * `logcnt[e] == log2phy[e].len()` (counts match).
     ///
-    /// This is deliberately a *structural* check — it does not assert
-    /// rebalancing-quality properties (every logical expert placed at least
-    /// once, load balance); those are properties of [`rebalance_experts`]
-    /// covered by its tests. Returns `false` for invalid configs.
+    /// This is deliberately a *structural* check — it does not assert rebalancing-quality properties (every logical expert placed at least once, load balance); those are properties of [`rebalance_experts`] covered by its tests. Returns `false` for invalid configs.
     pub fn is_consistent(&self, cfg: &EplbConfig) -> bool {
         if cfg.validate().is_err() {
             return false;
         }
         let n_log = cfg.num_logical;
         let n_phy = cfg.num_physical();
-        if self.phy2log.len() != n_phy || self.log2phy.len() != n_log || self.logcnt.len() != n_log
-        {
+        if self.phy2log.len() != n_phy || self.log2phy.len() != n_log || self.logcnt.len() != n_log {
             return false;
         }
         // Expected per-logical physical id lists, ascending by construction.
@@ -88,14 +75,9 @@ impl EplbMaps {
 
 /// Greedy redundant-expert selection (upstream `get_redundant_experts`).
 ///
-/// Starts with one copy per logical expert and, `num_replicas` times, adds a
-/// copy to the expert `e` maximizing `weight[e] / copies[e]` (ties to the
-/// lower expert id). Returns the per-logical copy counts, so
-/// `copies[e] >= 1` and `sum(copies) == weight.len() + num_replicas`.
+/// Starts with one copy per logical expert and, `num_replicas` times, adds a copy to the expert `e` maximizing `weight[e] / copies[e]` (ties to the lower expert id). Returns the per-logical copy counts, so `copies[e] >= 1` and `sum(copies) == weight.len() + num_replicas`.
 ///
-/// Deterministic and total for any input (a `NaN` weight is treated as
-/// minimal, so it never wins a selection unless every weight is `NaN`, in
-/// which case expert 0 is cloned). An empty `weight` yields an empty result.
+/// Deterministic and total for any input (a `NaN` weight is treated as minimal, so it never wins a selection unless every weight is `NaN`, in which case expert 0 is cloned). An empty `weight` yields an empty result.
 pub fn get_redundant_experts(weight: &[f64], num_replicas: usize) -> Vec<u32> {
     let n = weight.len();
     let mut copies = vec![1u32; n];
@@ -107,11 +89,7 @@ pub fn get_redundant_experts(weight: &[f64], num_replicas: usize) -> Vec<u32> {
         let mut best_ratio = f64::NEG_INFINITY;
         for e in 0..n {
             let ratio = weight[e] / copies[e] as f64;
-            let ratio = if ratio.is_nan() {
-                f64::NEG_INFINITY
-            } else {
-                ratio
-            };
+            let ratio = if ratio.is_nan() { f64::NEG_INFINITY } else { ratio };
             if ratio > best_ratio {
                 best = e;
                 best_ratio = ratio;
@@ -122,8 +100,7 @@ pub fn get_redundant_experts(weight: &[f64], num_replicas: usize) -> Vec<u32> {
     copies
 }
 
-/// One physical expert instance: a copy of logical expert `logical`
-/// carrying `weight[logical] / copies[logical]` of its load.
+/// One physical expert instance: a copy of logical expert `logical` carrying `weight[logical] / copies[logical]` of its load.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Instance {
     /// Logical expert id.
@@ -132,8 +109,7 @@ pub(crate) struct Instance {
     pub(crate) load: f64,
 }
 
-/// Expands logical weights + copy counts into the physical instance list,
-/// ordered by (logical id asc, instance ordinal asc).
+/// Expands logical weights + copy counts into the physical instance list, ordered by (logical id asc, instance ordinal asc).
 pub(crate) fn build_instances(weight: &[f64], copies: &[u32]) -> Vec<Instance> {
     let total: usize = copies.iter().map(|&c| c as usize).sum();
     let mut out = Vec::with_capacity(total);
@@ -146,8 +122,7 @@ pub(crate) fn build_instances(weight: &[f64], copies: &[u32]) -> Vec<Instance> {
     out
 }
 
-/// Sorts `idx` by (load desc, logical asc, original index asc) — the total
-/// LPT feed order shared by both policies.
+/// Sorts `idx` by (load desc, logical asc, original index asc) — the total LPT feed order shared by both policies.
 fn sort_by_load_desc(idx: &[usize], instances: &[Instance]) -> Vec<usize> {
     let mut v = idx.to_vec();
     v.sort_by(|&a, &b| {
@@ -160,11 +135,7 @@ fn sort_by_load_desc(idx: &[usize], instances: &[Instance]) -> Vec<usize> {
     v
 }
 
-/// LPT list-scheduling of `loads` (in feed order) onto `num_bins` bins:
-/// each load goes to the least-loaded bin, ties to the lower bin id.
-/// Returns, per bin, the *positions* into `loads` that were assigned, in
-/// assignment order. When `capacity` is set, a bin never receives more than
-/// `capacity` items (full bins are skipped).
+/// LPT list-scheduling of `loads` (in feed order) onto `num_bins` bins: each load goes to the least-loaded bin, ties to the lower bin id. Returns, per bin, the *positions* into `loads` that were assigned, in assignment order. When `capacity` is set, a bin never receives more than `capacity` items (full bins are skipped).
 fn lpt_schedule(loads: &[f64], num_bins: usize, capacity: usize) -> Vec<Vec<usize>> {
     let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_bins];
     let mut bin_load = vec![0.0f64; num_bins];
@@ -245,9 +216,7 @@ fn place_hierarchical(weight: &[f64], instances: &[Instance], cfg: &EplbConfig) 
     out
 }
 
-/// Full placement: per GPU (global id, node-major), the assigned instance
-/// indices in assignment order. Exposed `pub(crate)` for in-crate tests of
-/// the load-balance guarantees.
+/// Full placement: per GPU (global id, node-major), the assigned instance indices in assignment order. Exposed `pub(crate)` for in-crate tests of the load-balance guarantees.
 pub(crate) fn place(weight: &[f64], instances: &[Instance], cfg: &EplbConfig) -> Vec<Vec<usize>> {
     if cfg.is_hierarchical() {
         place_hierarchical(weight, instances, cfg)
@@ -256,13 +225,9 @@ pub(crate) fn place(weight: &[f64], instances: &[Instance], cfg: &EplbConfig) ->
     }
 }
 
-/// Full EPLB rebalance: greedy redundant experts + policy-selected placement
-/// (upstream `rebalance_experts`). Deterministic: identical inputs yield
-/// bit-identical [`EplbMaps`].
+/// Full EPLB rebalance: greedy redundant experts + policy-selected placement (upstream `rebalance_experts`). Deterministic: identical inputs yield bit-identical [`EplbMaps`].
 ///
-/// The returned `phy2log` is GPU-major as documented on [`EplbMaps`];
-/// `log2phy[e]` is the ascending list of physical ids hosting logical `e`;
-/// `logcnt` is the copy count vector from [`get_redundant_experts`].
+/// The returned `phy2log` is GPU-major as documented on [`EplbMaps`]; `log2phy[e]` is the ascending list of physical ids hosting logical `e`; `logcnt` is the copy count vector from [`get_redundant_experts`].
 ///
 /// # Errors
 ///
@@ -271,10 +236,7 @@ pub(crate) fn place(weight: &[f64], instances: &[Instance], cfg: &EplbConfig) ->
 /// * [`Error::DimensionMismatch`] if `weight.len() != cfg.num_logical`;
 /// * [`Error::Numerical`] if any weight is non-finite.
 ///
-/// [`Error::DimensionMismatch`]: deepinfer_core::Error::DimensionMismatch
-/// [`Error::InvalidArgument`]: deepinfer_core::Error::InvalidArgument
-/// [`Error::CapacityExceeded`]: deepinfer_core::Error::CapacityExceeded
-/// [`Error::Numerical`]: deepinfer_core::Error::Numerical
+/// [`Error::DimensionMismatch`]: deepinfer_core::Error::DimensionMismatch [`Error::InvalidArgument`]: deepinfer_core::Error::InvalidArgument [`Error::CapacityExceeded`]: deepinfer_core::Error::CapacityExceeded [`Error::Numerical`]: deepinfer_core::Error::Numerical
 pub fn rebalance_experts(weight: &[f64], cfg: &EplbConfig) -> Result<EplbMaps> {
     cfg.validate()?;
     ensure!(
@@ -284,11 +246,7 @@ pub fn rebalance_experts(weight: &[f64], cfg: &EplbConfig) -> Result<EplbMaps> {
         weight.len(),
         cfg.num_logical
     );
-    ensure!(
-        weight.iter().all(|w| w.is_finite()),
-        Numerical,
-        "rebalance_experts: weight contains non-finite values"
-    );
+    ensure!(weight.iter().all(|w| w.is_finite()), Numerical, "rebalance_experts: weight contains non-finite values");
     let copies = get_redundant_experts(weight, cfg.num_replicas);
     let instances = build_instances(weight, &copies);
     let per_gpu = place(weight, &instances, cfg);
@@ -304,11 +262,7 @@ pub fn rebalance_experts(weight: &[f64], cfg: &EplbConfig) -> Result<EplbMaps> {
     for (p, &e) in phy2log.iter().enumerate() {
         log2phy[e as usize].push(p as u32);
     }
-    Ok(EplbMaps {
-        phy2log,
-        log2phy,
-        logcnt: copies,
-    })
+    Ok(EplbMaps { phy2log, log2phy, logcnt: copies })
 }
 
 #[cfg(test)]
@@ -317,13 +271,7 @@ mod tests {
     use deepinfer_core::prop::prop;
     use deepinfer_core::rng::Philox;
 
-    fn cfg(
-        logical: usize,
-        replicas: usize,
-        groups: usize,
-        nodes: usize,
-        gpus: usize,
-    ) -> EplbConfig {
+    fn cfg(logical: usize, replicas: usize, groups: usize, nodes: usize, gpus: usize) -> EplbConfig {
         EplbConfig {
             num_logical: logical,
             num_replicas: replicas,
@@ -380,10 +328,7 @@ mod tests {
             assert_eq!(copies.len(), n);
             let total: usize = copies.iter().map(|&c| c as usize).sum();
             assert_eq!(total, n + replicas, "copy count must be exact");
-            assert!(
-                copies.iter().all(|&c| c >= 1),
-                "every expert keeps >= 1 copy"
-            );
+            assert!(copies.iter().all(|&c| c >= 1), "every expert keeps >= 1 copy");
             let ratio = |e: usize| weight[e] / copies[e] as f64;
             let max_ratio = (0..n).map(ratio).fold(f64::NEG_INFINITY, f64::max);
             // Experts that were actually cloned (greedy picks) must end
@@ -391,14 +336,8 @@ mod tests {
             let picked: Vec<usize> = (0..n).filter(|&e| copies[e] > 1).collect();
             if replicas > 0 {
                 assert!(!picked.is_empty(), "replicas must be placed somewhere");
-                let min_picked = picked
-                    .iter()
-                    .map(|&e| ratio(e))
-                    .fold(f64::INFINITY, f64::min);
-                assert!(
-                    max_ratio <= 2.0 * min_picked + 1e-9,
-                    "max ratio {max_ratio} vs 2*min picked {min_picked}"
-                );
+                let min_picked = picked.iter().map(|&e| ratio(e)).fold(f64::INFINITY, f64::min);
+                assert!(max_ratio <= 2.0 * min_picked + 1e-9, "max ratio {max_ratio} vs 2*min picked {min_picked}");
             }
             Ok(())
         });
@@ -413,9 +352,7 @@ mod tests {
             let replicas = rng.uniform_usize(0, 3 * n);
             let weight = vec![1.0f64; n];
             let copies = get_redundant_experts(&weight, replicas);
-            let (lo, hi) = copies
-                .iter()
-                .fold((u32::MAX, 0u32), |(lo, hi), &c| (lo.min(c), hi.max(c)));
+            let (lo, hi) = copies.iter().fold((u32::MAX, 0u32), |(lo, hi), &c| (lo.min(c), hi.max(c)));
             assert!(hi - lo <= 1, "copies spread {copies:?} exceeds 1");
             Ok(())
         });
@@ -489,10 +426,7 @@ mod tests {
         let per_gpu = place(&weight, &instances, &c);
         assert_eq!(per_gpu.len(), 2);
         for node in 0..2 {
-            let mut groups: Vec<usize> = per_gpu[node]
-                .iter()
-                .map(|&i| instances[i].logical / (8 / 4))
-                .collect();
+            let mut groups: Vec<usize> = per_gpu[node].iter().map(|&i| instances[i].logical / (8 / 4)).collect();
             groups.sort_unstable();
             groups.dedup();
             assert_eq!(groups.len(), 2, "node {node} must host 2 groups");
@@ -557,16 +491,10 @@ mod tests {
             let instances = build_instances(&weight, &copies);
             let per_gpu = place(&weight, &instances, &c);
             assert_eq!(per_gpu.len(), c.num_gpus);
-            let loads: Vec<f64> = per_gpu
-                .iter()
-                .map(|g| g.iter().map(|&i| instances[i].load).sum::<f64>())
-                .collect();
+            let loads: Vec<f64> = per_gpu.iter().map(|g| g.iter().map(|&i| instances[i].load).sum::<f64>()).collect();
             let total: f64 = loads.iter().sum();
             let mean = total / c.num_gpus as f64;
-            let max_inst = instances
-                .iter()
-                .map(|x| x.load)
-                .fold(f64::NEG_INFINITY, f64::max);
+            let max_inst = instances.iter().map(|x| x.load).fold(f64::NEG_INFINITY, f64::max);
             let max_load = loads.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             assert!(
                 max_load <= mean + max_inst + 1e-9,
@@ -676,32 +604,14 @@ mod tests {
     }
 }
 
-/// The expert-parallel **dispatch tables** derived from an EPLB placement:
-/// the device-resident `rank_map` / `slot_map` pair the symmetric-heap EP
-/// dispatch consumes (see `deepinfer-kernels::peer_ll`).
+/// The expert-parallel **dispatch tables** derived from an EPLB placement: the device-resident `rank_map` / `slot_map` pair the symmetric-heap EP dispatch consumes (see `deepinfer-kernels::peer_ll`).
 ///
-/// Physical expert `p` lives on GPU `p / per_rank` with local slot
-/// `p % per_rank` (the `phy2log` list is GPU-major). For every logical
-/// expert `e`, the FIRST physical replica is the canonical dispatch target
-/// (spreading across replicas is a policy knob upstream of this function);
-/// the hosting rank's slot map accepts `e`, every other rank's map rejects
-/// it (`-1`). With `num_replicas == 0` the result is exactly a permutation
-/// placement; with replicas it is a valid many-to-one routing.
+/// Physical expert `p` lives on GPU `p / per_rank` with local slot `p % per_rank` (the `phy2log` list is GPU-major). For every logical expert `e`, the FIRST physical replica is the canonical dispatch target (spreading across replicas is a policy knob upstream of this function); the hosting rank's slot map accepts `e`, every other rank's map rejects it (`-1`). With `num_replicas == 0` the result is exactly a permutation placement; with replicas it is a valid many-to-one routing.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::InvalidArgument`] when `phy2log.len()` is not
-/// a multiple of `world` (uneven physical slots per GPU) or a logical id
-/// is out of range.
-pub fn ep_routing(
-    phy2log: &[u32],
-    num_logical: usize,
-    world: usize,
-) -> Result<(Vec<i32>, Vec<Vec<i32>>)> {
-    ensure!(
-        world >= 1,
-        InvalidArgument,
-        "ep_routing: world must be >= 1, got {world}"
-    );
+/// [`deepinfer_core::Error::InvalidArgument`] when `phy2log.len()` is not a multiple of `world` (uneven physical slots per GPU) or a logical id is out of range.
+pub fn ep_routing(phy2log: &[u32], num_logical: usize, world: usize) -> Result<(Vec<i32>, Vec<Vec<i32>>)> {
+    ensure!(world >= 1, InvalidArgument, "ep_routing: world must be >= 1, got {world}");
     ensure!(
         phy2log.len() % world == 0,
         InvalidArgument,
@@ -728,11 +638,7 @@ pub fn ep_routing(
     }
     // Every logical expert must be placed at least once.
     for (e, &r) in rank_map.iter().enumerate() {
-        ensure!(
-            r >= 0,
-            InvalidArgument,
-            "ep_routing: logical expert {e} has no physical placement"
-        );
+        ensure!(r >= 0, InvalidArgument, "ep_routing: logical expert {e} has no physical placement");
     }
     Ok((rank_map, slot_maps))
 }
@@ -766,13 +672,7 @@ mod ep_routing_tests {
         // The tables derived from a real rebalance are a valid routing:
         // rank/slot within bounds, exactly one canonical target, and the
         // hosting slot maps cover every logical expert.
-        let c = EplbConfig {
-            num_logical: 32,
-            num_replicas: 8,
-            num_groups: 4,
-            num_nodes: 1,
-            num_gpus: 4,
-        };
+        let c = EplbConfig { num_logical: 32, num_replicas: 8, num_groups: 4, num_nodes: 1, num_gpus: 4 };
         let weight: Vec<f64> = (0..32).map(|e| 1.0 + (e % 7) as f64).collect();
         let maps = rebalance_experts(&weight, &c).unwrap();
         assert!(maps.is_consistent(&c));
@@ -784,10 +684,7 @@ mod ep_routing_tests {
             let slot = slot_maps[r][e] as usize;
             assert!(slot < c.num_physical() / c.num_gpus);
             // The canonical target's slot really hosts e.
-            assert_eq!(
-                maps.phy2log[r * (c.num_physical() / c.num_gpus) + slot] as usize,
-                e
-            );
+            assert_eq!(maps.phy2log[r * (c.num_physical() / c.num_gpus) + slot] as usize, e);
         }
     }
 

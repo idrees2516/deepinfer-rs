@@ -1,12 +1,6 @@
 //! NVTX range annotations — the vendor-tool interop lane of profiling.
 //!
-//! NVTX is the annotation API `nsys` / `Nsight Compute` / `nsight-systems`
-//! render in their timelines: while `deepinfer-prof` records the portable
-//! Chrome-trace lane, NVTX ranges mark the *same* phases in the vendor
-//! captures. Following the crate's zero-build-dependency contract,
-//! `libnvtx.so` is dlopen'd at runtime: when the library is absent (every
-//! GPU-less machine, and any image without the NVTX shim) every call is a
-//! no-op — the same graceful-degradation contract as the driver itself.
+//! NVTX is the annotation API `nsys` / `Nsight Compute` / `nsight-systems` render in their timelines: while `deepinfer-prof` records the portable Chrome-trace lane, NVTX ranges mark the *same* phases in the vendor captures. Following the crate's zero-build-dependency contract, `libnvtx.so` is dlopen'd at runtime: when the library is absent (every GPU-less machine, and any image without the NVTX shim) every call is a no-op — the same graceful-degradation contract as the driver itself.
 //!
 //! Only the two stable C entry points are used:
 //!
@@ -14,9 +8,7 @@
 //!   thread's* range stack;
 //! * `nvtxRangePop()` — pop the innermost range.
 //!
-//! (The NVTX3 "domain" API is deliberately not used: it needs an
-//! `nvtxDomainCreateA` handle per module and buys nothing over the
-//! default domain for one engine's phases.)
+//! (The NVTX3 "domain" API is deliberately not used: it needs an `nvtxDomainCreateA` handle per module and buys nothing over the default domain for one engine's phases.)
 
 use std::sync::OnceLock;
 
@@ -25,8 +17,7 @@ use crate::dl::Lib;
 type FnRangePushA = unsafe extern "C" fn(*const std::ffi::c_char) -> i32;
 type FnRangePop = unsafe extern "C" fn() -> i32;
 
-/// The dlopen'd NVTX shim (`None` when the library is absent — the
-/// no-op mode).
+/// The dlopen'd NVTX shim (`None` when the library is absent — the no-op mode).
 pub struct Nvtx {
     range_push_a: FnRangePushA,
     range_pop: FnRangePop,
@@ -40,8 +31,7 @@ impl Nvtx {
     /// Loads `libnvtx.so` and resolves the two range entry points.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::Internal`] when the library is present
-    /// but the (stable, decade-old) symbols are missing.
+    /// [`deepinfer_core::Error::Internal`] when the library is present but the (stable, decade-old) symbols are missing.
     pub fn load() -> Result<Nvtx, String> {
         let lib = Lib::open(&["libnvtx.so.1", "libnvtx.so"]).map_err(|e| e.to_string())?;
         // SAFETY: symbol resolution returns plain function pointers that
@@ -49,12 +39,8 @@ impl Nvtx {
         // NVTX C API (see nvToolsExt.h).
         unsafe {
             Ok(Nvtx {
-                range_push_a: lib
-                    .sym::<FnRangePushA>("nvtxRangePushA")
-                    .map_err(|e| e.to_string())?,
-                range_pop: lib
-                    .sym::<FnRangePop>("nvtxRangePop")
-                    .map_err(|e| e.to_string())?,
+                range_push_a: lib.sym::<FnRangePushA>("nvtxRangePushA").map_err(|e| e.to_string())?,
+                range_pop: lib.sym::<FnRangePop>("nvtxRangePop").map_err(|e| e.to_string())?,
                 lib,
             })
         }
@@ -89,8 +75,7 @@ impl Nvtx {
     }
 }
 
-/// A named NVTX range guard — pushes on creation, pops on drop
-/// (a no-op pair when NVTX is absent).
+/// A named NVTX range guard — pushes on creation, pops on drop (a no-op pair when NVTX is absent).
 ///
 /// ```no_run
 /// let _range = deepinfer_gpu::nvtx::scope("decode_step");

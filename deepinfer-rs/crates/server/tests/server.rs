@@ -1,6 +1,4 @@
-//! End-to-end server tests: boot the real server on an ephemeral port
-//! with the tiny deterministic model and drive it over raw TCP — the
-//! same wire path production clients take.
+//! End-to-end server tests: boot the real server on an ephemeral port with the tiny deterministic model and drive it over raw TCP — the same wire path production clients take.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -24,33 +22,20 @@ impl TestServer {
         Self::start_with(|cfg| cfg)
     }
 
-    /// [`TestServer::start_with`] with a DFlash block drafter attached
-    /// to the tiny model (D1: `spec_drafter = block` exercises the
-    /// parallel drafting path).
+    /// [`TestServer::start_with`] with a DFlash block drafter attached to the tiny model (D1: `spec_drafter = block` exercises the parallel drafting path).
     fn start_block(mutate: impl FnOnce(ServerConfig) -> ServerConfig) -> TestServer {
         let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
-        let drafter_cfg = deepinfer_mtp::BlockDrafterConfig {
-            hidden: 64,
-            vocab: 256,
-            draft_layers: 2,
-            context_layers: 1,
-        };
+        let drafter_cfg =
+            deepinfer_mtp::BlockDrafterConfig { hidden: 64, vocab: 256, draft_layers: 2, context_layers: 1 };
         let mut rng = deepinfer_core::rng::Philox::new(0xDF1A5, 1);
         model.set_block_drafter(
-            deepinfer_mtp::BlockDrafter::from_config(
-                &drafter_cfg,
-                deepinfer_mtp::BlockKnobs::default(),
-                &mut rng,
-            )
-            .unwrap(),
+            deepinfer_mtp::BlockDrafter::from_config(&drafter_cfg, deepinfer_mtp::BlockKnobs::default(), &mut rng)
+                .unwrap(),
         );
         Self::start_with_model(model, mutate)
     }
 
-    fn start_with_model(
-        model: DeepSeekModel,
-        mutate: impl FnOnce(ServerConfig) -> ServerConfig,
-    ) -> TestServer {
+    fn start_with_model(model: DeepSeekModel, mutate: impl FnOnce(ServerConfig) -> ServerConfig) -> TestServer {
         let tok: Box<dyn Tokenizer> = Box::new(ByteTokenizer::new(0).unwrap());
         let eos = 0u32;
         let vocab_bytes = DeepSeekModel::vocab_bytes_from_tokenizer(tok.as_ref(), eos).unwrap();
@@ -76,10 +61,7 @@ impl TestServer {
         )
         .expect("server start");
         let port = server.local_addr().port();
-        TestServer {
-            server: Some(server),
-            port,
-        }
+        TestServer { server: Some(server), port }
     }
 
     fn start_with(mutate: impl FnOnce(ServerConfig) -> ServerConfig) -> TestServer {
@@ -111,12 +93,9 @@ fn roundtrip(stream: &mut TcpStream, raw: &str) -> String {
     read_response(stream)
 }
 
-/// Reads one HTTP response off the stream (headers + Content-Length body
-/// or chunked until the zero chunk).
+/// Reads one HTTP response off the stream (headers + Content-Length body or chunked until the zero chunk).
 fn read_response(stream: &mut TcpStream) -> String {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let mut buf: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
     // Headers.
@@ -130,9 +109,7 @@ fn read_response(stream: &mut TcpStream) -> String {
     }
     let head = String::from_utf8_lossy(&buf).into_owned();
     let (headers, mut body) = (head.clone(), Vec::new());
-    let chunked = headers
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked");
+    let chunked = headers.to_ascii_lowercase().contains("transfer-encoding: chunked");
     let content_length: Option<usize> = headers
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
@@ -154,11 +131,8 @@ fn read_response(stream: &mut TcpStream) -> String {
                     size_line.push(byte[0]);
                 }
             }
-            let size = usize::from_str_radix(
-                std::str::from_utf8(&size_line).expect("size ascii").trim(),
-                16,
-            )
-            .expect("chunk size");
+            let size = usize::from_str_radix(std::str::from_utf8(&size_line).expect("size ascii").trim(), 16)
+                .expect("chunk size");
             if size == 0 {
                 // trailing CRLF after the last chunk
                 let mut tail = [0u8; 2];
@@ -189,25 +163,15 @@ fn post_json(ts: &TestServer, path: &str, body: &str) -> (u16, String) {
 
 fn get(ts: &TestServer, path: &str) -> (u16, String) {
     let mut s = ts.connect();
-    let raw = format!(
-        "GET {} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
-        path
-    );
+    let raw = format!("GET {} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", path);
     let resp = roundtrip(&mut s, &raw);
     parse_status_and_body(&resp)
 }
 
 fn parse_status_and_body(resp: &str) -> (u16, String) {
-    let status: u16 = resp
-        .lines()
-        .next()
-        .and_then(|l| l.split(' ').nth(1))
-        .and_then(|c| c.parse().ok())
-        .expect("status line");
-    let body = resp
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
+    let status: u16 =
+        resp.lines().next().and_then(|l| l.split(' ').nth(1)).and_then(|c| c.parse().ok()).expect("status line");
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
 }
 
@@ -264,26 +228,15 @@ fn chat_completion_nonstream_roundtrip() {
     let (code2, resp2) = post_json(&ts, "/v1/chat/completions", body);
     assert_eq!(code2, 200);
     let strip_id = |r: &str| -> String {
-        let id = r
-            .split("\"id\":\"")
-            .nth(1)
-            .unwrap_or("")
-            .split('"')
-            .next()
-            .unwrap_or("");
+        let id = r.split("\"id\":\"").nth(1).unwrap_or("").split('"').next().unwrap_or("");
         // ids and timestamps differ by design; everything else must
         // not. Normalize the `created` epoch seconds too (two requests
         // may straddle a second boundary).
         let created = r.split("\"created\":").nth(1).unwrap_or("");
         let created: String = created.chars().take_while(|c| c.is_ascii_digit()).collect();
-        r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"")
-            .replace(&format!("\"created\":{created}"), "\"created\":0")
+        r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"").replace(&format!("\"created\":{created}"), "\"created\":0")
     };
-    assert_eq!(
-        strip_id(&resp),
-        strip_id(&resp2),
-        "greedy decode must be deterministic"
-    );
+    assert_eq!(strip_id(&resp), strip_id(&resp2), "greedy decode must be deterministic");
     ts.stop();
 }
 
@@ -312,10 +265,7 @@ fn chat_completion_matches_offline_generate() {
 
     // Offline: same model + same prompt through the template.
     let model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
-    let messages = vec![deepinfer_server::chat::ChatMessage {
-        role: "user".to_string(),
-        content: "AB".to_string(),
-    }];
+    let messages = vec![deepinfer_server::chat::ChatMessage { role: "user".to_string(), content: "AB".to_string() }];
     let prompt_text = deepinfer_server::chat::render_chat_template(&messages, true);
     let tok = ByteTokenizer::new(0).unwrap();
     let prompt = tok.encode(&prompt_text).unwrap();
@@ -325,11 +275,7 @@ fn chat_completion_matches_offline_generate() {
         &mut model,
         vec![deepinfer_runtime::GenerateRequest {
             prompt,
-            params: deepinfer_sampler::SamplingParams {
-                temperature: 0.0,
-                max_tokens: 6,
-                ..Default::default()
-            },
+            params: deepinfer_sampler::SamplingParams { temperature: 0.0, max_tokens: 6, ..Default::default() },
         }],
         0,
         &env,
@@ -357,24 +303,16 @@ fn engine_score_sequence_matches_the_model_nll() {
     let mut m = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 9).unwrap();
     let out = m.prefill(7, &prompt).unwrap();
     let mut want = NllEnergy.energy(&out, completion[0]).unwrap();
-    let rows = m
-        .verify_tokens(7, &completion[..completion.len() - 1])
-        .unwrap();
+    let rows = m.verify_tokens(7, &completion[..completion.len() - 1]).unwrap();
     for (j, &tok) in completion[1..].iter().enumerate() {
         want += NllEnergy.energy(&rows[j], tok).unwrap();
     }
 
     // The engine pass.
-    let engine =
-        CpuTokenEngine::new(DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 9).unwrap());
-    let handle = start(
-        engine,
-        0,
-        deepinfer_scheduler::SchedulerConfig::default(),
-        metrics::shared(),
-        ServeTuning::PLAIN,
-    )
-    .unwrap();
+    let engine = CpuTokenEngine::new(DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 9).unwrap());
+    let handle =
+        start(engine, 0, deepinfer_scheduler::SchedulerConfig::default(), metrics::shared(), ServeTuning::PLAIN)
+            .unwrap();
     let got = handle.score(&prompt, &completion).unwrap();
     assert!((got - want).abs() < 1e-9, "engine {got} vs model {want}");
     // Determinism: the same score twice.
@@ -390,10 +328,7 @@ fn ebm_rerank_moves_the_lowest_energy_choice_first() {
     // E3: `n = 2` with `ebm_rerank` — both choices carry `ebm_energy`,
     // and choice 0 has the minimum (the seeded per-choice streams make
     // the two completions differ).
-    let mut ts = TestServer::start_with(|cfg| ServerConfig {
-        ebm_rerank: true,
-        ..cfg
-    });
+    let mut ts = TestServer::start_with(|cfg| ServerConfig { ebm_rerank: true, ..cfg });
     let body = r#"{
         "messages": [{"role": "user", "content": "qq"}],
         "temperature": 1.5,
@@ -404,13 +339,9 @@ fn ebm_rerank_moves_the_lowest_energy_choice_first() {
     let (code, resp) = post_json(&ts, "/v1/chat/completions", body);
     assert_eq!(code, 200, "{resp}");
     let json = deepinfer_core::json::Json::parse(&resp).unwrap();
-    let choices = json
-        .get("choices")
-        .and_then(|c| c.as_arr())
-        .expect("choices");
+    let choices = json.get("choices").and_then(|c| c.as_arr()).expect("choices");
     assert_eq!(choices.len(), 2);
-    let energy =
-        |i: usize| -> Option<f64> { choices[i].get("ebm_energy").and_then(|e| e.as_f64()) };
+    let energy = |i: usize| -> Option<f64> { choices[i].get("ebm_energy").and_then(|e| e.as_f64()) };
     let (e0, e1) = (energy(0), energy(1));
     let (e0, e1) = (e0.expect("choice 0 energy"), e1.expect("choice 1 energy"));
     assert!(e0 <= e1, "choice 0 must be the argmin energy ({e0} > {e1})");
@@ -419,9 +350,7 @@ fn ebm_rerank_moves_the_lowest_energy_choice_first() {
     let raw = "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
     stream.write_all(raw.as_bytes()).unwrap();
     let mut text = String::new();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     let _ = stream.read_to_string(&mut text);
     assert!(text.contains("deepinfer_ebm_rerank_requests_total"));
     assert!(text.contains("deepinfer_ebm_rerank_choices_total"));
@@ -448,9 +377,7 @@ fn energy_telemetry_is_exposed_and_output_neutral() {
     let raw = "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
     stream.write_all(raw.as_bytes()).unwrap();
     let mut text = String::new();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     let _ = stream.read_to_string(&mut text);
     assert!(text.contains("deepinfer_energy_passes_total"));
     assert!(text.contains("deepinfer_energy_tokens_total"));
@@ -464,29 +391,16 @@ fn energy_telemetry_is_exposed_and_output_neutral() {
     // emitted tokens (accepted + bonus), so the ratio never exceeds 1
     // and drops below it as acceptance grows (the random test model
     // accepts near zero, pinning the boundary case of the bound).
-    let mut ts = TestServer::start_with(|cfg| ServerConfig {
-        spec_draft_len: 4,
-        ..cfg
-    });
+    let mut ts = TestServer::start_with(|cfg| ServerConfig { spec_draft_len: 4, ..cfg });
     let (code, resp) = post_json(&ts, "/v1/chat/completions", body);
     assert_eq!(code, 200, "{resp}");
     let mut stream = ts.connect();
     stream.write_all(raw.as_bytes()).unwrap();
     let mut text = String::new();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     let _ = stream.read_to_string(&mut text);
-    let line = text
-        .lines()
-        .find(|l| l.starts_with("deepinfer_energy_passes_per_token "))
-        .expect("gauge line");
-    let v: f64 = line
-        .rsplit(' ')
-        .next()
-        .unwrap()
-        .parse()
-        .expect("gauge value");
+    let line = text.lines().find(|l| l.starts_with("deepinfer_energy_passes_per_token ")).expect("gauge line");
+    let v: f64 = line.rsplit(' ').next().unwrap().parse().expect("gauge value");
     assert!(v <= 1.0, "a pass never covers more than it emits (got {v})");
     ts.stop();
 }
@@ -524,25 +438,12 @@ fn chat_completion_with_block_drafter_matches_offline_generate() {
 
     // Offline: same model + same prompt through the template.
     let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
-    let drafter_cfg = deepinfer_mtp::BlockDrafterConfig {
-        hidden: 64,
-        vocab: 256,
-        draft_layers: 2,
-        context_layers: 1,
-    };
+    let drafter_cfg = deepinfer_mtp::BlockDrafterConfig { hidden: 64, vocab: 256, draft_layers: 2, context_layers: 1 };
     let mut rng = deepinfer_core::rng::Philox::new(0xDF1A5, 1);
     model.set_block_drafter(
-        deepinfer_mtp::BlockDrafter::from_config(
-            &drafter_cfg,
-            deepinfer_mtp::BlockKnobs::default(),
-            &mut rng,
-        )
-        .unwrap(),
+        deepinfer_mtp::BlockDrafter::from_config(&drafter_cfg, deepinfer_mtp::BlockKnobs::default(), &mut rng).unwrap(),
     );
-    let messages = vec![deepinfer_server::chat::ChatMessage {
-        role: "user".to_string(),
-        content: "xy".to_string(),
-    }];
+    let messages = vec![deepinfer_server::chat::ChatMessage { role: "user".to_string(), content: "xy".to_string() }];
     let prompt_text = deepinfer_server::chat::render_chat_template(&messages, true);
     let tok = ByteTokenizer::new(0).unwrap();
     let prompt = tok.encode(&prompt_text).unwrap();
@@ -551,11 +452,7 @@ fn chat_completion_with_block_drafter_matches_offline_generate() {
         &mut model,
         vec![deepinfer_runtime::GenerateRequest {
             prompt,
-            params: deepinfer_sampler::SamplingParams {
-                temperature: 0.0,
-                max_tokens: 10,
-                ..Default::default()
-            },
+            params: deepinfer_sampler::SamplingParams { temperature: 0.0, max_tokens: 10, ..Default::default() },
         }],
         0,
         &env,
@@ -563,28 +460,17 @@ fn chat_completion_with_block_drafter_matches_offline_generate() {
     .unwrap();
     let expected_bytes: Vec<u8> = out[0].tokens.iter().map(|&t| t as u8).collect();
     let expected = String::from_utf8_lossy(&expected_bytes).into_owned();
-    assert_eq!(
-        spec_content, expected,
-        "block-drafter serving output must equal generate()"
-    );
+    assert_eq!(spec_content, expected, "block-drafter serving output must equal generate()");
 
     // The block telemetry is exposed on /metrics next to the MTP stats.
     let mut stream = ts.connect();
     let raw = "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
     stream.write_all(raw.as_bytes()).unwrap();
     let mut text = String::new();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     let _ = stream.read_to_string(&mut text);
-    assert!(
-        text.contains("deepinfer_spec_block_rounds_total"),
-        "block round series present"
-    );
-    assert!(
-        text.contains("deepinfer_spec_block_mean_acceptance"),
-        "block acceptance-length gauge present"
-    );
+    assert!(text.contains("deepinfer_spec_block_rounds_total"), "block round series present");
+    assert!(text.contains("deepinfer_spec_block_mean_acceptance"), "block acceptance-length gauge present");
     ts.stop();
 }
 
@@ -594,10 +480,7 @@ fn chat_completion_with_speculation_matches_offline_generate() {
     // (draft 4 per step): the streamed content must STILL equal the
     // offline plain `generate` on the same tokenized prompt — the
     // end-to-end parity oracle for speculative serving.
-    let mut ts = TestServer::start_with(|cfg| ServerConfig {
-        spec_draft_len: 4,
-        ..cfg
-    });
+    let mut ts = TestServer::start_with(|cfg| ServerConfig { spec_draft_len: 4, ..cfg });
     let body = r#"{
         "messages": [{"role": "user", "content": "xy"}],
         "temperature": 0.0,
@@ -618,10 +501,7 @@ fn chat_completion_with_speculation_matches_offline_generate() {
 
     // Offline: same model + same prompt through the template.
     let model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
-    let messages = vec![deepinfer_server::chat::ChatMessage {
-        role: "user".to_string(),
-        content: "xy".to_string(),
-    }];
+    let messages = vec![deepinfer_server::chat::ChatMessage { role: "user".to_string(), content: "xy".to_string() }];
     let prompt_text = deepinfer_server::chat::render_chat_template(&messages, true);
     let tok = ByteTokenizer::new(0).unwrap();
     let prompt = tok.encode(&prompt_text).unwrap();
@@ -631,11 +511,7 @@ fn chat_completion_with_speculation_matches_offline_generate() {
         &mut model,
         vec![deepinfer_runtime::GenerateRequest {
             prompt,
-            params: deepinfer_sampler::SamplingParams {
-                temperature: 0.0,
-                max_tokens: 10,
-                ..Default::default()
-            },
+            params: deepinfer_sampler::SamplingParams { temperature: 0.0, max_tokens: 10, ..Default::default() },
         }],
         0,
         &env,
@@ -643,18 +519,12 @@ fn chat_completion_with_speculation_matches_offline_generate() {
     .unwrap();
     let expected_bytes: Vec<u8> = out[0].tokens.iter().map(|&t| t as u8).collect();
     let expected = String::from_utf8_lossy(&expected_bytes).into_owned();
-    assert_eq!(
-        spec_content, expected,
-        "speculative serving output must equal generate()"
-    );
+    assert_eq!(spec_content, expected, "speculative serving output must equal generate()");
 
     // The spec metrics are exposed on /metrics.
     let (code, text) = get(&ts, "/metrics");
     assert_eq!(code, 200);
-    assert!(
-        text.contains("deepinfer_spec_rounds_total"),
-        "spec series present"
-    );
+    assert!(text.contains("deepinfer_spec_rounds_total"), "spec series present");
     assert!(text.contains("deepinfer_spec_draft_tokens_total"));
     // U10: the predicted-acceptance gauge (upstream `7008148`
     // `avg_predicted_accept_rate`) is exposed once spec rounds ran.
@@ -685,9 +555,7 @@ fn chat_completion_stream_sse() {
     // Role chunk first, then content chunks, finish chunk, usage, DONE.
     let role_pos = resp.find("\"role\":\"assistant\"").expect("role chunk");
     let done_pos = resp.find("data: [DONE]").expect("done marker");
-    let finish_pos = resp
-        .find("\"finish_reason\":\"length\"")
-        .expect("finish chunk");
+    let finish_pos = resp.find("\"finish_reason\":\"length\"").expect("finish chunk");
     assert!(role_pos < finish_pos);
     assert!(finish_pos < done_pos);
     assert!(resp.contains("\"usage\":"), "usage chunk missing: {resp}");
@@ -698,21 +566,14 @@ fn chat_completion_stream_sse() {
 fn completions_endpoint_and_token_prompts() {
     let mut ts = TestServer::start();
     // Text prompt.
-    let (code, body) = post_json(
-        &ts,
-        "/v1/completions",
-        r#"{"prompt": "Once", "temperature": 0.0, "max_tokens": 5}"#,
-    );
+    let (code, body) = post_json(&ts, "/v1/completions", r#"{"prompt": "Once", "temperature": 0.0, "max_tokens": 5}"#);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("\"object\":\"text_completion\""));
     assert!(body.contains("\"text\":"));
 
     // Token-id prompt.
-    let (code, body) = post_json(
-        &ts,
-        "/v1/completions",
-        r#"{"prompt": [65, 66], "temperature": 0.0, "max_tokens": 3}"#,
-    );
+    let (code, body) =
+        post_json(&ts, "/v1/completions", r#"{"prompt": [65, 66], "temperature": 0.0, "max_tokens": 3}"#);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("\"completion_tokens\":3"));
     ts.stop();
@@ -727,11 +588,7 @@ fn validation_errors() {
     assert!(body.contains("messages"));
 
     // Bad role.
-    let (code, _body) = post_json(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"messages": [{"role": "tool", "content": "x"}]}"#,
-    );
+    let (code, _body) = post_json(&ts, "/v1/chat/completions", r#"{"messages": [{"role": "tool", "content": "x"}]}"#);
     assert_eq!(code, 400);
 
     // max_tokens over the cap.
@@ -755,16 +612,9 @@ fn validation_errors() {
 
 #[test]
 fn api_key_enforcement() {
-    let mut ts = TestServer::start_with(|c| ServerConfig {
-        api_key: Some("test-key-12345".to_string()),
-        ..c
-    });
+    let mut ts = TestServer::start_with(|c| ServerConfig { api_key: Some("test-key-12345".to_string()), ..c });
     // No key -> 401.
-    let (code, _) = post_json(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"messages": [{"role": "user", "content": "x"}]}"#,
-    );
+    let (code, _) = post_json(&ts, "/v1/chat/completions", r#"{"messages": [{"role": "user", "content": "x"}]}"#);
     assert_eq!(code, 401);
     // Wrong key -> 401.
     let (code, _) = post_json_keyed(
@@ -850,11 +700,7 @@ fn concurrent_requests_batch() {
             .unwrap()
             .to_string()
     };
-    assert_eq!(
-        content_of(&bodies[0]).len(),
-        4,
-        "byte tokenizer: 4 tokens = 4 bytes"
-    );
+    assert_eq!(content_of(&bodies[0]).len(), 4, "byte tokenizer: 4 tokens = 4 bytes");
     ts.stop();
 }
 
@@ -864,12 +710,10 @@ fn client_disconnect_aborts_generation() {
     // Open a streaming request and drop the socket after the first
     // chunks arrive; the engine must abort and free the slot.
     let mut s = ts.connect();
-    let body = r#"{"messages": [{"role": "user", "content": "x"}], "temperature": 0.0, "max_tokens": 60, "stream": true}"#;
-    let raw = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
-    );
+    let body =
+        r#"{"messages": [{"role": "user", "content": "x"}], "temperature": 0.0, "max_tokens": 60, "stream": true}"#;
+    let raw =
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
     s.write_all(raw.as_bytes()).unwrap();
     s.flush().unwrap();
     // Read a little (the SSE head + some chunks).
@@ -884,10 +728,7 @@ fn client_disconnect_aborts_generation() {
     while server.metrics().aborted_requests.get() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        server.metrics().aborted_requests.get() >= 1,
-        "abort not registered"
-    );
+    assert!(server.metrics().aborted_requests.get() >= 1, "abort not registered");
     // And the engine must drain back to zero active requests.
     let deadline = Instant::now() + Duration::from_secs(15);
     while server.metrics().engine_active.get() > 0 && Instant::now() < deadline {
@@ -950,25 +791,16 @@ fn stop_string_truncates_completion() {
         .and_then(|c| c.as_str())
         .unwrap()
         .to_string();
-    assert_eq!(
-        stopped, expected,
-        "stop must truncate at the first match; full={full:?} stop_on={stop_on:?}"
-    );
+    assert_eq!(stopped, expected, "stop must truncate at the first match; full={full:?} stop_on={stop_on:?}");
     assert!(body.contains("\"finish_reason\":\"stop\""));
     ts.stop();
 }
 
 #[test]
 fn oversize_body_rejected() {
-    let mut ts = TestServer::start_with(|c| ServerConfig {
-        max_body_bytes: 2048,
-        ..c
-    });
+    let mut ts = TestServer::start_with(|c| ServerConfig { max_body_bytes: 2048, ..c });
     let big = "x".repeat(4096);
-    let body = format!(
-        r#"{{"messages": [{{"role": "user", "content": "{}"}}]}}"#,
-        big
-    );
+    let body = format!(r#"{{"messages": [{{"role": "user", "content": "{}"}}]}}"#, big);
     let (code, _) = post_json(&ts, "/v1/chat/completions", &body);
     assert_eq!(code, 413);
     ts.stop();
@@ -980,11 +812,8 @@ fn keep_alive_serves_two_requests() {
     let mut s = ts.connect();
     for _ in 0..2 {
         let body = r#"{"messages": [{"role": "user", "content": "ka"}], "temperature": 0.0, "max_tokens": 2}"#;
-        let raw = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
+        let raw =
+            format!("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
         let resp = roundtrip(&mut s, &raw);
         let (code, b) = parse_status_and_body(&resp);
         assert_eq!(code, 200, "{b}");
@@ -1020,10 +849,7 @@ fn structured_output_json_schema() {
         .and_then(|c| c.as_str())
         .unwrap()
         .to_string();
-    assert!(
-        deepinfer_core::json::Json::parse(&content).is_ok(),
-        "grammar output must be valid JSON, got {content:?}"
-    );
+    assert!(deepinfer_core::json::Json::parse(&content).is_ok(), "grammar output must be valid JSON, got {content:?}");
     ts.stop();
 }
 
@@ -1060,19 +886,14 @@ fn config_file_round_trip() {
     let dir = std::env::temp_dir().join("deepinfer-server-test");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("cfg.json");
-    std::fs::write(
-        &path,
-        r#"{"port": 9311, "model_name": "cfg-model", "max_tokens_cap": 32}"#,
-    )
-    .unwrap();
+    std::fs::write(&path, r#"{"port": 9311, "model_name": "cfg-model", "max_tokens_cap": 32}"#).unwrap();
     let cfg = ServerConfig::from_file(Path::new(&path)).unwrap();
     assert_eq!(cfg.port, 9311);
     assert_eq!(cfg.model_name, "cfg-model");
     assert_eq!(cfg.max_tokens_cap, 32);
 }
 
-/// The P/D prefill role gates generation endpoints (503 with the role
-/// hint) while health and metrics stay live.
+/// The P/D prefill role gates generation endpoints (503 with the role hint) while health and metrics stay live.
 #[test]
 fn prefill_role_gates_generation() {
     let mut ts = TestServer::start_with(|mut cfg| {
@@ -1085,32 +906,16 @@ fn prefill_role_gates_generation() {
         r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#,
     );
     assert_eq!(code, 503, "generation gated in the prefill role: {body}");
-    assert!(
-        body.contains("prefill role"),
-        "the error names the role: {body}"
-    );
-    let (code, _body) = post_json(
-        &ts,
-        "/v1/completions",
-        r#"{"model":"deepinfer-rs","prompt":"hi","max_tokens":4}"#,
-    );
+    assert!(body.contains("prefill role"), "the error names the role: {body}");
+    let (code, _body) = post_json(&ts, "/v1/completions", r#"{"model":"deepinfer-rs","prompt":"hi","max_tokens":4}"#);
     assert_eq!(code, 503);
     // Ops endpoints stay live.
     let mut stream = ts.connect();
-    let resp = roundtrip(
-        &mut stream,
-        "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
-    );
+    let resp = roundtrip(&mut stream, "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
     assert!(resp.contains("200"), "health stays up: {resp}");
     let mut stream = ts.connect();
-    let resp = roundtrip(
-        &mut stream,
-        "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
-    );
-    assert!(
-        resp.contains("deepinfer_pd_submissions_total"),
-        "pd series exported: {resp}"
-    );
+    let resp = roundtrip(&mut stream, "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    assert!(resp.contains("deepinfer_pd_submissions_total"), "pd series exported: {resp}");
     ts.stop();
 }
 
@@ -1151,28 +956,12 @@ fn completions_penalties_logprobs_and_n() {
     let (code2, resp2) = post_json(&ts, "/v1/completions", body);
     assert_eq!(code2, 200);
     let strip = |r: &str| -> String {
-        let id = r
-            .split("\"id\":\"")
-            .nth(1)
-            .unwrap_or("")
-            .split('"')
-            .next()
-            .unwrap_or("");
-        let created: String = r
-            .split("\"created\":")
-            .nth(1)
-            .unwrap_or("")
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"")
-            .replace(&format!("\"created\":{created}"), "\"created\":0")
+        let id = r.split("\"id\":\"").nth(1).unwrap_or("").split('"').next().unwrap_or("");
+        let created: String =
+            r.split("\"created\":").nth(1).unwrap_or("").chars().take_while(|c| c.is_ascii_digit()).collect();
+        r.replace(&format!("\"id\":\"{id}"), "\"id\":\"X\"").replace(&format!("\"created\":{created}"), "\"created\":0")
     };
-    assert_eq!(
-        strip(&resp),
-        strip(&resp2),
-        "seeded penalized replays match"
-    );
+    assert_eq!(strip(&resp), strip(&resp2), "seeded penalized replays match");
 
     // Validation: out-of-range penalties, top_logprobs without logprobs,
     // and n past the cap are rejected with 400s.

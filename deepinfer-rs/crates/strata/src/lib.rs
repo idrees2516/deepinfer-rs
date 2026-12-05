@@ -1,12 +1,6 @@
-//! Strata interop for DeepInfer-rs: the bridge to the
-//! [Strata](https://github.com/Niko1221/Strata) local-model system
-//! (v0.2.28, engine 0.1.74 — the C++/CUDA/HIP/SYCL/Metal engine, the
-//! `strata` Terminal and the desktop app), so that **whatever model
-//! ships on Strata runs on our system too** — identified natively,
-//! validated natively, and served behind our OpenAI-compatible API.
+//! Strata interop for DeepInfer-rs: the bridge to the [Strata](https://github.com/Niko1221/Strata) local-model system (v0.2.28, engine 0.1.74 — the C++/CUDA/HIP/SYCL/Metal engine, the `strata` Terminal and the desktop app), so that **whatever model ships on Strata runs on our system too** — identified natively, validated natively, and served behind our OpenAI-compatible API.
 //!
-//! Four bridges, one per axis of the integration (the full design,
-//! contracts and validation matrix: `docs/STRATA.md`):
+//! Four bridges, one per axis of the integration (the full design, contracts and validation matrix: `docs/STRATA.md`):
 //!
 //! * **The catalog** ([`catalog`]): Strata's model registry — the
 //!   GGUF fingerprints, the per-family download sources with their
@@ -37,22 +31,9 @@
 //!   server's generic relay (the same lane as tessera / NInfer /
 //!   OpenAI-compat attach: `docs/ENGINES-2026.md`).
 //!
-//! Validation: every wire contract this crate implements (the
-//! launch/plan/status/scan JSON shapes, the fingerprint schema, the
-//! container layouts, the codec block sizes) was read out of the
-//! real v0.2.28 tree (shallow clone, Dec 5 2026) and is pinned by
-//! tests against fixtures extracted from it. The crate is
-//! zero-dependency by project rule (`deepinfer-core` only); nothing
-//! here links, embeds or vendor-copies Strata — the bridges are
-//! documented contracts, exercised against a mock `strata` CLI that
-//! honors them (`src/bin/mock-strata-launch.rs`).
+//! Validation: every wire contract this crate implements (the launch/plan/status/scan JSON shapes, the fingerprint schema, the container layouts, the codec block sizes) was read out of the real v0.2.28 tree (shallow clone, Dec 5 2026) and is pinned by tests against fixtures extracted from it. The crate is zero-dependency by project rule (`deepinfer-core` only); nothing here links, embeds or vendor-copies Strata — the bridges are documented contracts, exercised against a mock `strata` CLI that honors them (`src/bin/mock-strata-launch.rs`).
 //!
-//! Follow-up lanes (documented in `docs/STRATA.md`): the IQ1/IQ2/IQ3
-//! dequantizers (block math shipped, value decode not yet), the
-//! zstd-compressed `.strata` manifest (Section 0 — a pure-Rust zstd
-//! decoder is its own project), and native execution of the
-//! `qwen4exp` graph on our runtime (the tensor directory and the
-//! codec layer this crate ships are the prerequisite).
+//! Follow-up lanes (documented in `docs/STRATA.md`): the IQ1/IQ2/IQ3 dequantizers (block math shipped, value decode not yet), the zstd-compressed `.strata` manifest (Section 0 — a pure-Rust zstd decoder is its own project), and native execution of the `qwen4exp` graph on our runtime (the tensor directory and the codec layer this crate ships are the prerequisite).
 
 pub mod artifact;
 pub mod catalog;

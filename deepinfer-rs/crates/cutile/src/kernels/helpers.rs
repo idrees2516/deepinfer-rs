@@ -1,18 +1,13 @@
 //! Shared device functions (inlined into entry points at JIT time).
 //!
-//! Inter-module device-function calls are supported by the cuTile macro:
-//! importing from this module records it as a JIT dependency and inlines
-//! the functions into the importing entry point.
+//! Inter-module device-function calls are supported by the cuTile macro: importing from this module records it as a JIT dependency and inlines the functions into the importing entry point.
 
 /// Scale/quantization math shared by the quantization and KV-cache kernels.
 #[cutile::module]
 pub mod scale_helpers {
     use cutile::core::*;
 
-    /// UE8M0 scale byte for one block from its amax, matching the CPU
-    /// reference (`f32_to_e8m0(amax/448, Ceil)`; DeepGEMM `round_sf` Ceil
-    /// policy): `2^ceil(log2(amax/448))`, exact powers of two not rounded
-    /// up, all-zero blocks → byte 0 (2^-127).
+    /// UE8M0 scale byte for one block from its amax, matching the CPU reference (`f32_to_e8m0(amax/448, Ceil)`; DeepGEMM `round_sf` Ceil policy): `2^ceil(log2(amax/448))`, exact powers of two not rounded up, all-zero blocks → byte 0 (2^-127).
     pub fn e8m0_byte_from_amax(amax: Tile<f32, { [] }>) -> Tile<f8e8m0fnu, { [] }> {
         let pos: Tile<bool, { [] }> = gt_tile(amax, scalar_to_tile(0.0f32));
         // amax == 0 → ratio 2^-133 → clamped to 2^-127 below (byte 0).
@@ -31,8 +26,7 @@ pub mod scale_helpers {
         bitcast(e_u8)
     }
 
-    /// The UE8M0 scale *value* `2^e` for one block (reciprocal of the
-    /// quantization multiplier).
+    /// The UE8M0 scale *value* `2^e` for one block (reciprocal of the quantization multiplier).
     pub fn e8m0_value_from_amax(amax: Tile<f32, { [] }>) -> Tile<f32, { [] }> {
         let byte: Tile<f8e8m0fnu, { [] }> = e8m0_byte_from_amax(amax);
         let b_u8: Tile<u8, { [] }> = bitcast(byte);
@@ -41,18 +35,11 @@ pub mod scale_helpers {
         exp2(biased - scalar_to_tile(127.0f32), ftz::Disabled)
     }
 
-    /// E4M3 scale value for one FP4 group: `e4m3(amax/6)` rounded to the
-    /// lattice, floored at the smallest positive normal (2^-6) — which also
-    /// covers the all-zero group.
+    /// E4M3 scale value for one FP4 group: `e4m3(amax/6)` rounded to the lattice, floored at the smallest positive normal (2^-6) — which also covers the all-zero group.
     pub fn fp4_scale_from_amax(amax: Tile<f32, { [] }>) -> Tile<f32, { [] }> {
         let raw: Tile<f32, { [] }> = true_div(amax, scalar_to_tile(6.0f32));
         let s_f8: Tile<f8e4m3fn, { [] }> = convert_tile(raw);
         let s_f32: Tile<f32, { [] }> = convert_tile(s_f8);
-        maxf(
-            s_f32,
-            scalar_to_tile(0.015625f32),
-            nan::Disabled,
-            ftz::Disabled,
-        )
+        maxf(s_f32, scalar_to_tile(0.015625f32), nan::Disabled, ftz::Disabled)
     }
 }

@@ -1,5 +1,4 @@
-//! Audited `dlopen`/`dlsym` loader — the root of the workspace's only unsafe
-//! boundary.
+//! Audited `dlopen`/`dlsym` loader — the root of the workspace's only unsafe boundary.
 //!
 //! SAFETY MODEL (see docs/GPU.md):
 //! * We never link against CUDA/HIP at build time. Libraries are opened by
@@ -80,27 +79,20 @@ impl Lib {
         }
         let tried = names.join(", ");
         let reason = last_dl_error();
-        Err(Error::internal(format!(
-            "GPU library not found (tried: {tried}): {reason}"
-        )))
+        Err(Error::internal(format!("GPU library not found (tried: {tried}): {reason}")))
     }
 
     /// Resolve a symbol to a typed function pointer.
     ///
     /// # Safety
-    /// The caller must pass a `T` whose ABI matches the actual symbol. In this
-    /// workspace `T` is always one of the typed declarations in `ffi::*`,
-    /// which are transcriptions of the vendor headers.
+    /// The caller must pass a `T` whose ABI matches the actual symbol. In this workspace `T` is always one of the typed declarations in `ffi::*`, which are transcriptions of the vendor headers.
     pub unsafe fn sym<T: Copy>(&self, name: &str) -> Result<T> {
         let cname = CString::new(name).map_err(|_| Error::internal("NUL in symbol name"))?;
         // SAFETY: valid handle + NUL-terminated name; contract per dlsym(3).
         let _ = unsafe { dlerror() }; // clear stale error
         let ptr = unsafe { dlsym(self.handle, cname.as_ptr()) };
         if ptr.is_null() {
-            return Err(Error::internal(format!(
-                "symbol `{name}` missing from {}",
-                self.path.display()
-            )));
+            return Err(Error::internal(format!("symbol `{name}` missing from {}", self.path.display())));
         }
         // dlsym returns the symbol ADDRESS; for a function symbol that value
         // IS the function pointer. We write the pointer value (not the bytes
@@ -126,8 +118,7 @@ impl Lib {
         }
     }
 
-    /// Resolve a symbol that may legitimately be absent across vendor
-    /// versions; returns `None` in that case.
+    /// Resolve a symbol that may legitimately be absent across vendor versions; returns `None` in that case.
     ///
     /// # Safety
     /// Same contract as [`Lib::sym`].
@@ -159,8 +150,7 @@ impl Lib {
     }
 }
 
-/// Probe whether a library can be loaded at all (used for graceful
-/// no-GPU environments: we report "not present" instead of an error).
+/// Probe whether a library can be loaded at all (used for graceful no-GPU environments: we report "not present" instead of an error).
 pub fn probe(names: &[&str]) -> bool {
     Lib::open(names).is_ok()
 }

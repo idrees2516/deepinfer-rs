@@ -1,13 +1,10 @@
-//! RMSNorm — the normalization used throughout DeepSeek architectures
-//! (attention latents, MLP inputs, final norm).
+//! RMSNorm — the normalization used throughout DeepSeek architectures (attention latents, MLP inputs, final norm).
 
-/// Applies RMSNorm over the `len`-element slice of `x` starting at
-/// `offset`, writing to the corresponding slice of `out`.
+/// Applies RMSNorm over the `len`-element slice of `x` starting at `offset`, writing to the corresponding slice of `out`.
 ///
 /// `out[i] = x[i] / sqrt(mean(x^2) + eps) * w[i]`
 ///
-/// Deterministic single-pass mean with `f32` accumulation (matches GPU
-/// kernels' warp-ordered reductions closely enough for a reference).
+/// Deterministic single-pass mean with `f32` accumulation (matches GPU kernels' warp-ordered reductions closely enough for a reference).
 pub fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32], offset: usize, len: usize) {
     debug_assert!(offset + len <= x.len());
     debug_assert!(offset + len <= out.len());
@@ -35,8 +32,7 @@ pub fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
-/// RMSNorm statistics (mean square) of a slice — exposed for tests and for
-/// gated normalization variants implemented in `deepinfer-dsa`.
+/// RMSNorm statistics (mean square) of a slice — exposed for tests and for gated normalization variants implemented in `deepinfer-dsa`.
 pub fn rms_mean_square(x: &[f32]) -> f32 {
     let mut s = 0.0f32;
     for &v in x.iter() {

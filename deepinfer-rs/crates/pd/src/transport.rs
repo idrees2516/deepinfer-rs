@@ -12,17 +12,9 @@
 //!   transport-agnostic, so the protocol logic is fully exercised
 //!   without sockets (and without a GPU).
 //!
-//! A [`PdStream`] **splits** into independent read/write halves
-//! ([`PdRead`] / [`PdWrite`]): the link's reader thread owns the read
-//! half and a clone of the write half (to answer pings), while the
-//! engine-side handle owns the original write half plus an idempotent
-//! half-close. That split is what makes shutdown deadlock-free — the
-//! handle can close its sending side without the reader ever holding
-//! a lock the closer needs, and the reader observes EOF exactly when
-//! the peer did the same.
+//! A [`PdStream`] **splits** into independent read/write halves ([`PdRead`] / [`PdWrite`]): the link's reader thread owns the read half and a clone of the write half (to answer pings), while the engine-side handle owns the original write half plus an idempotent half-close. That split is what makes shutdown deadlock-free — the handle can close its sending side without the reader ever holding a lock the closer needs, and the reader observes EOF exactly when the peer did the same.
 //!
-//! All carriers are plain safe `std` I/O — no `unsafe`, no external
-//! crates, keeping the workspace's supply-chain posture intact.
+//! All carriers are plain safe `std` I/O — no `unsafe`, no external crates, keeping the workspace's supply-chain posture intact.
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,16 +34,11 @@ impl PdAddr {
     /// Parses `tcp://host:port` or `unix:///path`.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on a malformed
-    /// address.
+    /// [`deepinfer_core::Error::InvalidArgument`] on a malformed address.
     pub fn parse(s: &str) -> Result<PdAddr> {
         if let Some(rest) = s.strip_prefix("tcp://") {
-            let (host, port) = rest
-                .rsplit_once(':')
-                .ok_or_else(|| Error::invalid("tcp address needs host:port"))?;
-            let port: u16 = port
-                .parse()
-                .map_err(|_| Error::invalid("tcp port is not a number"))?;
+            let (host, port) = rest.rsplit_once(':').ok_or_else(|| Error::invalid("tcp address needs host:port"))?;
+            let port: u16 = port.parse().map_err(|_| Error::invalid("tcp port is not a number"))?;
             ensure!(!host.is_empty(), InvalidArgument, "empty tcp host");
             return Ok(PdAddr::Tcp(host.to_string(), port));
         }
@@ -59,9 +46,7 @@ impl PdAddr {
             ensure!(!rest.is_empty(), InvalidArgument, "empty unix path");
             return Ok(PdAddr::Unix(rest.to_string()));
         }
-        Err(Error::invalid(
-            "pd address must be tcp://host:port or unix:///path",
-        ))
+        Err(Error::invalid("pd address must be tcp://host:port or unix:///path"))
     }
 
     /// Binds a listener on the address.
@@ -72,8 +57,7 @@ impl PdAddr {
         match self {
             PdAddr::Tcp(host, port) => {
                 let addr = format!("{host}:{port}");
-                let l = std::net::TcpListener::bind(&addr)
-                    .map_err(|e| Error::Io(format!("pd listen {addr}: {e}")))?;
+                let l = std::net::TcpListener::bind(&addr).map_err(|e| Error::Io(format!("pd listen {addr}: {e}")))?;
                 Ok(PdListener::Tcp(l))
             }
             #[cfg(unix)]
@@ -98,8 +82,8 @@ impl PdAddr {
         match self {
             PdAddr::Tcp(host, port) => {
                 let addr = format!("{host}:{port}");
-                let s = std::net::TcpStream::connect(&addr)
-                    .map_err(|e| Error::Io(format!("pd connect {addr}: {e}")))?;
+                let s =
+                    std::net::TcpStream::connect(&addr).map_err(|e| Error::Io(format!("pd connect {addr}: {e}")))?;
                 s.set_nodelay(true).ok();
                 Ok(PdStream::Tcp(s))
             }
@@ -141,21 +125,13 @@ impl PdListener {
     pub fn local_addr(&self) -> Result<PdAddr> {
         match self {
             PdListener::Tcp(l) => {
-                let a = l
-                    .local_addr()
-                    .map_err(|e| Error::Io(format!("local addr: {e}")))?;
+                let a = l.local_addr().map_err(|e| Error::Io(format!("local addr: {e}")))?;
                 Ok(PdAddr::Tcp(a.ip().to_string(), a.port()))
             }
             #[cfg(unix)]
             PdListener::Unix(l) => {
-                let a = l
-                    .local_addr()
-                    .map_err(|e| Error::Io(format!("local addr: {e}")))?;
-                let p = a
-                    .as_pathname()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("")
-                    .to_string();
+                let a = l.local_addr().map_err(|e| Error::Io(format!("local addr: {e}")))?;
+                let p = a.as_pathname().and_then(|p| p.to_str()).unwrap_or("").to_string();
                 Ok(PdAddr::Unix(p))
             }
         }
@@ -168,17 +144,13 @@ impl PdListener {
     pub fn accept(&self) -> Result<PdStream> {
         match self {
             PdListener::Tcp(l) => {
-                let (s, _) = l
-                    .accept()
-                    .map_err(|e| Error::Io(format!("pd accept: {e}")))?;
+                let (s, _) = l.accept().map_err(|e| Error::Io(format!("pd accept: {e}")))?;
                 s.set_nodelay(true).ok();
                 Ok(PdStream::Tcp(s))
             }
             #[cfg(unix)]
             PdListener::Unix(l) => {
-                let (s, _) = l
-                    .accept()
-                    .map_err(|e| Error::Io(format!("pd accept: {e}")))?;
+                let (s, _) = l.accept().map_err(|e| Error::Io(format!("pd accept: {e}")))?;
                 Ok(PdStream::Unix(s))
             }
         }
@@ -203,14 +175,7 @@ struct Queue {
 
 impl Chan {
     fn new() -> Arc<Chan> {
-        Arc::new(Chan {
-            q: Mutex::new(Queue {
-                data: Vec::new(),
-                pos: 0,
-                closed: false,
-            }),
-            cv: Condvar::new(),
-        })
+        Arc::new(Chan { q: Mutex::new(Queue { data: Vec::new(), pos: 0, closed: false }), cv: Condvar::new() })
     }
 
     fn send(&self, bytes: &[u8]) {
@@ -227,9 +192,7 @@ impl Chan {
         self.cv.notify_all();
     }
 
-    /// Blocks until data is available or the direction closed; returns
-    /// `Ok(0)` only on close (never a spurious empty read, so frame
-    /// EOF detection stays exact).
+    /// Blocks until data is available or the direction closed; returns `Ok(0)` only on close (never a spurious empty read, so frame EOF detection stays exact).
     fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -263,16 +226,9 @@ pub struct MemEnd {
 }
 
 impl MemEnd {
-    /// Splits the end into independent read/write halves sharing the
-    /// same direction channels.
+    /// Splits the end into independent read/write halves sharing the same direction channels.
     fn split(self) -> (MemRx, MemTx) {
-        (
-            MemRx {
-                rx: self.rx,
-                tx: self.tx.clone(),
-            },
-            MemTx { tx: self.tx },
-        )
+        (MemRx { rx: self.rx, tx: self.tx.clone() }, MemTx { tx: self.tx })
     }
 }
 
@@ -383,9 +339,7 @@ impl Read for PdRead {
     }
 }
 
-/// The split write half: a shared, mutex-guarded writer plus an
-/// idempotent half-close. Cloning yields another handle to the same
-/// writer (the link's reader thread keeps one to answer pings).
+/// The split write half: a shared, mutex-guarded writer plus an idempotent half-close. Cloning yields another handle to the same writer (the link's reader thread keeps one to answer pings).
 #[derive(Clone)]
 pub struct PdWrite {
     w: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -402,9 +356,7 @@ impl PdWrite {
         f(&mut **g)
     }
 
-    /// Half-closes the sending side (idempotent). The peer's reader
-    /// observes EOF once it drains; our own reader stays open until
-    /// the peer closes its side.
+    /// Half-closes the sending side (idempotent). The peer's reader observes EOF once it drains; our own reader stays open until the peer closes its side.
     pub fn close(&self) {
         (self.close)();
     }
@@ -414,8 +366,7 @@ impl PdStream {
     /// Splits the stream into independent read and write halves.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::Io`] when a socket carrier cannot be
-    /// duplicated.
+    /// [`deepinfer_core::Error::Io`] when a socket carrier cannot be duplicated.
     pub fn split(self) -> Result<(PdRead, PdWrite)> {
         match self {
             PdStream::Tcp(s) => {
@@ -446,10 +397,8 @@ impl PdStream {
             PdStream::Mem(e) => {
                 let (rx, tx) = e.split();
                 let close_tx = MemTx { tx: tx.tx.clone() };
-                let wr = PdWrite {
-                    w: Arc::new(Mutex::new(Box::new(tx))),
-                    close: Arc::new(move || close_tx.tx.close()),
-                };
+                let wr =
+                    PdWrite { w: Arc::new(Mutex::new(Box::new(tx))), close: Arc::new(move || close_tx.tx.close()) };
                 Ok((PdRead(Box::new(rx)), wr))
             }
         }
@@ -484,25 +433,13 @@ impl Write for UnixW {
     }
 }
 
-/// A paired in-memory duplex: `(end_a, end_b)`. Writes on one end are
-/// readable on the other; splitting an end and dropping its write
-/// half (or closing it) yields EOF for the peer once drained.
+/// A paired in-memory duplex: `(end_a, end_b)`. Writes on one end are readable on the other; splitting an end and dropping its write half (or closing it) yields EOF for the peer once drained.
 ///
-/// This is the test and embedded-deployment carrier — safe `std`
-/// primitives only.
+/// This is the test and embedded-deployment carrier — safe `std` primitives only.
 pub fn duplex() -> (PdStream, PdStream) {
     let a_to_b = Chan::new();
     let b_to_a = Chan::new();
-    (
-        PdStream::Mem(MemEnd {
-            rx: b_to_a.clone(),
-            tx: a_to_b.clone(),
-        }),
-        PdStream::Mem(MemEnd {
-            rx: a_to_b,
-            tx: b_to_a,
-        }),
-    )
+    (PdStream::Mem(MemEnd { rx: b_to_a.clone(), tx: a_to_b.clone() }), PdStream::Mem(MemEnd { rx: a_to_b, tx: b_to_a }))
 }
 
 #[cfg(test)]

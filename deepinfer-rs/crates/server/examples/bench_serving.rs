@@ -1,6 +1,4 @@
-//! `bench_serving` — a zero-dependency load generator for the
-//! deepinfer-server HTTP API (the server-level benchmark harness; the
-//! measured line above the Proofline floors — see `docs/PROFILING.md`).
+//! `bench_serving` — a zero-dependency load generator for the deepinfer-server HTTP API (the server-level benchmark harness; the measured line above the Proofline floors — see `docs/PROFILING.md`).
 //!
 //! ```text
 //! # serve first, then:
@@ -8,17 +6,9 @@
 //!     --url http://127.0.0.1:8080 --prompt-len 512 --gen 128 --concurrency 1,4,16
 //! ```
 //!
-//! Per concurrency level: a warmup request, then N parallel workers each
-//! streaming one `/v1/chat/completions` request; the harness measures
-//! TTFT (time to the first SSE content delta) and TPOT (mean per-token
-//! time after the first) and prints p50/p90/p99 plus throughput.
-//! With `--shared-prefix` every worker reuses the same prompt, so the
-//! warm run exercises the radix prefix cache (the hit-rate line in
-//! `/metrics` should jump).
+//! Per concurrency level: a warmup request, then N parallel workers each streaming one `/v1/chat/completions` request; the harness measures TTFT (time to the first SSE content delta) and TPOT (mean per-token time after the first) and prints p50/p90/p99 plus throughput. With `--shared-prefix` every worker reuses the same prompt, so the warm run exercises the radix prefix cache (the hit-rate line in `/metrics` should jump).
 //!
-//! All HTTP is hand-rolled std (`TcpStream`) matching the server's
-//! zero-dependency contract; nothing here links against the server
-//! internals, only the wire API.
+//! All HTTP is hand-rolled std (`TcpStream`) matching the server's zero-dependency contract; nothing here links against the server internals, only the wire API.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -35,26 +25,15 @@ struct Level {
 
 fn parse_args() -> (String, Vec<usize>, Level) {
     let a: Vec<String> = std::env::args().collect();
-    let val = |name: &str| -> Option<String> {
-        a.iter()
-            .position(|x| x == name)
-            .and_then(|i| a.get(i + 1).cloned())
-    };
+    let val = |name: &str| -> Option<String> { a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned()) };
     let url = val("--url").unwrap_or_else(|| "http://127.0.0.1:8080".into());
     let level = Level {
-        prompt_len: val("--prompt-len")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(256),
+        prompt_len: val("--prompt-len").and_then(|v| v.parse().ok()).unwrap_or(256),
         gen: val("--gen").and_then(|v| v.parse().ok()).unwrap_or(64),
         shared_prefix: a.iter().any(|x| x == "--shared-prefix"),
     };
     let concurrency: Vec<usize> = val("--concurrency")
-        .map(|v| {
-            v.split(',')
-                .filter_map(|c| c.trim().parse().ok())
-                .filter(|&c| c > 0)
-                .collect()
-        })
+        .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).filter(|&c| c > 0).collect())
         .unwrap_or_else(|| vec![1, 4, 16]);
     (url, concurrency, level)
 }
@@ -73,11 +52,7 @@ fn split_url(url: &str) -> (String, u16) {
 }
 
 fn prompt_text(len: usize, worker: usize, shared: bool) -> String {
-    let base = if shared {
-        "The theory of invariance "
-    } else {
-        ""
-    };
+    let base = if shared { "The theory of invariance " } else { "" };
     let mut s = format!("{base}worker {worker} considers: ");
     while s.len() < len {
         s.push_str("the quick brown fox jumps over the lazy dog, and then it rests. ");
@@ -96,8 +71,7 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 
 /// One streamed request; returns `(ttft_s, tpot_s, tokens)`.
 fn run_one_stream(host: &str, port: u16, prompt: &str, gen: usize) -> (f64, f64, usize) {
-    let mut stream =
-        TcpStream::connect((host, port)).unwrap_or_else(|e| die(&format!("connect: {e}")));
+    let mut stream = TcpStream::connect((host, port)).unwrap_or_else(|e| die(&format!("connect: {e}")));
     stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
     // include_usage: the final usage chunk carries the server's true
     // `completion_tokens` (text deltas undercount tokens under byte
@@ -111,9 +85,7 @@ fn run_one_stream(host: &str, port: u16, prompt: &str, gen: usize) -> (f64, f64,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream
-        .write_all(req.as_bytes())
-        .unwrap_or_else(|e| die(&format!("write: {e}")));
+    stream.write_all(req.as_bytes()).unwrap_or_else(|e| die(&format!("write: {e}")));
 
     let started = Instant::now();
     let mut ttft: Option<f64> = None;
@@ -135,28 +107,16 @@ fn run_one_stream(host: &str, port: u16, prompt: &str, gen: usize) -> (f64, f64,
             let end = pos + rel + 2;
             let event = String::from_utf8_lossy(&buf[pos..end]).into_owned();
             buf.drain(..end);
-            if let Some(n) = event
-                .split("\"completion_tokens\":")
-                .nth(1)
-                .and_then(|rest| {
-                    rest.chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect::<String>()
-                        .parse::<usize>()
-                        .ok()
-                })
-            {
+            if let Some(n) = event.split("\"completion_tokens\":").nth(1).and_then(|rest| {
+                rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<usize>().ok()
+            }) {
                 completion_tokens = Some(n);
             }
             if event.contains("[DONE]") {
                 let total = started.elapsed().as_secs_f64();
                 let t = ttft.unwrap_or(total);
                 let n = completion_tokens.unwrap_or(tokens);
-                let per_tok = if n > 1 {
-                    (total - t) / (n - 1) as f64
-                } else {
-                    0.0
-                };
+                let per_tok = if n > 1 { (total - t) / (n - 1) as f64 } else { 0.0 };
                 return (t, per_tok, n);
             }
             if event.contains("\"content\":\"") {
@@ -170,11 +130,7 @@ fn run_one_stream(host: &str, port: u16, prompt: &str, gen: usize) -> (f64, f64,
     let total = started.elapsed().as_secs_f64();
     let t = ttft.unwrap_or(total);
     let n = completion_tokens.unwrap_or(tokens);
-    let per_tok = if n > 1 {
-        (total - t) / (n - 1) as f64
-    } else {
-        0.0
-    };
+    let per_tok = if n > 1 { (total - t) / (n - 1) as f64 } else { 0.0 };
     (t, per_tok, n)
 }
 
@@ -190,11 +146,7 @@ fn bench_level(host: &str, port: u16, level: &Level, conc: usize) {
     for w in 0..conc {
         let tx = tx.clone();
         let host = host.to_string();
-        let prompt = prompt_text(
-            level.prompt_len,
-            if level.shared_prefix { 0 } else { w },
-            level.shared_prefix,
-        );
+        let prompt = prompt_text(level.prompt_len, if level.shared_prefix { 0 } else { w }, level.shared_prefix);
         let gen = level.gen;
         handles.push(thread::spawn(move || {
             let r = run_one_stream(&host, port, &prompt, gen);
@@ -238,11 +190,7 @@ fn main() {
         level.prompt_len,
         level.gen,
         concurrency,
-        if level.shared_prefix {
-            ", shared prefix (radix-cache scenario)"
-        } else {
-            ""
-        }
+        if level.shared_prefix { ", shared prefix (radix-cache scenario)" } else { "" }
     );
     println!("| conc | TTFT p50 ms | p90 | p99 | TPOT p50 ms | p90 | p99 | tok/s | tok/s/req |");
     println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|");

@@ -1,8 +1,4 @@
-//! The GGUF v3 container reader: header, metadata KV (every value
-//! type incl. arrays), tensor directory, data-section layout and
-//! split shards — the port of Strata's own reader contract
-//! (`engine/include/strata/artifact/gguf_reader.hpp`, the
-//! header-only reader generated from `src/artifact/gguf_reader.cpp`):
+//! The GGUF v3 container reader: header, metadata KV (every value type incl. arrays), tensor directory, data-section layout and split shards — the port of Strata's own reader contract (`engine/include/strata/artifact/gguf_reader.hpp`, the header-only reader generated from `src/artifact/gguf_reader.cpp`):
 //!
 //! * **v3 only** (`GGUF` magic, version 3 — `this reader handles
 //!   v3`), default alignment 32 overridable by `general.alignment`;
@@ -23,8 +19,7 @@
 //!   tensor *data* is never loaded — spans are computed
 //!   ([`GgufFile::tensor_span`]) via the quant registry's row math.
 //!
-//! The reader has no ggml dependency (Strata's own rule for it) and
-//! no unsafe code (ours).
+//! The reader has no ggml dependency (Strata's own rule for it) and no unsafe code (ours).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -60,8 +55,7 @@ mod value_type {
     pub const F64: u32 = 12;
 }
 
-/// Hard sanity caps (a bounded reader refuses absurd counts before
-/// it allocates; the preflight reader's rule).
+/// Hard sanity caps (a bounded reader refuses absurd counts before it allocates; the preflight reader's rule).
 pub const MAX_KV_PAIRS: u64 = 65_536;
 /// Cap on the tensor directory.
 pub const MAX_TENSORS: u64 = 131_072;
@@ -128,9 +122,7 @@ impl MetaValue {
     }
 }
 
-/// One tensor-directory entry: name, shape (row-major, `ne[0]` the
-/// row length), type and data offset **relative to the data
-/// section** (each tensor's data is aligned to the file alignment).
+/// One tensor-directory entry: name, shape (row-major, `ne[0]` the row length), type and data offset **relative to the data section** (each tensor's data is aligned to the file alignment).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TensorInfo {
     /// The tensor name (ggml naming: `blk.<i>.attn_q.weight`, …).
@@ -149,25 +141,16 @@ impl TensorInfo {
     /// Total values (`dims` product).
     #[must_use]
     pub fn elements(&self) -> u64 {
-        self.dims[..self.n_dims as usize]
-            .iter()
-            .copied()
-            .product::<u64>()
+        self.dims[..self.n_dims as usize].iter().copied().product::<u64>()
     }
 
-    /// The tensor's byte size in the file (the quant registry's row
-    /// math: `row_bytes(ne[0]) × ne[1] × …`).
+    /// The tensor's byte size in the file (the quant registry's row math: `row_bytes(ne[0]) × ne[1] × …`).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the row length is not a
-    /// block multiple (a corrupt directory entry).
+    /// [`Error::InvalidArgument`] when the row length is not a block multiple (a corrupt directory entry).
     pub fn nbytes(&self) -> Result<u64> {
         let row = self.ty.row_bytes(self.dims[0])?;
-        Ok(self.dims[1..self.n_dims as usize]
-            .iter()
-            .copied()
-            .product::<u64>()
-            .saturating_mul(row))
+        Ok(self.dims[1..self.n_dims as usize].iter().copied().product::<u64>().saturating_mul(row))
     }
 }
 
@@ -182,8 +165,7 @@ pub struct SplitInfo {
     pub tensors: u64,
 }
 
-/// A parsed GGUF v3 file: metadata only (tensor data spans are
-/// computed on demand).
+/// A parsed GGUF v3 file: metadata only (tensor data spans are computed on demand).
 #[derive(Debug)]
 pub struct GgufFile {
     /// The file this was parsed from.
@@ -203,29 +185,17 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Opens and parses `path` (metadata + tensor directory; no
-    /// tensor data is read).
+    /// Opens and parses `path` (metadata + tensor directory; no tensor data is read).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on any malformed container — bad
-    /// magic, wrong version, absurd counts, truncated sections,
-    /// unknown type ids, misaligned data — each named.
+    /// [`Error::InvalidArgument`] on any malformed container — bad magic, wrong version, absurd counts, truncated sections, unknown type ids, misaligned data — each named.
     pub fn open(path: impl AsRef<Path>) -> Result<GgufFile> {
         let path = path.as_ref();
-        let mut f =
-            File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
-        let file_len = f
-            .metadata()
-            .map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?
-            .len();
+        let mut f = File::open(path).map_err(|e| Error::Io(format!("open {}: {e}", path.display())))?;
+        let file_len = f.metadata().map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?.len();
         let mut r = BoundedReader::new(&mut f);
         let magic = r.u32()?;
-        ensure!(
-            magic == GGUF_MAGIC,
-            InvalidArgument,
-            "{} is not a GGUF file (bad magic {magic:#x})",
-            path.display()
-        );
+        ensure!(magic == GGUF_MAGIC, InvalidArgument, "{} is not a GGUF file (bad magic {magic:#x})", path.display());
         let version = r.u32()?;
         ensure!(
             version == GGUF_VERSION,
@@ -264,11 +234,7 @@ impl GgufFile {
             // GGUF has no index to arbitrate between two tensors of
             // one name: find() is first-match, so a duplicate would
             // silently win by position — refuse the file, naming it.
-            ensure!(
-                seen.insert(name.clone()),
-                InvalidArgument,
-                "GGUF: duplicate tensor name {name:?}"
-            );
+            ensure!(seen.insert(name.clone()), InvalidArgument, "GGUF: duplicate tensor name {name:?}");
             let n_dims = r.u32()?;
             ensure!(
                 (1..=MAX_DIMS).contains(&n_dims),
@@ -278,24 +244,13 @@ impl GgufFile {
             let mut dims = [1u64; MAX_DIMS as usize];
             for d in dims.iter_mut().take(n_dims as usize) {
                 *d = r.u64()?;
-                ensure!(
-                    *d > 0,
-                    InvalidArgument,
-                    "tensor {name:?} has a zero dimension"
-                );
+                ensure!(*d > 0, InvalidArgument, "tensor {name:?} has a zero dimension");
             }
             let ty_id = r.u32()?;
-            let ty = GgmlType::from_id(ty_id).ok_or_else(|| {
-                Error::invalid(format!("tensor {name:?} has unknown type id {ty_id}"))
-            })?;
+            let ty = GgmlType::from_id(ty_id)
+                .ok_or_else(|| Error::invalid(format!("tensor {name:?} has unknown type id {ty_id}")))?;
             let offset = r.u64()?;
-            tensors.push(TensorInfo {
-                name,
-                n_dims,
-                dims,
-                ty,
-                offset,
-            });
+            tensors.push(TensorInfo { name, n_dims, dims, ty, offset });
         }
 
         // The data section starts where the tensor directory ends,
@@ -303,11 +258,7 @@ impl GgufFile {
         let mut alignment = DEFAULT_ALIGNMENT;
         if let Some((_, a)) = kv.iter().find(|(k, _)| k == "general.alignment") {
             if let Some(a) = a.as_u64() {
-                ensure!(
-                    a.is_power_of_two() && a > 0,
-                    InvalidArgument,
-                    "general.alignment {a} is not a power of two"
-                );
+                ensure!(a.is_power_of_two() && a > 0, InvalidArgument, "general.alignment {a} is not a power of two");
                 alignment = a;
             }
         }
@@ -317,12 +268,7 @@ impl GgufFile {
             // A file with tensors needs its data section. One without
             // (a split model's metadata-only first shard) may end at
             // its header, before the aligned start — clamp it.
-            ensure!(
-                n_tensors == 0,
-                InvalidArgument,
-                "{}: data section starts past EOF",
-                path.display()
-            );
+            ensure!(n_tensors == 0, InvalidArgument, "{}: data section starts past EOF", path.display());
             data_start = file_len;
         }
         for t in &tensors {
@@ -339,15 +285,7 @@ impl GgufFile {
             );
         }
 
-        Ok(GgufFile {
-            path: path.to_path_buf(),
-            file_len,
-            version,
-            alignment,
-            kv,
-            tensors,
-            data_start,
-        })
+        Ok(GgufFile { path: path.to_path_buf(), file_len, version, alignment, kv, tensors, data_start })
     }
 
     /// A metadata value by key.
@@ -368,8 +306,7 @@ impl GgufFile {
         ModelFamily::from_arch(self.arch().unwrap_or_default())
     }
 
-    /// The `split.*` keys of a later shard (`None` when this is not
-    /// a split shard or the keys are absent).
+    /// The `split.*` keys of a later shard (`None` when this is not a split shard or the keys are absent).
     #[must_use]
     pub fn split(&self) -> Option<SplitInfo> {
         Some(SplitInfo {
@@ -393,36 +330,22 @@ impl GgufFile {
         Ok((start, t.nbytes()?))
     }
 
-    /// Reads one small tensor's bytes (bounded: the tensor must fit
-    /// `max` bytes — a weights tensor of a real model never does;
-    /// this is for fixtures and small tables).
+    /// Reads one small tensor's bytes (bounded: the tensor must fit `max` bytes — a weights tensor of a real model never does; this is for fixtures and small tables).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on unknown tensor, bad row math or
-    /// a size above the cap; [`Error::Io`] on read failure.
+    /// [`Error::InvalidArgument`] on unknown tensor, bad row math or a size above the cap; [`Error::Io`] on read failure.
     pub fn read_tensor(&self, name: &str, max: u64) -> Result<Vec<u8>> {
         let (start, n) = self.tensor_span(name)?;
-        ensure!(
-            n <= max,
-            InvalidArgument,
-            "tensor {name:?} is {n} bytes (cap {max})"
-        );
+        ensure!(n <= max, InvalidArgument, "tensor {name:?} is {n} bytes (cap {max})");
         let mut buf = vec![0u8; n as usize];
-        let mut f = File::open(&self.path)
-            .map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
-        f.seek(SeekFrom::Start(start))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
-        f.read_exact(&mut buf)
-            .map_err(|e| Error::Io(format!("read tensor {name:?}: {e}")))?;
+        let mut f = File::open(&self.path).map_err(|e| Error::Io(format!("open {}: {e}", self.path.display())))?;
+        f.seek(SeekFrom::Start(start)).map_err(|e| Error::Io(format!("seek: {e}")))?;
+        f.read_exact(&mut buf).map_err(|e| Error::Io(format!("read tensor {name:?}: {e}")))?;
         Ok(buf)
     }
 }
 
-/// The shards of one split model, in split order (the metadata
-/// shard, `00001`, first) — `gguf_split_paths`, ported: given any
-/// shard's path, all shard paths; a file without the
-/// `-NNNNN-of-MMMMM.gguf` suffix is a model of one shard; a missing
-/// shard is an error that names it.
+/// The shards of one split model, in split order (the metadata shard, `00001`, first) — `gguf_split_paths`, ported: given any shard's path, all shard paths; a file without the `-NNNNN-of-MMMMM.gguf` suffix is a model of one shard; a missing shard is an error that names it.
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] naming the missing shard.
@@ -436,10 +359,7 @@ pub fn shard_paths(any: &Path) -> Result<Vec<PathBuf>> {
     };
     // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five
     // after it, then the extension — anything else is not a shard.
-    if at < 6
-        || name.as_bytes()[at - 6] != b'-'
-        || name.len() != at + 4 + 5 + 5
-        || !name[at + 9..].starts_with(".gguf")
+    if at < 6 || name.as_bytes()[at - 6] != b'-' || name.len() != at + 4 + 5 + 5 || !name[at + 9..].starts_with(".gguf")
     {
         return Ok(vec![any.to_path_buf()]);
     }
@@ -472,34 +392,25 @@ pub fn shard_paths(any: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The model families Strata's reader guards on
-/// (`model_family.hpp`): the GGUF architectures, their titles and
-/// the recognises-but-does-not-run refusals.
+/// The model families Strata's reader guards on (`model_family.hpp`): the GGUF architectures, their titles and the recognises-but-does-not-run refusals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelFamily {
-    /// Qwen3.8-Flash-Next and its fine-tunes / pruned variants
-    /// (Swift 1.5, the Coder) — `qwen4exp`.
+    /// Qwen3.8-Flash-Next and its fine-tunes / pruned variants (Swift 1.5, the Coder) — `qwen4exp`.
     Qwen4Exp,
     /// Qwen3.6-35B-A3B (Unsloth's MTP GGUFs) — `qwen35moe`.
     Qwen35Moe,
-    /// Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool
-    /// + 4-Module Engram + 5L DFly2) — `hy_v4_flash`.
+    /// Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2) — `hy_v4_flash`.
     Hy4Flash,
-    /// Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24→48
-    /// Looped MoE + SITU + AttnRes + ShortConv + DSpark) —
-    /// `inkling2*`.
+    /// Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24→48 Looped MoE + SITU + AttnRes + ShortConv + DSpark) — `inkling2*`.
     Inkling2Loop,
-    /// inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA,
-    /// 40 × 512-expert ALF-LB MoE with FWHT-128 slabs, `.strata`
-    /// v1.1) — `bailing_moe_v3*` / `ling_3_2_air`.
+    /// inclusionAI Ling-3.2-Air 100B-A6B (35 KDA + 7 absorbed MLA, 40 × 512-expert ALF-LB MoE with FWHT-128 slabs, `.strata` v1.1) — `bailing_moe_v3*` / `ling_3_2_air`.
     Ling32Air,
     /// An architecture string the engine does not know.
     Unknown,
 }
 
 impl ModelFamily {
-    /// The `general.architecture` string → family (the engine's
-    /// mapping, alias for alias).
+    /// The `general.architecture` string → family (the engine's mapping, alias for alias).
     #[must_use]
     pub fn from_arch(arch: &str) -> ModelFamily {
         match arch {
@@ -507,15 +418,12 @@ impl ModelFamily {
             "qwen35moe" => ModelFamily::Qwen35Moe,
             "hy_v4_flash" => ModelFamily::Hy4Flash,
             "inkling2" | "inkling2_loop" | "inkling2_loop_text" => ModelFamily::Inkling2Loop,
-            "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailing_moe_v3_vision" | "ling_3_2_air" => {
-                ModelFamily::Ling32Air
-            }
+            "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailing_moe_v3_vision" | "ling_3_2_air" => ModelFamily::Ling32Air,
             _ => ModelFamily::Unknown,
         }
     }
 
-    /// The canonical architecture string (also the metadata key
-    /// prefix: `<arch>.block_count`).
+    /// The canonical architecture string (also the metadata key prefix: `<arch>.block_count`).
     #[must_use]
     pub fn arch(self) -> &'static str {
         match self {
@@ -541,15 +449,13 @@ impl ModelFamily {
         }
     }
 
-    /// Whether the engine's build runs the family
-    /// (`model_family_runs`).
+    /// Whether the engine's build runs the family (`model_family_runs`).
     #[must_use]
     pub fn runs(self) -> bool {
         self == ModelFamily::Qwen4Exp
     }
 
-    /// The refusal for a recognised family the engine does not run
-    /// (empty when it runs it) — the engine's own words.
+    /// The refusal for a recognised family the engine does not run (empty when it runs it) — the engine's own words.
     #[must_use]
     pub fn not_supported(self) -> Option<String> {
         if self.runs() {
@@ -572,8 +478,7 @@ impl ModelFamily {
     }
 }
 
-/// Seek + bounded fixed-size reads (no slurping; counts and string
-/// lengths are checked against caps before allocation).
+/// Seek + bounded fixed-size reads (no slurping; counts and string lengths are checked against caps before allocation).
 struct BoundedReader<'a> {
     f: &'a mut File,
     pos: u64,
@@ -586,9 +491,7 @@ impl<'a> BoundedReader<'a> {
 
     fn take(&mut self, n: usize, what: &str) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; n];
-        self.f
-            .read_exact(&mut buf)
-            .map_err(|e| Error::Io(format!("short read on the GGUF {what}: {e}")))?;
+        self.f.read_exact(&mut buf).map_err(|e| Error::Io(format!("short read on the GGUF {what}: {e}")))?;
         self.pos += n as u64;
         Ok(buf)
     }
@@ -600,72 +503,45 @@ impl<'a> BoundedReader<'a> {
 
     fn u64(&mut self) -> Result<u64> {
         let b = self.take(8, "u64")?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
     fn string(&mut self, cap: u64) -> Result<String> {
         let n = self.u64()?;
-        ensure!(
-            n <= cap,
-            InvalidArgument,
-            "a GGUF string of {n} bytes (cap {cap})"
-        );
+        ensure!(n <= cap, InvalidArgument, "a GGUF string of {n} bytes (cap {cap})");
         let b = self.take(n as usize, "string")?;
         String::from_utf8(b).map_err(|e| Error::invalid(format!("a GGUF string is not UTF-8: {e}")))
     }
 }
 
-/// One metadata value (arrays bounded to `depth` < 4, element count
-/// capped).
+/// One metadata value (arrays bounded to `depth` < 4, element count capped).
 fn read_value(r: &mut BoundedReader<'_>, depth: u32) -> Result<MetaValue> {
     ensure!(depth < 4, InvalidArgument, "GGUF arrays nested past 3");
     let ty = r.u32()?;
     Ok(match ty {
         value_type::U8 => MetaValue::U8(r.take(1, "u8")?[0]),
         value_type::I8 => MetaValue::I8(r.take(1, "i8")?[0] as i8),
-        value_type::U16 => {
-            MetaValue::U16(u16::from_le_bytes(r.take(2, "u16")?.try_into().expect("2")))
-        }
-        value_type::I16 => {
-            MetaValue::I16(i16::from_le_bytes(r.take(2, "i16")?.try_into().expect("2")))
-        }
+        value_type::U16 => MetaValue::U16(u16::from_le_bytes(r.take(2, "u16")?.try_into().expect("2"))),
+        value_type::I16 => MetaValue::I16(i16::from_le_bytes(r.take(2, "i16")?.try_into().expect("2"))),
         value_type::U32 => MetaValue::U32(r.u32()?),
-        value_type::I32 => {
-            MetaValue::I32(i32::from_le_bytes(r.take(4, "i32")?.try_into().expect("4")))
-        }
-        value_type::F32 => {
-            MetaValue::F32(f32::from_le_bytes(r.take(4, "f32")?.try_into().expect("4")))
-        }
+        value_type::I32 => MetaValue::I32(i32::from_le_bytes(r.take(4, "i32")?.try_into().expect("4"))),
+        value_type::F32 => MetaValue::F32(f32::from_le_bytes(r.take(4, "f32")?.try_into().expect("4"))),
         value_type::BOOL => MetaValue::Bool(r.take(1, "bool")?[0] != 0),
         value_type::STRING => MetaValue::Str(r.string(MAX_STRING_BYTES)?),
         value_type::U64 => MetaValue::U64(r.u64()?),
-        value_type::I64 => {
-            MetaValue::I64(i64::from_le_bytes(r.take(8, "i64")?.try_into().expect("8")))
-        }
-        value_type::F64 => {
-            MetaValue::F64(f64::from_le_bytes(r.take(8, "f64")?.try_into().expect("8")))
-        }
+        value_type::I64 => MetaValue::I64(i64::from_le_bytes(r.take(8, "i64")?.try_into().expect("8"))),
+        value_type::F64 => MetaValue::F64(f64::from_le_bytes(r.take(8, "f64")?.try_into().expect("8"))),
         value_type::ARRAY => {
             let elem_ty = r.u32()?;
             let n = r.u64()?;
-            ensure!(
-                n <= MAX_KV_PAIRS,
-                InvalidArgument,
-                "a GGUF array of {n} elements (cap {MAX_KV_PAIRS})"
-            );
+            ensure!(n <= MAX_KV_PAIRS, InvalidArgument, "a GGUF array of {n} elements (cap {MAX_KV_PAIRS})");
             let mut items = Vec::new();
             for _ in 0..n {
                 items.push(read_typed(r, elem_ty, depth + 1)?);
             }
             MetaValue::Arr(items)
         }
-        other => {
-            return Err(Error::invalid(format!(
-                "GGUF metadata value type {other} is not one of v3's (0..=12)"
-            )))
-        }
+        other => return Err(Error::invalid(format!("GGUF metadata value type {other} is not one of v3's (0..=12)"))),
     })
 }
 
@@ -679,33 +555,17 @@ fn read_typed(r: &mut BoundedReader<'_>, ty: u32, depth: u32) -> Result<MetaValu
     Ok(match ty {
         value_type::U8 => MetaValue::U8(r.take(1, "u8")?[0]),
         value_type::I8 => MetaValue::I8(r.take(1, "i8")?[0] as i8),
-        value_type::U16 => {
-            MetaValue::U16(u16::from_le_bytes(r.take(2, "u16")?.try_into().expect("2")))
-        }
-        value_type::I16 => {
-            MetaValue::I16(i16::from_le_bytes(r.take(2, "i16")?.try_into().expect("2")))
-        }
+        value_type::U16 => MetaValue::U16(u16::from_le_bytes(r.take(2, "u16")?.try_into().expect("2"))),
+        value_type::I16 => MetaValue::I16(i16::from_le_bytes(r.take(2, "i16")?.try_into().expect("2"))),
         value_type::U32 => MetaValue::U32(r.u32()?),
-        value_type::I32 => {
-            MetaValue::I32(i32::from_le_bytes(r.take(4, "i32")?.try_into().expect("4")))
-        }
-        value_type::F32 => {
-            MetaValue::F32(f32::from_le_bytes(r.take(4, "f32")?.try_into().expect("4")))
-        }
+        value_type::I32 => MetaValue::I32(i32::from_le_bytes(r.take(4, "i32")?.try_into().expect("4"))),
+        value_type::F32 => MetaValue::F32(f32::from_le_bytes(r.take(4, "f32")?.try_into().expect("4"))),
         value_type::BOOL => MetaValue::Bool(r.take(1, "bool")?[0] != 0),
         value_type::STRING => MetaValue::Str(r.string(MAX_STRING_BYTES)?),
         value_type::U64 => MetaValue::U64(r.u64()?),
-        value_type::I64 => {
-            MetaValue::I64(i64::from_le_bytes(r.take(8, "i64")?.try_into().expect("8")))
-        }
-        value_type::F64 => {
-            MetaValue::F64(f64::from_le_bytes(r.take(8, "f64")?.try_into().expect("8")))
-        }
-        other => {
-            return Err(Error::invalid(format!(
-                "GGUF array element type {other} is not one of v3's (0..=12)"
-            )))
-        }
+        value_type::I64 => MetaValue::I64(i64::from_le_bytes(r.take(8, "i64")?.try_into().expect("8"))),
+        value_type::F64 => MetaValue::F64(f64::from_le_bytes(r.take(8, "f64")?.try_into().expect("8"))),
+        other => return Err(Error::invalid(format!("GGUF array element type {other} is not one of v3's (0..=12)"))),
     })
 }
 

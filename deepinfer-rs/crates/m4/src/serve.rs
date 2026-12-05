@@ -1,8 +1,4 @@
-//! The paged MSA2 serving pipeline — the e2e seam that ties the
-//! lookahead feeder (Eq. 6), the compressed indexer (Eq. 3–5), the
-//! packed-u32 TopK, the MFlashKV planner/prefetch timeline
-//! (§3.3.2 Figure 11) and the speculative online-softmax kernel
-//! (§3.3.1) into one per-token decode loop.
+//! The paged MSA2 serving pipeline — the e2e seam that ties the lookahead feeder (Eq. 6), the compressed indexer (Eq. 3–5), the packed-u32 TopK, the MFlashKV planner/prefetch timeline (§3.3.2 Figure 11) and the speculative online-softmax kernel (§3.3.1) into one per-token decode loop.
 //!
 //! ## The modeled stack (per decode step, token at position `p`)
 //!
@@ -34,13 +30,10 @@
 //!
 //! ## Determinism
 //!
-//! Every stage is a deterministic function of the committed history:
-//! the same token sequence produces bit-identical outputs, cache
-//! state and telemetry (the replay golden).
+//! Every stage is a deterministic function of the committed history: the same token sequence produces bit-identical outputs, cache state and telemetry (the replay golden).
 
 use crate::attn::{
-    project_c_rows, project_main_queries, project_output, selected_attention_speculative,
-    SpeculativeStats,
+    project_c_rows, project_main_queries, project_output, selected_attention_speculative, SpeculativeStats,
 };
 use crate::config::Msa2Config;
 use crate::indexer::{index_key_rows, index_query_rows, scores_over_pooled, IndexKeyState};
@@ -53,8 +46,7 @@ use deepinfer_core::norm::rmsnorm;
 use deepinfer_core::rope::Rope;
 use deepinfer_core::{ensure, Result};
 
-/// One layer's serving state: its weights, its compressed index-key
-/// cache and its hot-tail block buffer.
+/// One layer's serving state: its weights, its compressed index-key cache and its hot-tail block buffer.
 #[derive(Debug, Clone)]
 struct ServingLayer {
     w: Msa2Weights,
@@ -70,9 +62,7 @@ struct Planned {
     order_desc: Vec<i32>,
 }
 
-/// The paged MSA2 serving stack (single request, `n_layers` attention
-/// layers — the M4 operating point is 68; the reference models any
-/// count `>= 1`).
+/// The paged MSA2 serving stack (single request, `n_layers` attention layers — the M4 operating point is 68; the reference models any count `>= 1`).
 #[derive(Debug, Clone)]
 pub struct Msa2Serving {
     cfg: Msa2Config,
@@ -89,14 +79,10 @@ pub struct Msa2Serving {
 }
 
 impl Msa2Serving {
-    /// Builds the stack: `n_layers` attention layers with
-    /// Philox-deterministic weights (`seed`), an MFlashKV manager
-    /// with `slot_capacity` HBM slots and `io_latency_ticks` page
-    /// latency.
+    /// Builds the stack: `n_layers` attention layers with Philox-deterministic weights (`seed`), an MFlashKV manager with `slot_capacity` HBM slots and `io_latency_ticks` page latency.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on `n_layers == 0`;
-    /// propagates the constructor validations.
+    /// [`deepinfer_core::Error::InvalidArgument`] on `n_layers == 0`; propagates the constructor validations.
     pub fn new(
         cfg: &Msa2Config,
         n_layers: usize,
@@ -104,36 +90,16 @@ impl Msa2Serving {
         io_latency_ticks: u64,
         seed: u64,
     ) -> Result<Self> {
-        ensure!(
-            n_layers >= 1,
-            InvalidArgument,
-            "n_layers must be >= 1 (M4: 68)"
-        );
+        ensure!(n_layers >= 1, InvalidArgument, "n_layers must be >= 1 (M4: 68)");
         cfg.validate()?;
-        let rope_m = Rope::new(
-            cfg.rotary_dim,
-            cfg.rope_style,
-            cfg.rope_base,
-            None,
-            cfg.max_position,
-        )?;
-        let rope_i = Rope::new(
-            cfg.index_rotary_dim,
-            cfg.rope_style,
-            cfg.rope_base,
-            None,
-            cfg.max_position,
-        )?;
+        let rope_m = Rope::new(cfg.rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position)?;
+        let rope_i = Rope::new(cfg.index_rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position)?;
         let mut rng = deepinfer_core::rng::Philox::new(seed, 0x4D4);
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             let w = Msa2Weights::from_config(cfg, &mut rng);
             let index = IndexKeyState::new(cfg.index_dim, cfg.compress_window, &w.qhat)?;
-            layers.push(ServingLayer {
-                w,
-                index,
-                tail: Vec::new(),
-            });
+            layers.push(ServingLayer { w, index, tail: Vec::new() });
         }
         Ok(Msa2Serving {
             cfg: cfg.clone(),
@@ -163,15 +129,11 @@ impl Msa2Serving {
         &self.feeder
     }
 
-    /// Commits one token's shared-KV row: project `x_normed` (the
-    /// layer's normalized input) to `c`, rotate at `position`, and
-    /// maintain the hot tail (a slot-cache upsert; the SSD page is
-    /// written at block completion).
+    /// Commits one token's shared-KV row: project `x_normed` (the layer's normalized input) to `c`, rotate at `position`, and maintain the hot tail (a slot-cache upsert; the SSD page is written at block completion).
     fn commit_kv_row(&mut self, l: usize, x_normed: &[f32], position: u32) -> Result<()> {
         let (dh, bsz) = (self.cfg.head_dim, self.cfg.block_size);
         let mut row = project_c_rows(&self.layers[l].w, &self.cfg, x_normed, 1)?;
-        self.rope_m
-            .apply_at(std::slice::from_ref(&position), &mut row, dh, 0)?;
+        self.rope_m.apply_at(std::slice::from_ref(&position), &mut row, dh, 0)?;
         let block = (position as usize / bsz) as u32;
         if position as usize % bsz == 0 {
             self.layers[l].tail.clear();
@@ -180,24 +142,15 @@ impl Msa2Serving {
         // Disjoint-field borrow: the tail read vs. the manager write
         // (no per-token clone of the hot tail).
         if self.layers[l].tail.len() == bsz * dh {
-            self.kv
-                .commit_block(l as u32, block, &self.layers[l].tail)?;
+            self.kv.commit_block(l as u32, block, &self.layers[l].tail)?;
         } else {
             self.kv.upsert_slot(l as u32, block, &self.layers[l].tail)?;
         }
         Ok(())
     }
 
-    /// Computes layer `l`'s selection for the query at `position`
-    /// from an index input, appends the layer's index key for
-    /// `position` derived from the SAME input, and plans the reads.
-    fn plan_selection(
-        &mut self,
-        l: usize,
-        idx_in: &[f32],
-        position: u32,
-        doc: u64,
-    ) -> Result<Planned> {
+    /// Computes layer `l`'s selection for the query at `position` from an index input, appends the layer's index key for `position` derived from the SAME input, and plans the reads.
+    fn plan_selection(&mut self, l: usize, idx_in: &[f32], position: u32, doc: u64) -> Result<Planned> {
         let pos = [position];
         let k = index_key_rows(&self.layers[l].w, &self.cfg, &self.rope_i, idx_in, 1, &pos)?;
         self.layers[l].index.append(&k, doc)?;
@@ -206,39 +159,18 @@ impl Msa2Serving {
         let n_blocks = self.layers[l].index.rows().div_ceil(self.cfg.block_size);
         let sel = select_blocks(&scores, 1, n_blocks, &self.cfg, &pos)?;
         self.submit(l, &sel)?;
-        Ok(Planned {
-            blocks: sel[0].blocks.clone(),
-            order_desc: sel[0].order_desc.clone(),
-        })
+        Ok(Planned { blocks: sel[0].blocks.clone(), order_desc: sel[0].order_desc.clone() })
     }
 
     /// Submits a selection to MFlashKV (dedupe, reserve, submit).
     ///
-    /// The prefetch list keeps only blocks that can be resolved at
-    /// plan time — resident (a hit) or SSD-backed (a prefetchable
-    /// miss). The query's own block may still be the trailing partial
-    /// hot tail at lookahead-plan time (its rows are upserted later
-    /// in this very decode step, before the consuming attention, so
-    /// nothing needs prefetching); skipping it there is safe because
-    /// it IS in the returned `Planned::blocks` and is guaranteed
-    /// resident at attention time (the upsert immediately precedes
-    /// `attend` in the layer loop).
+    /// The prefetch list keeps only blocks that can be resolved at plan time — resident (a hit) or SSD-backed (a prefetchable miss). The query's own block may still be the trailing partial hot tail at lookahead-plan time (its rows are upserted later in this very decode step, before the consuming attention, so nothing needs prefetching); skipping it there is safe because it IS in the returned `Planned::blocks` and is guaranteed resident at attention time (the upsert immediately precedes `attend` in the layer loop).
     ///
-    /// Persistent pins cover the session's sink blocks only
-    /// (§3.3.2 "pinned sink and local blocks" — the local blocks are
-    /// protected by construction: the hot tail is upserted directly
-    /// before its attention, and complete historical local blocks are
-    /// re-planned every step): pinning the own block persistently
-    /// would accumulate a pin per visited block and exhaust the slot
-    /// cache on long sessions.
+    /// Persistent pins cover the session's sink blocks only (§3.3.2 "pinned sink and local blocks" — the local blocks are protected by construction: the hot tail is upserted directly before its attention, and complete historical local blocks are re-planned every step): pinning the own block persistently would accumulate a pin per visited block and exhaust the slot cache on long sessions.
     fn submit(&mut self, l: usize, sel: &[BlockSelection]) -> Result<()> {
         let l32 = l as u32;
-        let mut blocks: Vec<u32> = sel
-            .iter()
-            .flat_map(|s| s.blocks.iter().copied())
-            .filter(|b| *b >= 0)
-            .map(|b| b as u32)
-            .collect();
+        let mut blocks: Vec<u32> =
+            sel.iter().flat_map(|s| s.blocks.iter().copied()).filter(|b| *b >= 0).map(|b| b as u32).collect();
         blocks.sort_unstable();
         blocks.dedup();
         blocks.retain(|&b| self.kv.is_plannable(l32, b));
@@ -248,15 +180,11 @@ impl Msa2Serving {
         // Session-persistent pins: the sink blocks (always selected,
         // hence hit-or-reserved inside plan_and_submit — pinning
         // there is safe).
-        let pins: Vec<u32> = (0..self.cfg.sink_blocks as u32)
-            .filter(|b| blocks.contains(b))
-            .collect();
+        let pins: Vec<u32> = (0..self.cfg.sink_blocks as u32).filter(|b| blocks.contains(b)).collect();
         self.kv.plan_and_submit(l32, &blocks, &pins).map(|_| ())
     }
 
-    /// The attention half of one layer: selection -> ensure_ready ->
-    /// speculative attention -> output projection, returning
-    /// `x_{l+1}`.
+    /// The attention half of one layer: selection -> ensure_ready -> speculative attention -> output projection, returning `x_{l+1}`.
     fn attend(&mut self, l: usize, x: &mut [f32], x_normed: &[f32], position: u32) -> Result<()> {
         let planned = match self.pending[l].take() {
             Some(p) => p,
@@ -265,13 +193,7 @@ impl Msa2Serving {
                 self.plan_selection(l, x_normed, position, self.doc_of(position))?
             }
         };
-        let block_ids: Vec<u32> = planned
-            .blocks
-            .iter()
-            .copied()
-            .filter(|b| *b >= 0)
-            .map(|b| b as u32)
-            .collect();
+        let block_ids: Vec<u32> = planned.blocks.iter().copied().filter(|b| *b >= 0).map(|b| b as u32).collect();
         self.kv.ensure_ready(l as u32, &block_ids)?;
         let q = project_main_queries(
             &self.layers[l].w,
@@ -312,22 +234,13 @@ impl Msa2Serving {
         0
     }
 
-    /// Prefill: commits `x_hidden` (`[n, hidden]`, absolute positions
-    /// `[0, n)`) and runs the L-layer attention pass over all `n`
-    /// query positions. Returns the final residual (`[n, hidden]`).
+    /// Prefill: commits `x_hidden` (`[n, hidden]`, absolute positions `[0, n)`) and runs the L-layer attention pass over all `n` query positions. Returns the final residual (`[n, hidden]`).
     ///
     /// # Errors
-    /// Propagates the stage validations; adds
-    /// [`deepinfer_core::Error::OutOfRange`] when the positions
-    /// exceed the rope cache.
+    /// Propagates the stage validations; adds [`deepinfer_core::Error::OutOfRange`] when the positions exceed the rope cache.
     pub fn prefill(&mut self, x_hidden: &[f32], docs: &[u64]) -> Result<Vec<f32>> {
         let (n, hidden) = self.shape_of(x_hidden)?;
-        ensure!(
-            docs.len() == n,
-            DimensionMismatch,
-            "docs has {} entries, expected n = {n}",
-            docs.len()
-        );
+        ensure!(docs.len() == n, DimensionMismatch, "docs has {} entries, expected n = {n}", docs.len());
         ensure!(
             self.committed == 0,
             InvalidArgument,
@@ -350,18 +263,13 @@ impl Msa2Serving {
             main_in.clear();
             main_in.extend_from_slice(&x);
             for r in 0..n {
-                rmsnorm(
-                    &mut main_in[r * hidden..(r + 1) * hidden],
-                    &self.layers[l].w.attn_norm_w,
-                    NORM_EPS,
-                );
+                rmsnorm(&mut main_in[r * hidden..(r + 1) * hidden], &self.layers[l].w.attn_norm_w, NORM_EPS);
             }
             // Commit the KV rows (pages at block completion) and
             // seed the trailing-partial tail buffer for decode.
             let c = project_c_rows(&self.layers[l].w, &self.cfg, &main_in, n)?;
             let mut c = c;
-            self.rope_m
-                .apply_at(&positions, &mut c, self.cfg.head_dim, 0)?;
+            self.rope_m.apply_at(&positions, &mut c, self.cfg.head_dim, 0)?;
             for b in 0..n.div_ceil(self.cfg.block_size) {
                 let s = b * self.cfg.block_size * self.cfg.head_dim;
                 let e = ((b + 1) * self.cfg.block_size).min(n) * self.cfg.head_dim;
@@ -372,63 +280,32 @@ impl Msa2Serving {
             // Index keys from the Eq. 6 input: l >= m reads the
             // feeder (x'_{l-m}); l < m uses the layer's own input.
             let idx_in: Vec<f32> = if l >= self.cfg.lookahead {
-                self.feeder
-                    .index_input(l, None, &self.layers[l].w.attn_norm_w)?
+                self.feeder.index_input(l, None, &self.layers[l].w.attn_norm_w)?
             } else {
                 main_in.clone()
             };
-            let ik = index_key_rows(
-                &self.layers[l].w,
-                &self.cfg,
-                &self.rope_i,
-                &idx_in,
-                n,
-                &positions,
-            )?;
+            let ik = index_key_rows(&self.layers[l].w, &self.cfg, &self.rope_i, &idx_in, n, &positions)?;
             for (r, &doc) in docs.iter().enumerate() {
-                self.layers[l].index.append(
-                    &ik[r * self.cfg.index_dim..(r + 1) * self.cfg.index_dim],
-                    doc,
-                )?;
+                self.layers[l].index.append(&ik[r * self.cfg.index_dim..(r + 1) * self.cfg.index_dim], doc)?;
             }
             // The batch selection over all n positions; plan the
             // union (the planner dedupes across query positions).
-            let iq = index_query_rows(
-                &self.layers[l].w,
-                &self.cfg,
-                &self.rope_i,
-                &idx_in,
-                n,
-                &positions,
-            )?;
+            let iq = index_query_rows(&self.layers[l].w, &self.cfg, &self.rope_i, &idx_in, n, &positions)?;
             let scores = scores_over_pooled(&self.cfg, &self.layers[l].index, &iq, n, &positions)?;
             let n_blocks = self.layers[l].index.rows().div_ceil(self.cfg.block_size);
             let sel = select_blocks(&scores, n, n_blocks, &self.cfg, &positions)?;
             // The layer-0 sink pins: pin block 0 persistently once.
-            let mut union: Vec<u32> = sel
-                .iter()
-                .flat_map(|s| s.blocks.iter().copied())
-                .filter(|b| *b >= 0)
-                .map(|b| b as u32)
-                .collect();
+            let mut union: Vec<u32> =
+                sel.iter().flat_map(|s| s.blocks.iter().copied()).filter(|b| *b >= 0).map(|b| b as u32).collect();
             union.sort_unstable();
             union.dedup();
-            let pins: Vec<u32> = (0..self.cfg.sink_blocks as u32)
-                .filter(|b| union.contains(b))
-                .collect();
+            let pins: Vec<u32> = (0..self.cfg.sink_blocks as u32).filter(|b| union.contains(b)).collect();
             if !union.is_empty() {
                 self.kv.plan_and_submit(l as u32, &union, &pins)?;
                 self.kv.ensure_ready(l as u32, &union)?;
             }
             // Attention over the batch.
-            let q = project_main_queries(
-                &self.layers[l].w,
-                &self.cfg,
-                &self.rope_m,
-                &main_in,
-                n,
-                &positions,
-            )?;
+            let q = project_main_queries(&self.layers[l].w, &self.cfg, &self.rope_m, &main_in, n, &positions)?;
             let selections: Vec<Vec<i32>> = sel.iter().map(|s| s.blocks.clone()).collect();
             let orders: Vec<Vec<i32>> = sel.iter().map(|s| s.order_desc.clone()).collect();
             {
@@ -464,14 +341,10 @@ impl Msa2Serving {
         Ok(x)
     }
 
-    /// One decode step: commits the token at absolute position
-    /// `self.committed` and runs the L-layer pass. Returns the final
-    /// residual row.
+    /// One decode step: commits the token at absolute position `self.committed` and runs the L-layer pass. Returns the final residual row.
     ///
     /// # Errors
-    /// Propagates the stage validations; adds
-    /// [`deepinfer_core::Error::OutOfRange`] beyond the rope cache
-    /// and the 16-bit block-ID capacity.
+    /// Propagates the stage validations; adds [`deepinfer_core::Error::OutOfRange`] beyond the rope cache and the 16-bit block-ID capacity.
     pub fn decode_step(&mut self, x_row: &[f32]) -> Result<Vec<f32>> {
         let hidden = self.cfg.hidden_size;
         ensure!(
@@ -513,9 +386,7 @@ impl Msa2Serving {
             self.feeder.observe(l, &x)?;
             if l + self.cfg.lookahead < self.layers.len() {
                 let l2 = l + self.cfg.lookahead;
-                let idx_in = self
-                    .feeder
-                    .index_input(l2, None, &self.layers[l2].w.attn_norm_w)?;
+                let idx_in = self.feeder.index_input(l2, None, &self.layers[l2].w.attn_norm_w)?;
                 let planned = self.plan_selection(l2, &idx_in, position, doc)?;
                 self.pending[l2] = Some(planned);
             }
@@ -589,11 +460,7 @@ mod tests {
         let (b, outs_b) = run(4096, 2);
         assert_eq!(outs_a, outs_b, "replay is bit-identical");
         assert_eq!(a.spec_stats, b.spec_stats);
-        assert_eq!(
-            a.kv().io().wait_ticks,
-            0,
-            "all-resident: no reads, no waits"
-        );
+        assert_eq!(a.kv().io().wait_ticks, 0, "all-resident: no reads, no waits");
         assert_eq!(a.kv().io().completed, a.kv().io().submitted);
         // 48 prefill + 32 decode tokens.
         assert_eq!(a.committed(), 80);
@@ -666,10 +533,7 @@ mod tests {
         let row = random_vec(&mut rng, cfg.hidden_size, 1.0);
         let out = s.decode_step(&row).unwrap();
         assert_eq!(out.len(), cfg.hidden_size);
-        assert!(
-            s.kv().slots().hits > before,
-            "decode plans hit the warm cache"
-        );
+        assert!(s.kv().slots().hits > before, "decode plans hit the warm cache");
         assert_eq!(s.committed(), 21);
     }
 

@@ -1,12 +1,10 @@
-//! Shared test-only reference implementations ("naive" transcriptions of
-//! the FlashMLA semantics) and small-config helpers.
+//! Shared test-only reference implementations ("naive" transcriptions of the FlashMLA semantics) and small-config helpers.
 
 use crate::cache::MlaPagedCache;
 use crate::config::{CacheFormat, MlaConfig};
 use deepinfer_core::math::dot;
 
-/// A small but fully-featured MLA config for tests (head_dim 64 = latent
-/// 48 + rope 16; widths chosen so every format's divisibility holds).
+/// A small but fully-featured MLA config for tests (head_dim 64 = latent 48 + rope 16; widths chosen so every format's divisibility holds).
 pub(crate) fn small_cfg(cache: CacheFormat, max_pages: usize) -> MlaConfig {
     MlaConfig {
         hidden_size: 32,
@@ -25,14 +23,8 @@ pub(crate) fn small_cfg(cache: CacheFormat, max_pages: usize) -> MlaConfig {
     }
 }
 
-/// Builds a paged cache holding `rows` appended to one fresh sequence
-/// (pages allocated in order, so physical index == logical position).
-pub(crate) fn build_cache(
-    format: CacheFormat,
-    rows: &[Vec<f32>],
-    seq: u32,
-    max_pages: usize,
-) -> MlaPagedCache {
+/// Builds a paged cache holding `rows` appended to one fresh sequence (pages allocated in order, so physical index == logical position).
+pub(crate) fn build_cache(format: CacheFormat, rows: &[Vec<f32>], seq: u32, max_pages: usize) -> MlaPagedCache {
     let mut cache = MlaPagedCache::new(format, 64, max_pages);
     for row in rows {
         cache.append(seq, row).unwrap();
@@ -40,11 +32,7 @@ pub(crate) fn build_cache(
     cache
 }
 
-/// Naive single-pass decode reference: gathers the selected rows from the
-/// cache (dequantized), computes full softmax per (batch, query, head)
-/// and the weighted sum. Mirrors the FlashMLA decode contract including
-/// the empty-selection edge case (`lse = +inf`, zero output) and the
-/// `attn_sink` epilogue.
+/// Naive single-pass decode reference: gathers the selected rows from the cache (dequantized), computes full softmax per (batch, query, head) and the weighted sum. Mirrors the FlashMLA decode contract including the empty-selection edge case (`lse = +inf`, zero output) and the `attn_sink` epilogue.
 pub(crate) fn naive_decode(
     q: &[f32],
     cache: &MlaPagedCache,
@@ -79,12 +67,7 @@ pub(crate) fn naive_decode(
                 let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
                 let sum: f32 = exps.iter().sum();
                 for j in 0..d {
-                    out[obase + j] = rows
-                        .iter()
-                        .zip(exps.iter())
-                        .map(|(r, &e)| e * r[j])
-                        .sum::<f32>()
-                        / sum;
+                    out[obase + j] = rows.iter().zip(exps.iter()).map(|(r, &e)| e * r[j]).sum::<f32>() / sum;
                 }
                 lse[li] = m + sum.ln();
                 if let Some(sk) = sink {
@@ -99,9 +82,7 @@ pub(crate) fn naive_decode(
     (out, lse)
 }
 
-/// Naive direct transcription of the FlashMLA README sparse-prefill
-/// pseudocode (gather, mask, softmax, PV) including `topk_length`,
-/// the empty-selection edge case and the `attn_sink` epilogue.
+/// Naive direct transcription of the FlashMLA README sparse-prefill pseudocode (gather, mask, softmax, PV) including `topk_length`, the empty-selection edge case and the `attn_sink` epilogue.
 pub(crate) fn naive_sparse_prefill(
     q: &[f32],
     kv: &[f32],
@@ -128,15 +109,8 @@ pub(crate) fn naive_sparse_prefill(
                 raw < 0 || (raw as usize) >= s_kv || t >= valid_len
             })
             .collect();
-        let remapped: Vec<usize> = (0..topk)
-            .map(|t| {
-                if invalid[t] {
-                    0
-                } else {
-                    indices[i * topk + t] as usize
-                }
-            })
-            .collect();
+        let remapped: Vec<usize> =
+            (0..topk).map(|t| if invalid[t] { 0 } else { indices[i * topk + t] as usize }).collect();
         // focused_kv = kv2[indices]
         let focused: Vec<&[f32]> = remapped.iter().map(|&j| &kv[j * d..(j + 1) * d]).collect();
         for hi in 0..h {
@@ -179,8 +153,7 @@ pub(crate) fn naive_sparse_prefill(
     (out, max_logits, lse)
 }
 
-/// Naive causal dense prefill: per (query, head) full softmax over the
-/// causal key range `[0, min(i + q_offset + 1, s_kv))`.
+/// Naive causal dense prefill: per (query, head) full softmax over the causal key range `[0, min(i + q_offset + 1, s_kv))`.
 pub(crate) fn naive_dense_prefill(
     q: &[f32],
     kv: &[f32],
@@ -200,9 +173,7 @@ pub(crate) fn naive_dense_prefill(
                 continue;
             }
             let q_row = &q[obase..obase + d];
-            let scores: Vec<f32> = (0..limit)
-                .map(|k| dot(q_row, &kv[k * d..(k + 1) * d]) * sm_scale)
-                .collect();
+            let scores: Vec<f32> = (0..limit).map(|k| dot(q_row, &kv[k * d..(k + 1) * d]) * sm_scale).collect();
             let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
             let sum: f32 = exps.iter().sum();

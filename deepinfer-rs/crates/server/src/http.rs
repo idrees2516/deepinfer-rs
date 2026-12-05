@@ -1,5 +1,4 @@
-//! A dependency-free HTTP/1.1 server: request parsing, response and SSE
-//! writing, keep-alive, hard limits and timeouts.
+//! A dependency-free HTTP/1.1 server: request parsing, response and SSE writing, keep-alive, hard limits and timeouts.
 //!
 //! Scope (what an OpenAI-compatible LLM endpoint actually needs):
 //! * `GET`/`POST`/`OPTIONS` with `Content-Length` bodies. Chunked
@@ -13,10 +12,7 @@
 //!   `flush()` after every event so tokens reach the client as they are
 //!   generated.
 //!
-//! Everything is bounded: header bytes, body bytes, request-line length,
-//! per-connection request count and the number of concurrent
-//! connections. The parser is a strict state machine over bytes — no
-//! panics on malformed input, only [`HttpError`] responses.
+//! Everything is bounded: header bytes, body bytes, request-line length, per-connection request count and the number of concurrent connections. The parser is a strict state machine over bytes — no panics on malformed input, only [`HttpError`] responses.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -38,8 +34,7 @@ pub struct HttpRequest {
     pub method: String,
     /// Percent-decoded path (no query string).
     pub path: String,
-    /// Raw query string (`""` when absent) — decode per-value with
-    /// [`decode_query_value`].
+    /// Raw query string (`""` when absent) — decode per-value with [`decode_query_value`].
     pub query: String,
     /// Header names lowercased, order preserved.
     pub headers: Vec<(String, String)>,
@@ -51,17 +46,12 @@ impl HttpRequest {
     /// First value of a header (case-insensitive), if present.
     pub fn header(&self, name: &str) -> Option<&str> {
         let lname = name.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(k, _)| *k == lname)
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| *k == lname).map(|(_, v)| v.as_str())
     }
 
     /// Bearer token from `Authorization: Bearer <token>`, if present.
     pub fn bearer_token(&self) -> Option<&str> {
-        self.header("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|t| t.trim())
+        self.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(|t| t.trim())
     }
 }
 
@@ -126,8 +116,7 @@ impl HttpError {
     }
 }
 
-/// Reads one CRLF-terminated line (excluding the terminator) with a hard
-/// byte cap. `Ok(None)` = orderly EOF before any byte.
+/// Reads one CRLF-terminated line (excluding the terminator) with a hard byte cap. `Ok(None)` = orderly EOF before any byte.
 fn read_line(stream: &mut TcpStream, cap: usize) -> Result<Option<String>> {
     let mut line: Vec<u8> = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
@@ -150,10 +139,7 @@ fn read_line(stream: &mut TcpStream, cap: usize) -> Result<Option<String>> {
                 ensure!(line.len() < cap, InvalidArgument, "line exceeds cap");
                 line.push(byte[0]);
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                 return Err(Error::invalid("read timeout"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -177,16 +163,11 @@ fn read_exact_n(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Parses one request off `stream`. `max_body` bounds `Content-Length`.
-/// `Ok(None)` = orderly close before a request started.
+/// Parses one request off `stream`. `max_body` bounds `Content-Length`. `Ok(None)` = orderly close before a request started.
 ///
 /// # Errors
-/// [`Error::InvalidArgument`] carrying [`HttpError`] semantics — callers
-/// map failures with [`HttpError`] directly instead of re-parsing.
-pub fn read_request(
-    stream: &mut TcpStream,
-    max_body: usize,
-) -> std::result::Result<Option<HttpRequest>, HttpError> {
+/// [`Error::InvalidArgument`] carrying [`HttpError`] semantics — callers map failures with [`HttpError`] directly instead of re-parsing.
+pub fn read_request(stream: &mut TcpStream, max_body: usize) -> std::result::Result<Option<HttpRequest>, HttpError> {
     // ---- request line ----
     let line = match read_line(stream, MAX_REQUEST_LINE) {
         Ok(None) => return Ok(None),
@@ -236,11 +217,7 @@ fn parse_from_request_line(
             break;
         }
         total += hline.len() + 2;
-        ensure!(
-            total <= MAX_HEADER_BYTES,
-            InvalidArgument,
-            "header block too large"
-        );
+        ensure!(total <= MAX_HEADER_BYTES, InvalidArgument, "header block too large");
         let (name, value) = match hline.split_once(':') {
             Some((n, v)) => (n.trim().to_ascii_lowercase(), v.trim().to_string()),
             None => return Err(Error::invalid("malformed header line")),
@@ -251,12 +228,7 @@ fn parse_from_request_line(
         headers.push((name, value));
     }
 
-    let find = |k: &str| -> Option<&str> {
-        headers
-            .iter()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.as_str())
-    };
+    let find = |k: &str| -> Option<&str> { headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()) };
 
     // Transfer-Encoding: only the identity (absent) is supported.
     if let Some(te) = find("transfer-encoding") {
@@ -268,9 +240,7 @@ fn parse_from_request_line(
     // ---- 100-continue ----
     if let Some(expect) = find("expect") {
         if expect.eq_ignore_ascii_case("100-continue") {
-            stream
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .map_err(|_| Error::invalid("continue write failed"))?;
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").map_err(|_| Error::invalid("continue write failed"))?;
             stream.flush().ok();
         }
     }
@@ -278,16 +248,11 @@ fn parse_from_request_line(
     // ---- body ----
     let len = match find("content-length") {
         None => 0usize,
-        Some(v) => v
-            .parse::<usize>()
-            .map_err(|_| Error::invalid("bad content-length"))?,
+        Some(v) => v.parse::<usize>().map_err(|_| Error::invalid("bad content-length"))?,
     };
     ensure!(len <= max_body, InvalidArgument, "body too large");
-    let body = if len > 0 {
-        read_exact_n(stream, len).map_err(|_| Error::invalid("body read failed"))?
-    } else {
-        Vec::new()
-    };
+    let body =
+        if len > 0 { read_exact_n(stream, len).map_err(|_| Error::invalid("body read failed"))? } else { Vec::new() };
 
     // ---- target -> path + query ----
     let (raw_path, query) = match target.split_once('?') {
@@ -296,13 +261,7 @@ fn parse_from_request_line(
     };
     let path = percent_decode(raw_path)?;
 
-    Ok(Some(HttpRequest {
-        method: method.to_ascii_uppercase(),
-        path,
-        query,
-        headers,
-        body,
-    }))
+    Ok(Some(HttpRequest { method: method.to_ascii_uppercase(), path, query, headers, body }))
 }
 
 fn map_io(e: Error) -> HttpError {
@@ -320,19 +279,14 @@ fn map_io(e: Error) -> HttpError {
     }
 }
 
-/// Percent-decodes a path component. Rejects `%` sequences that are not
-/// two hex digits (treated as bad request by callers).
+/// Percent-decodes a path component. Rejects `%` sequences that are not two hex digits (treated as bad request by callers).
 fn percent_decode(s: &str) -> std::result::Result<String, Error> {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            ensure!(
-                i + 2 < bytes.len(),
-                InvalidArgument,
-                "truncated percent escape"
-            );
+            ensure!(i + 2 < bytes.len(), InvalidArgument, "truncated percent escape");
             let hi = hex_val(bytes[i + 1]);
             let lo = hex_val(bytes[i + 2]);
             match (hi, lo) {
@@ -352,8 +306,7 @@ fn percent_decode(s: &str) -> std::result::Result<String, Error> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Percent-decodes one `application/x-www-form-urlencoded` query value
-/// (`+` means space). Lossy on invalid escapes.
+/// Percent-decodes one `application/x-www-form-urlencoded` query value (`+` means space). Lossy on invalid escapes.
 pub fn decode_query_value(s: &str) -> String {
     let s = s.replace('+', " ");
     percent_decode(&s).unwrap_or_else(|_| s.clone())
@@ -368,9 +321,7 @@ fn hex_val(c: u8) -> Option<u8> {
     }
 }
 
-/// An HTTP response under construction; finish with
-/// [`Response::write`] (fixed length) or convert into an SSE
-/// [`ChunkedWriter`].
+/// An HTTP response under construction; finish with [`Response::write`] (fixed length) or convert into an SSE [`ChunkedWriter`].
 #[derive(Debug, Clone)]
 pub struct Response {
     /// Status code.
@@ -395,21 +346,14 @@ impl Response {
     pub fn text(status: u16, body: impl Into<String>) -> Response {
         Response {
             status,
-            headers: vec![(
-                "Content-Type".to_string(),
-                "text/plain; charset=utf-8".to_string(),
-            )],
+            headers: vec![("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
             body: body.into().into_bytes(),
         }
     }
 
     /// An empty response.
     pub fn empty(status: u16) -> Response {
-        Response {
-            status,
-            headers: Vec::new(),
-            body: Vec::new(),
-        }
+        Response { status, headers: Vec::new(), body: Vec::new() }
     }
 
     /// Appends a header.
@@ -442,14 +386,9 @@ impl Response {
         }
     }
 
-    /// Serializes and sends the response with `Content-Length`, then
-    /// flushes. Returns whether the connection may be kept alive.
+    /// Serializes and sends the response with `Content-Length`, then flushes. Returns whether the connection may be kept alive.
     pub fn write(self, stream: &mut TcpStream, keep_alive: bool) -> std::io::Result<()> {
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\n",
-            self.status,
-            Response::phrase(self.status)
-        );
+        let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, Response::phrase(self.status));
         for (k, v) in &self.headers {
             head.push_str(k);
             head.push_str(": ");
@@ -457,11 +396,7 @@ impl Response {
             head.push_str("\r\n");
         }
         head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
-        head.push_str(if keep_alive {
-            "Connection: keep-alive\r\n"
-        } else {
-            "Connection: close\r\n"
-        });
+        head.push_str(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
         stream.write_all(&self.body)?;
@@ -471,20 +406,14 @@ impl Response {
 
 /// Chunked-transfer-coding writer for streaming responses (SSE).
 ///
-/// Every [`ChunkedWriter::event`] call emits one complete HTTP chunk and
-/// flushes, so the client sees the event immediately. Dropping the
-/// writer without [`ChunkedWriter::finish`] aborts the response mid-
-/// stream (the `0\r\n\r\n` terminator is never sent), which is exactly
-/// the semantics a cancelled generation wants.
+/// Every [`ChunkedWriter::event`] call emits one complete HTTP chunk and flushes, so the client sees the event immediately. Dropping the writer without [`ChunkedWriter::finish`] aborts the response mid- stream (the `0\r\n\r\n` terminator is never sent), which is exactly the semantics a cancelled generation wants.
 pub struct ChunkedWriter<'a> {
     stream: &'a mut TcpStream,
     ok: bool,
 }
 
 impl<'a> ChunkedWriter<'a> {
-    /// Sends the SSE response head (`200`, `text/event-stream`,
-    /// `Transfer-Encoding: chunked`, `Cache-Control: no-cache`,
-    /// `X-Accel-Buffering: no`).
+    /// Sends the SSE response head (`200`, `text/event-stream`, `Transfer-Encoding: chunked`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`).
     pub fn sse(stream: &'a mut TcpStream) -> std::io::Result<ChunkedWriter<'a>> {
         let head = "HTTP/1.1 200 OK\r\n\
                     Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -497,13 +426,8 @@ impl<'a> ChunkedWriter<'a> {
         Ok(ChunkedWriter { stream, ok: true })
     }
 
-    /// Sends the SSE response head as a non-200 status with a JSON body
-    /// (used to reject a stream request before any event is written).
-    pub fn sse_error(
-        stream: &'a mut TcpStream,
-        status: u16,
-        json_body: &str,
-    ) -> std::io::Result<()> {
+    /// Sends the SSE response head as a non-200 status with a JSON body (used to reject a stream request before any event is written).
+    pub fn sse_error(stream: &'a mut TcpStream, status: u16, json_body: &str) -> std::io::Result<()> {
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -516,9 +440,7 @@ impl<'a> ChunkedWriter<'a> {
         stream.flush()
     }
 
-    /// Writes one event: `data: <payload>\n\n` framed as one chunk.
-    /// Sets the error flag on failure (subsequent calls are no-ops) so
-    /// cancellation can be detected by the caller.
+    /// Writes one event: `data: <payload>\n\n` framed as one chunk. Sets the error flag on failure (subsequent calls are no-ops) so cancellation can be detected by the caller.
     pub fn event(&mut self, payload: &str) {
         if !self.ok {
             return;
@@ -543,10 +465,7 @@ impl<'a> ChunkedWriter<'a> {
     pub fn finish(mut self) -> std::io::Result<()> {
         self.event("[DONE]");
         if !self.ok {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "client disconnected",
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"));
         }
         self.stream.write_all(b"0\r\n\r\n")?;
         self.stream.flush()
@@ -566,10 +485,7 @@ mod tests {
 
     #[test]
     fn percent_decode_basics() {
-        assert_eq!(
-            percent_decode("/v1/chat/completions").unwrap(),
-            "/v1/chat/completions"
-        );
+        assert_eq!(percent_decode("/v1/chat/completions").unwrap(), "/v1/chat/completions");
         assert_eq!(percent_decode("/a%20b").unwrap(), "/a b");
         assert_eq!(percent_decode("/%E4%B8%AD").unwrap(), "/中");
         assert!(percent_decode("/%zz").is_err());

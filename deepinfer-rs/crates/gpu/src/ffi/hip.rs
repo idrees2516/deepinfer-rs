@@ -1,16 +1,8 @@
 //! HIP runtime FFI, transcribed from `hip/hip_runtime_api.h` (ROCm 5.x–7.x).
 //!
-//! We use the HIP *module* API (hipModuleLoadDataEx / hipModuleLaunchKernel)
-//! rather than hipLaunchKernel with C++ templates, because it accepts a
-//! code object produced by hipRTC and takes plain function pointers — exactly
-//! parallel to the CUDA driver path.
+//! We use the HIP *module* API (hipModuleLoadDataEx / hipModuleLaunchKernel) rather than hipLaunchKernel with C++ templates, because it accepts a code object produced by hipRTC and takes plain function pointers — exactly parallel to the CUDA driver path.
 //!
-//! One deliberate ABI-resilience choice: `hipGetDeviceProperties` writes a
-//! `hipDeviceProp_t` whose layout has changed across ROCm versions. Instead of
-//! transcribing the struct, callers pass a generously sized zeroed buffer and
-//! scan it for the `gfx...` string of `gcnArchName` (see `device.rs`). The
-//! numeric enum for `hipDeviceGetAttribute` mirrors CUDA's numbering for the
-//! attributes we use.
+//! One deliberate ABI-resilience choice: `hipGetDeviceProperties` writes a `hipDeviceProp_t` whose layout has changed across ROCm versions. Instead of transcribing the struct, callers pass a generously sized zeroed buffer and scan it for the `gfx...` string of `gcnArchName` (see `device.rs`). The numeric enum for `hipDeviceGetAttribute` mirrors CUDA's numbering for the attributes we use.
 
 use std::ffi::c_void;
 
@@ -28,8 +20,7 @@ pub(crate) const ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
 pub(crate) type FnGetErrorString = unsafe extern "C" fn(HipResult) -> *const std::ffi::c_char;
 pub(crate) type FnGetDeviceCount = unsafe extern "C" fn(*mut i32) -> HipResult;
 pub(crate) type FnSetDevice = unsafe extern "C" fn(i32) -> HipResult;
-pub(crate) type FnDeviceGetName =
-    unsafe extern "C" fn(*mut std::ffi::c_char, i32, i32) -> HipResult;
+pub(crate) type FnDeviceGetName = unsafe extern "C" fn(*mut std::ffi::c_char, i32, i32) -> HipResult;
 pub(crate) type FnMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> HipResult;
 pub(crate) type FnDeviceGetAttribute = unsafe extern "C" fn(*mut i32, i32, i32) -> HipResult;
 /// Opaque-buffer form of hipGetDeviceProperties(hipDeviceProp_t*, int).
@@ -42,10 +33,8 @@ pub(crate) type FnFree = unsafe extern "C" fn(*mut c_void) -> HipResult;
 pub(crate) type FnMemcpyHtoD = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> HipResult;
 pub(crate) type FnMemcpyDtoH = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> HipResult;
 pub(crate) type FnMemcpyDtoD = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> HipResult;
-pub(crate) type FnMemcpyHtoDAsync =
-    unsafe extern "C" fn(*mut c_void, *const c_void, usize, Handle) -> HipResult;
-pub(crate) type FnMemcpyDtoHAsync =
-    unsafe extern "C" fn(*mut c_void, *mut c_void, usize, Handle) -> HipResult;
+pub(crate) type FnMemcpyHtoDAsync = unsafe extern "C" fn(*mut c_void, *const c_void, usize, Handle) -> HipResult;
+pub(crate) type FnMemcpyDtoHAsync = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, Handle) -> HipResult;
 pub(crate) type FnMemcpyPeerAsync =
     unsafe extern "C" fn(*mut c_void, i32, *const c_void, i32, usize, Handle) -> HipResult;
 pub(crate) type FnDeviceCanAccessPeer = unsafe extern "C" fn(*mut i32, i32, i32) -> HipResult;
@@ -58,8 +47,7 @@ pub(crate) type FnModuleLoadDataEx = unsafe extern "C" fn(
     *mut *mut c_void, // option values
 ) -> HipResult;
 pub(crate) type FnModuleUnload = unsafe extern "C" fn(Handle) -> HipResult;
-pub(crate) type FnModuleGetFunction =
-    unsafe extern "C" fn(*mut Handle, Handle, *const std::ffi::c_char) -> HipResult;
+pub(crate) type FnModuleGetFunction = unsafe extern "C" fn(*mut Handle, Handle, *const std::ffi::c_char) -> HipResult;
 pub(crate) type FnModuleLaunchKernel = unsafe extern "C" fn(
     Handle,
     u32,
@@ -83,19 +71,15 @@ pub(crate) type FnEventElapsedTime = unsafe extern "C" fn(*mut f32, Handle, Hand
 pub(crate) type FnStreamWaitEvent = unsafe extern "C" fn(Handle, Handle, u32) -> HipResult;
 
 // ---- Async device-to-device copy -------------------------------------------
-pub(crate) type FnMemcpyDtoDAsync =
-    unsafe extern "C" fn(*mut c_void, *const c_void, usize, Handle) -> HipResult;
+pub(crate) type FnMemcpyDtoDAsync = unsafe extern "C" fn(*mut c_void, *const c_void, usize, Handle) -> HipResult;
 
 // ---- HIP Graphs (stream capture; ROCm >= 5.7) -------------------------------
 pub(crate) type FnGraphDestroy = unsafe extern "C" fn(Handle) -> HipResult;
-/// `hipStreamCaptureMode`: 0 = GLOBAL, 1 = THREAD_LOCAL, 2 = RELAXED (same
-/// numbering as CUDA).
+/// `hipStreamCaptureMode`: 0 = GLOBAL, 1 = THREAD_LOCAL, 2 = RELAXED (same numbering as CUDA).
 pub(crate) type FnStreamBeginCapture = unsafe extern "C" fn(Handle, i32) -> HipResult;
 pub(crate) type FnStreamEndCapture = unsafe extern "C" fn(Handle, *mut Handle) -> HipResult;
-/// `hipGraphInstantiateWithFlags` — the arity-stable instantiation entry
-/// point (plain `hipGraphInstantiate` changed arity across ROCm versions).
-pub(crate) type FnGraphInstantiateWithFlags =
-    unsafe extern "C" fn(*mut Handle, Handle, u64) -> HipResult;
+/// `hipGraphInstantiateWithFlags` — the arity-stable instantiation entry point (plain `hipGraphInstantiate` changed arity across ROCm versions).
+pub(crate) type FnGraphInstantiateWithFlags = unsafe extern "C" fn(*mut Handle, Handle, u64) -> HipResult;
 pub(crate) type FnGraphLaunch = unsafe extern "C" fn(Handle, Handle) -> HipResult;
 pub(crate) type FnGraphExecDestroy = unsafe extern "C" fn(Handle) -> HipResult;
 
@@ -204,9 +188,7 @@ impl Hip {
             format!("HIP error {code}")
         } else {
             // SAFETY: static NUL-terminated.
-            unsafe { std::ffi::CStr::from_ptr(p) }
-                .to_string_lossy()
-                .into_owned()
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     }
 }

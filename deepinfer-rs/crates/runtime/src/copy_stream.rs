@@ -1,50 +1,28 @@
 //! Batch host-to-device staging over a dedicated copy stream.
 //!
-//! Upstream commit `7008148` (`csrc/copy_streams.{hpp,cpp}` +
-//! `deepinfer/copy_streams.py`) moves per-step input uploads off the
-//! compute stream: each single-device worker owns one copy stream, and
-//! `to_device` copies a batch of host sources into **one shared
-//! contiguous device allocation** — small sources (non-empty, at most
-//! 64 KiB) are stable-partitioned to the front and coalesced into a
-//! single staging DMA, large ones go direct (individual DMAs), offsets
-//! are 256-byte aligned, and one event on the copy stream makes the
-//! compute stream wait before the results are consumed.
+//! Upstream commit `7008148` (`csrc/copy_streams.{hpp,cpp}` + `deepinfer/copy_streams.py`) moves per-step input uploads off the compute stream: each single-device worker owns one copy stream, and `to_device` copies a batch of host sources into **one shared contiguous device allocation** — small sources (non-empty, at most 64 KiB) are stable-partitioned to the front and coalesced into a single staging DMA, large ones go direct (individual DMAs), offsets are 256-byte aligned, and one event on the copy stream makes the compute stream wait before the results are consumed.
 //!
-//! Divergences from upstream (documented): upstream `Tensor` views are
-//! created for every input including empty ones; our [`Buffer::slice`]
-//! rejects zero-length views, so zero-length sources are skipped from
-//! the output (callers with empty sources handle them outside the
-//! batch). Upstream requires pinned host memory for the direct DMAs;
-//! the modeled/gpu stream API accepts plain host slices.
+//! Divergences from upstream (documented): upstream `Tensor` views are created for every input including empty ones; our [`Buffer::slice`] rejects zero-length views, so zero-length sources are skipped from the output (callers with empty sources handle them outside the batch). Upstream requires pinned host memory for the direct DMAs; the modeled/gpu stream API accepts plain host slices.
 
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_gpu::{Buffer, Device, Stream};
 
-/// Preserve the alignment kernels would get from independent device
-/// allocations (upstream `kAlignment`).
+/// Preserve the alignment kernels would get from independent device allocations (upstream `kAlignment`).
 pub(crate) const COPY_ALIGN: usize = 256;
 
-/// Coalesce multiple small sources into one staging DMA; keep large
-/// sources (e.g. 128k-token inputs) zero-copy (upstream
-/// `kMaxStagedTensorBytes`).
+/// Coalesce multiple small sources into one staging DMA; keep large sources (e.g. 128k-token inputs) zero-copy (upstream `kMaxStagedTensorBytes`).
 pub(crate) const MAX_STAGED_BYTES: usize = 64 << 10;
 
-/// The pure layout of one batch H2D copy: which sources share the one
-/// device allocation, at what offsets, and how far the staging prefix
-/// reaches. Deterministic and device-free, so it is unit-tested
-/// directly.
+/// The pure layout of one batch H2D copy: which sources share the one device allocation, at what offsets, and how far the staging prefix reaches. Deterministic and device-free, so it is unit-tested directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopyPlan {
-    /// Non-empty slots in partition order (small sources first,
-    /// relative order preserved within both groups).
+    /// Non-empty slots in partition order (small sources first, relative order preserved within both groups).
     pub(crate) slots: Vec<CopySlot>,
     /// The shared allocation's size in bytes (`[0, total_bytes)`).
     pub(crate) total_bytes: usize,
-    /// The staging prefix: `[0, staged_bytes)` covers exactly the
-    /// first `small_count` slots.
+    /// The staging prefix: `[0, staged_bytes)` covers exactly the first `small_count` slots.
     pub(crate) staged_bytes: usize,
-    /// How many leading slots are small (and thus staged when
-    /// `small_count > 1`).
+    /// How many leading slots are small (and thus staged when `small_count > 1`).
     pub(crate) small_count: usize,
 }
 
@@ -53,17 +31,14 @@ pub(crate) struct CopyPlan {
 pub(crate) struct CopySlot {
     /// The source's index in the caller's batch.
     pub(crate) source: usize,
-    /// Byte offset in the shared allocation (always `COPY_ALIGN`-al
-    /// aligned).
+    /// Byte offset in the shared allocation (always `COPY_ALIGN`-al aligned).
     pub(crate) offset: usize,
     /// Source length in bytes.
     pub(crate) nbytes: usize,
 }
 
 impl CopyPlan {
-    /// Plans the batch for source lengths `sizes` (empty sources get no
-    /// slot and no output view). Panics never: overflow is reported as
-    /// an error upstream reports as a TORCH_CHECK.
+    /// Plans the batch for source lengths `sizes` (empty sources get no slot and no output view). Panics never: overflow is reported as an error upstream reports as a TORCH_CHECK.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] when the running total would overflow.
@@ -73,11 +48,7 @@ impl CopyPlan {
             if nbytes == 0 {
                 continue;
             }
-            slots.push(CopySlot {
-                source,
-                offset: 0,
-                nbytes,
-            });
+            slots.push(CopySlot { source, offset: 0, nbytes });
         }
         // Stable-partition the small sources to the front (upstream's
         // `std::stable_partition`).
@@ -98,33 +69,19 @@ impl CopyPlan {
                 staged_bytes = total_bytes;
             }
         }
-        Ok(CopyPlan {
-            slots,
-            total_bytes,
-            staged_bytes,
-            small_count,
-        })
+        Ok(CopyPlan { slots, total_bytes, staged_bytes, small_count })
     }
 }
 
-/// Whether `nbytes` belongs in the staging group (non-empty, at most
-/// [`MAX_STAGED_BYTES`]).
+/// Whether `nbytes` belongs in the staging group (non-empty, at most [`MAX_STAGED_BYTES`]).
 fn is_small(nbytes: usize) -> bool {
     nbytes > 0 && nbytes <= MAX_STAGED_BYTES
 }
 
-/// Upstream `to_device`: copy a batch of host sources into one shared
-/// device allocation on `stream` (the worker's dedicated copy stream),
-/// with the small-prefix staging DMA and per-source direct DMAs for the
-/// rest, then make `compute` wait for the whole batch through one
-/// event. Returns the shared parent allocation plus the per-source
-/// views in input order — **the views borrow the parent's device
-/// memory, so both halves must stay owned together** (zero-length
-/// sources yield no view; see the module docs).
+/// Upstream `to_device`: copy a batch of host sources into one shared device allocation on `stream` (the worker's dedicated copy stream), with the small-prefix staging DMA and per-source direct DMAs for the rest, then make `compute` wait for the whole batch through one event. Returns the shared parent allocation plus the per-source views in input order — **the views borrow the parent's device memory, so both halves must stay owned together** (zero-length sources yield no view; see the module docs).
 ///
 /// # Errors
-/// [`Error::InvalidArgument`] when the batch is empty or overflows;
-/// device errors from the allocation, DMAs or event as they occur.
+/// [`Error::InvalidArgument`] when the batch is empty or overflows; device errors from the allocation, DMAs or event as they occur.
 pub(crate) fn to_device(
     stream: &Stream,
     dev: &Device,
@@ -132,11 +89,7 @@ pub(crate) fn to_device(
     sources: &[&[u8]],
 ) -> Result<(Buffer, Vec<Option<Buffer>>)> {
     let plan = CopyPlan::new(&sources.iter().map(|s| s.len()).collect::<Vec<_>>())?;
-    ensure!(
-        plan.total_bytes > 0,
-        InvalidArgument,
-        "to_device: the batch holds no bytes"
-    );
+    ensure!(plan.total_bytes > 0, InvalidArgument, "to_device: the batch holds no bytes");
     let shared = dev.alloc(plan.total_bytes)?;
     // Stage the small prefix when there is more than one small source
     // (a single small source goes direct, exactly like upstream).
@@ -170,9 +123,7 @@ pub(crate) fn to_device(
 mod tests {
     use super::*;
 
-    /// The upstream layout: stable small-first partition, 256-byte
-    /// aligned offsets, staging prefix covering exactly the small
-    /// slots.
+    /// The upstream layout: stable small-first partition, 256-byte aligned offsets, staging prefix covering exactly the small slots.
     #[test]
     fn plan_partitions_and_aligns() {
         // One large (100 KiB), three small (1 KiB each), one empty.
@@ -180,15 +131,9 @@ mod tests {
         let plan = CopyPlan::new(&sizes).unwrap();
         assert_eq!(plan.small_count, 3);
         // Small slots first, input order preserved: 1, 3, 4.
-        let small: Vec<usize> = plan.slots[..plan.small_count]
-            .iter()
-            .map(|s| s.source)
-            .collect();
+        let small: Vec<usize> = plan.slots[..plan.small_count].iter().map(|s| s.source).collect();
         assert_eq!(small, vec![1, 3, 4]);
-        let large: Vec<usize> = plan.slots[plan.small_count..]
-            .iter()
-            .map(|s| s.source)
-            .collect();
+        let large: Vec<usize> = plan.slots[plan.small_count..].iter().map(|s| s.source).collect();
         assert_eq!(large, vec![0]);
         // Offsets aligned, no overlap, empty source absent.
         assert_eq!(plan.slots[0].offset, 0);
@@ -201,8 +146,7 @@ mod tests {
         assert!(plan.slots.iter().all(|s| s.offset % COPY_ALIGN == 0));
     }
 
-    /// A single small source is not staged (it goes direct, like
-    /// upstream's `stage_small = small_count > 1`).
+    /// A single small source is not staged (it goes direct, like upstream's `stage_small = small_count > 1`).
     #[test]
     fn plan_single_small_goes_direct() {
         let plan = CopyPlan::new(&[102_400, 512]).unwrap();
@@ -226,24 +170,17 @@ mod tests {
         assert!(overflow.to_string().contains("overflow"));
     }
 
-    /// Byte-identity of the staging copy: the small prefix lands
-    /// exactly at its slots' offsets (the execution half runs only on
-    /// a device host; the staging memcpy logic is exercised through
-    /// the plan above plus this host-side mirror).
+    /// Byte-identity of the staging copy: the small prefix lands exactly at its slots' offsets (the execution half runs only on a device host; the staging memcpy logic is exercised through the plan above plus this host-side mirror).
     #[test]
     fn staging_prefix_mirror_matches_plan() {
         let sizes = [100_000, 16, 32, 64];
         let plan = CopyPlan::new(&sizes).unwrap();
         let mut staging = vec![0u8; plan.staged_bytes];
         for slot in &plan.slots[..plan.small_count] {
-            staging[slot.offset..slot.offset + slot.nbytes]
-                .copy_from_slice(&vec![7u8; slot.nbytes]);
+            staging[slot.offset..slot.offset + slot.nbytes].copy_from_slice(&vec![7u8; slot.nbytes]);
         }
         // Every staged byte is covered exactly once.
-        let covered: usize = plan.slots[..plan.small_count]
-            .iter()
-            .map(|s| s.nbytes)
-            .sum();
+        let covered: usize = plan.slots[..plan.small_count].iter().map(|s| s.nbytes).sum();
         assert_eq!(staging.iter().filter(|&&b| b == 7).count(), covered);
     }
 }

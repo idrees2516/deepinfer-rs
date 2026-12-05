@@ -1,35 +1,23 @@
 //! Adaptive token-mask computation (XGrammar's "adaptive token mask").
 //!
-//! A token is allowed from a DFA state iff consuming all of its bytes
-//! stays on live states AND the landing state either accepts (the
-//! generation may stop) or still has a continuation (more text can
-//! follow). Zero-byte tokens (EOS-style specials with no bytes) are
-//! allowed exactly when the state accepts — the runtime adds EOS
-//! handling on top.
+//! A token is allowed from a DFA state iff consuming all of its bytes stays on live states AND the landing state either accepts (the generation may stop) or still has a continuation (more text can follow). Zero-byte tokens (EOS-style specials with no bytes) are allowed exactly when the state accepts — the runtime adds EOS handling on top.
 //!
-//! Masks are cached per state ("adaptive"): nothing is precomputed over
-//! the vocabulary up front, so a decode step only pays for the states it
-//! actually visits.
+//! Masks are cached per state ("adaptive"): nothing is precomputed over the vocabulary up front, so a decode step only pays for the states it actually visits.
 
 use crate::Grammar;
 use deepinfer_core::mask::TokenMask;
 use std::collections::HashMap;
 
-/// Computes vocabulary masks against a compiled [`Grammar`], caching per
-/// DFA state.
+/// Computes vocabulary masks against a compiled [`Grammar`], caching per DFA state.
 pub struct TokenMaskComputer {
     vocab: Vec<Vec<u8>>,
     cache: HashMap<u32, TokenMask>,
 }
 
 impl TokenMaskComputer {
-    /// Creates a computer over `vocab_bytes` (token id -> its byte
-    /// sequence).
+    /// Creates a computer over `vocab_bytes` (token id -> its byte sequence).
     pub fn new(vocab_bytes: Vec<Vec<u8>>) -> TokenMaskComputer {
-        TokenMaskComputer {
-            vocab: vocab_bytes,
-            cache: HashMap::new(),
-        }
+        TokenMaskComputer { vocab: vocab_bytes, cache: HashMap::new() }
     }
 
     /// Vocabulary size.
@@ -156,24 +144,16 @@ mod tests {
             let viable = if bytes.is_empty() {
                 g.is_accepting(s0)
             } else {
-                accepted
-                    .iter()
-                    .any(|a| a.len() >= bytes.len() && &a[..bytes.len()] == bytes.as_slice())
-                    || {
-                        // Viable prefixes of length < accepted strings: the
-                        // accepted enumeration above already covers all
-                        // prefixes of accepted strings when max_len is
-                        // large enough; treat presence in any accepted
-                        // string's prefix set as viability.
-                        false
-                    }
+                accepted.iter().any(|a| a.len() >= bytes.len() && &a[..bytes.len()] == bytes.as_slice()) || {
+                    // Viable prefixes of length < accepted strings: the
+                    // accepted enumeration above already covers all
+                    // prefixes of accepted strings when max_len is
+                    // large enough; treat presence in any accepted
+                    // string's prefix set as viability.
+                    false
+                }
             };
-            assert_eq!(
-                mask.test(id as u32),
-                viable,
-                "token {id} ({:?}) at start",
-                String::from_utf8_lossy(bytes)
-            );
+            assert_eq!(mask.test(id as u32), viable, "token {id} ({:?}) at start", String::from_utf8_lossy(bytes));
         }
     }
 

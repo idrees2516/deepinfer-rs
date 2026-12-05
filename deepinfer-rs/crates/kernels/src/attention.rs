@@ -10,8 +10,7 @@ use crate::Kernels;
 /// KV rows per decode split chunk (flash-decoding granularity).
 pub const DECODE_CHUNK: usize = 256;
 
-/// Kernel entry points defined in `kernels/attention.cu` (used by the
-/// source-name sanity test).
+/// Kernel entry points defined in `kernels/attention.cu` (used by the source-name sanity test).
 #[cfg(test)]
 pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_mla_decode_partial_kernel",
@@ -24,8 +23,7 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
 ];
 
 impl Kernels {
-    /// Sparse decode, partial pass (one call = whole batch). Workspace
-    /// layout contract:
+    /// Sparse decode, partial pass (one call = whole batch). Workspace layout contract:
     /// * `pm` / `pl`: `[b * s_q * H, splits]` f32
     /// * `po`: `[b * s_q * H, splits, D]` f32
     ///
@@ -69,12 +67,7 @@ impl Kernels {
     }
 
     /// **Dedicated FP4-cache decode partial** — same split-KV / online
-    /// softmax semantics, accumulation order and outputs as
-    /// [`Kernels::mla_decode_partial`] with `fmt = Fp4Group16` (bit-identical
-    /// results), with a specialized 288 B-row unpacker: one e4m3 scale
-    /// decode per 16-dim group per row (vs per element), one byte load per
-    /// two dims with unrolled nibble extraction, and ILP=2 over KV rows.
-    /// Requires `d == 512` (the FlashMLA V4.1 FP4 row width).
+    /// softmax semantics, accumulation order and outputs as [`Kernels::mla_decode_partial`] with `fmt = Fp4Group16` (bit-identical results), with a specialized 288 B-row unpacker: one e4m3 scale decode per 16-dim group per row (vs per element), one byte load per two dims with unrolled nibble extraction, and ILP=2 over KV rows. Requires `d == 512` (the FlashMLA V4.1 FP4 row width).
     pub fn mla_decode_fp4_partial(
         &self,
         q: &Buffer,
@@ -92,11 +85,7 @@ impl Kernels {
         cache_rows: usize,
         stream: &Stream,
     ) -> Result<usize> {
-        ensure!(
-            d == 512,
-            InvalidArgument,
-            "fp4 decode requires D == 512 (FlashMLA V4.1 rows)"
-        );
+        ensure!(d == 512, InvalidArgument, "fp4 decode requires D == 512 (FlashMLA V4.1 rows)");
         self.mla_decode_partial_impl(
             "di_mla_decode_fp4_partial_kernel",
             q,
@@ -138,30 +127,18 @@ impl Kernels {
         stream: &Stream,
     ) -> Result<usize> {
         ensure!(h >= 1, InvalidArgument, "mla decode requires H >= 1");
-        ensure!(
-            d % self.warp_size() as usize == 0,
-            InvalidArgument,
-            "head dim must be a multiple of the warp size"
-        );
+        ensure!(d % self.warp_size() as usize == 0, InvalidArgument, "head dim must be a multiple of the warp size");
         if fmt == CacheFormat::Fp4Group16 {
             ensure!(d == 512, InvalidArgument, "fp4 rows require D == 512");
         }
-        ensure!(
-            topk > 0 || (b * s_q) == 0,
-            InvalidArgument,
-            "topk must be > 0"
-        );
+        ensure!(topk > 0 || (b * s_q) == 0, InvalidArgument, "topk must be > 0");
         let splits = ceil_div(topk, DECODE_CHUNK).max(1);
         let block = 8 * self.warp_size();
         let f = self.f(kernel)?;
         f.launch(
             self.device(),
             Launch {
-                grid: (
-                    splits as u32,
-                    ceil_div(h, 8) as u32,
-                    (b * s_q).max(1) as u32,
-                ),
+                grid: (splits as u32, ceil_div(h, 8) as u32, (b * s_q).max(1) as u32),
                 block: (block, 1, 1),
                 shared: 0,
             },
@@ -184,8 +161,7 @@ impl Kernels {
         Ok(splits)
     }
 
-    /// Sparse decode, combine pass: merge partials, normalize, fill `lse`
-    /// (`[b, H, s_q]`, CPU layout), apply optional `sink` (`[H]`).
+    /// Sparse decode, combine pass: merge partials, normalize, fill `lse` (`[b, H, s_q]`, CPU layout), apply optional `sink` (`[H]`).
     pub fn mla_decode_combine(
         &self,
         pm: &Buffer,
@@ -204,11 +180,7 @@ impl Kernels {
         let f = self.f("di_mla_decode_combine_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (ceil_div(d, 256) as u32, (b * s_q * h).max(1) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (ceil_div(d, 256) as u32, (b * s_q * h).max(1) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(pm)
                 .ptr(pl)
@@ -224,9 +196,7 @@ impl Kernels {
         )
     }
 
-    /// Prefill attention (dense causal when `indices` is None; sparse
-    /// gather otherwise). `out`: `[s_q, H, D]`; `max_logits`/`lse`:
-    /// optional `[s_q, H]`.
+    /// Prefill attention (dense causal when `indices` is None; sparse gather otherwise). `out`: `[s_q, H, D]`; `max_logits`/`lse`: optional `[s_q, H]`.
     #[allow(clippy::too_many_arguments)]
     pub fn mla_prefill(
         &self,
@@ -247,25 +217,13 @@ impl Kernels {
         fmt: CacheFormat,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            h >= 1 && d >= 1 && s_q >= 1,
-            InvalidArgument,
-            "prefill needs positive dims"
-        );
-        ensure!(
-            d % self.warp_size() as usize == 0,
-            InvalidArgument,
-            "head dim must be a multiple of the warp size"
-        );
+        ensure!(h >= 1 && d >= 1 && s_q >= 1, InvalidArgument, "prefill needs positive dims");
+        ensure!(d % self.warp_size() as usize == 0, InvalidArgument, "head dim must be a multiple of the warp size");
         let block = 8 * self.warp_size();
         let f = self.f("di_mla_prefill_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (ceil_div(s_q, 8) as u32, h as u32, 1),
-                block: (block, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (ceil_div(s_q, 8) as u32, h as u32, 1), block: (block, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(q)
                 .ptr(cache)
@@ -287,11 +245,7 @@ impl Kernels {
         )
     }
 
-    /// Dense-causal prefill with the query offset and valid key count read
-    /// from **device memory** (the graph-replayable decode path for the
-    /// cross-attention window and the SWA ring, whose starts move every
-    /// step). Key `j` is visible to query `i` iff `j <= *p_q_offset + i`
-    /// and `j < *p_nkeys`. `out`: `[s_q, H, D]`; `lse`: optional `[s_q, H]`.
+    /// Dense-causal prefill with the query offset and valid key count read from **device memory** (the graph-replayable decode path for the cross-attention window and the SWA ring, whose starts move every step). Key `j` is visible to query `i` iff `j <= *p_q_offset + i` and `j < *p_nkeys`. `out`: `[s_q, H, D]`; `lse`: optional `[s_q, H]`.
     pub fn mla_prefill_dense_dev(
         &self,
         q: &Buffer,
@@ -306,25 +260,13 @@ impl Kernels {
         fmt: CacheFormat,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            h >= 1 && d >= 1 && s_q >= 1,
-            InvalidArgument,
-            "prefill needs positive dims"
-        );
-        ensure!(
-            d % self.warp_size() as usize == 0,
-            InvalidArgument,
-            "head dim must be a multiple of the warp size"
-        );
+        ensure!(h >= 1 && d >= 1 && s_q >= 1, InvalidArgument, "prefill needs positive dims");
+        ensure!(d % self.warp_size() as usize == 0, InvalidArgument, "head dim must be a multiple of the warp size");
         let block = 8 * self.warp_size();
         let f = self.f("di_mla_prefill_dense_dev_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (ceil_div(s_q, 8) as u32, h as u32, 1),
-                block: (block, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (ceil_div(s_q, 8) as u32, h as u32, 1), block: (block, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(q)
                 .ptr(cache)
@@ -340,10 +282,7 @@ impl Kernels {
         )
     }
 
-    /// Row gather `dst[r] = src[(start + r) mod capacity]` for `r < n`,
-    /// with `start` / `n` read from **device memory** (graph-replayable
-    /// window staging; `max_rows` is the fixed capacity of `dst`).
-    /// `row_bytes` is the row stride of both buffers.
+    /// Row gather `dst[r] = src[(start + r) mod capacity]` for `r < n`, with `start` / `n` read from **device memory** (graph-replayable window staging; `max_rows` is the fixed capacity of `dst`). `row_bytes` is the row stride of both buffers.
     pub fn gather_rows(
         &self,
         src: &Buffer,
@@ -355,11 +294,7 @@ impl Kernels {
         max_rows: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            capacity > 0 && row_bytes > 0 && max_rows > 0,
-            InvalidArgument,
-            "gather needs positive geometry"
-        );
+        ensure!(capacity > 0 && row_bytes > 0 && max_rows > 0, InvalidArgument, "gather needs positive geometry");
         self.launch1d(
             "di_gather_rows_kernel",
             max_rows * row_bytes,
@@ -379,13 +314,7 @@ impl Kernels {
 }
 
 impl Kernels {
-    /// Sliding-window self-attention over staged ring rows with the query
-    /// offset and key count read from device memory (shared by the eager
-    /// prefill — cells uploaded per call — and the captured decode graph).
-    /// `q`: `[s_q, D]`; `kv`: rows `[0, *p_nkeys)` valid; `out`: `[s_q, D]`.
-    /// `D` may exceed the 16-per-lane budget of the MLA kernels (it is the
-    /// model hidden size here). The output accumulator is dynamic shared
-    /// memory of `D * 4 + 2 * block * 4` bytes.
+    /// Sliding-window self-attention over staged ring rows with the query offset and key count read from device memory (shared by the eager prefill — cells uploaded per call — and the captured decode graph). `q`: `[s_q, D]`; `kv`: rows `[0, *p_nkeys)` valid; `out`: `[s_q, D]`. `D` may exceed the 16-per-lane budget of the MLA kernels (it is the model hidden size here). The output accumulator is dynamic shared memory of `D * 4 + 2 * block * 4` bytes.
     pub fn swa_attention_dev(
         &self,
         q: &Buffer,
@@ -403,24 +332,14 @@ impl Kernels {
         let shared = d
             .checked_mul(4)
             .and_then(|v| v.checked_add(2 * block * 4))
-            .ok_or_else(|| {
-                deepinfer_core::Error::CapacityExceeded("swa smem size overflows".into())
-            })?;
+            .ok_or_else(|| deepinfer_core::Error::CapacityExceeded("swa smem size overflows".into()))?;
         // 32 KB ov + 2 KB red is the realistic budget; larger hidden needs
         // a multi-CTA variant (not needed for the reference configs).
-        ensure!(
-            shared <= 64 * 1024,
-            CapacityExceeded,
-            "swa smem {shared} B exceeds 64 KB"
-        );
+        ensure!(shared <= 64 * 1024, CapacityExceeded, "swa smem {shared} B exceeds 64 KB");
         let f = self.f("di_swa_attention_dev_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (s_q as u32, 1, 1),
-                block: (block as u32, 1, 1),
-                shared: shared as u32,
-            },
+            Launch { grid: (s_q as u32, 1, 1), block: (block as u32, 1, 1), shared: shared as u32 },
             &KernelArgs::new()
                 .ptr(q)
                 .ptr(kv)

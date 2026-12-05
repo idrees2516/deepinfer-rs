@@ -1,53 +1,19 @@
-//! O-RoPE: the conjugate rotation FlashMLA's fused kernel applies to the
-//! attention output's rope slice, so the output latents live in the
-//! query's relative frame (DeepSeek-V4.1-Flash "O-RoPE (conjugate)"
-//! in the FlashMLA README; implemented by
-//! `deepinfer_core::rope::Rope::apply_conjugate_at`).
+//! O-RoPE: the conjugate rotation FlashMLA's fused kernel applies to the attention output's rope slice, so the output latents live in the query's relative frame (DeepSeek-V4.1-Flash "O-RoPE (conjugate)" in the FlashMLA README; implemented by `deepinfer_core::rope::Rope::apply_conjugate_at`).
 
 use deepinfer_core::rope::Rope;
 use deepinfer_core::{ensure, Error, Result};
 
-/// Applies the O-RoPE conjugate to the rope slice of each head's output
-/// row: `x` is viewed as `rows` rows of `row_len` and the slice
-/// `[row_len - rope_dim, row_len)` of each row is rotated by the
-/// CONJUGATE of the query position for that row (all other dims are
-/// untouched).
+/// Applies the O-RoPE conjugate to the rope slice of each head's output row: `x` is viewed as `rows` rows of `row_len` and the slice `[row_len - rope_dim, row_len)` of each row is rotated by the CONJUGATE of the query position for that row (all other dims are untouched).
 ///
-/// For an attention output laid out `[s, n_heads, head_dim]` pass
-/// `rows = s * n_heads`, `row_len = head_dim` and per-row positions
-/// (each token's position repeated `n_heads` times).
+/// For an attention output laid out `[s, n_heads, head_dim]` pass `rows = s * n_heads`, `row_len = head_dim` and per-row positions (each token's position repeated `n_heads` times).
 ///
 /// # Errors
-/// [`Error::DimensionMismatch`] / [`Error::InvalidArgument`] on shape
-/// mismatches; [`Error::OutOfRange`] for positions beyond the rope table.
-pub fn o_rope_conjugate(
-    rope: &Rope,
-    positions: &[u32],
-    x: &mut [f32],
-    rows: usize,
-    row_len: usize,
-) -> Result<()> {
-    ensure!(
-        positions.len() == rows,
-        DimensionMismatch,
-        "expected {rows} positions, got {}",
-        positions.len()
-    );
-    let expect = rows
-        .checked_mul(row_len)
-        .ok_or_else(|| Error::DimensionMismatch("rows*row_len overflows".into()))?;
-    ensure!(
-        x.len() == expect,
-        DimensionMismatch,
-        "buffer has {} elems, expected rows*row_len = {expect}",
-        x.len()
-    );
-    ensure!(
-        row_len >= rope.dim,
-        InvalidArgument,
-        "row_len {row_len} is smaller than the rope dim {}",
-        rope.dim
-    );
+/// [`Error::DimensionMismatch`] / [`Error::InvalidArgument`] on shape mismatches; [`Error::OutOfRange`] for positions beyond the rope table.
+pub fn o_rope_conjugate(rope: &Rope, positions: &[u32], x: &mut [f32], rows: usize, row_len: usize) -> Result<()> {
+    ensure!(positions.len() == rows, DimensionMismatch, "expected {rows} positions, got {}", positions.len());
+    let expect = rows.checked_mul(row_len).ok_or_else(|| Error::DimensionMismatch("rows*row_len overflows".into()))?;
+    ensure!(x.len() == expect, DimensionMismatch, "buffer has {} elems, expected rows*row_len = {expect}", x.len());
+    ensure!(row_len >= rope.dim, InvalidArgument, "row_len {row_len} is smaller than the rope dim {}", rope.dim);
     rope.apply_conjugate_at(positions, x, row_len, row_len - rope.dim)
 }
 

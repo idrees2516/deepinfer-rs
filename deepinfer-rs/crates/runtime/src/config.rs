@@ -1,15 +1,6 @@
-//! DeepSeek-V4.1-Flash model configuration, parsed from HF-style
-//! `config.json` documents.
+//! DeepSeek-V4.1-Flash model configuration, parsed from HF-style `config.json` documents.
 //!
-//! Ground truth: the FlashMLA README (github.com/deepseek-ai/FlashMLA)
-//! pins the V4.1-Flash attention geometry — absorbed per-head width 512
-//! (448 latent + 64 interleaved rope dims), q-LoRA 1536, 8 output groups
-//! of 512 — and the DeepInfer upstream README pins the YOCO self/cross
-//! decoder split with SWA bounded replay (see the `deepinfer-swa` crate).
-//! Every key accepted by [`ModelConfig::from_json`] carries a documented
-//! default, so partial configs (and the empty object) parse; unknown keys
-//! are ignored, and the parsed configuration is always run through
-//! [`ModelConfig::validate`] before use.
+//! Ground truth: the FlashMLA README (github.com/deepseek-ai/FlashMLA) pins the V4.1-Flash attention geometry — absorbed per-head width 512 (448 latent + 64 interleaved rope dims), q-LoRA 1536, 8 output groups of 512 — and the DeepInfer upstream README pins the YOCO self/cross decoder split with SWA bounded replay (see the `deepinfer-swa` crate). Every key accepted by [`ModelConfig::from_json`] carries a documented default, so partial configs (and the empty object) parse; unknown keys are ignored, and the parsed configuration is always run through [`ModelConfig::validate`] before use.
 
 use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
@@ -21,9 +12,7 @@ use deepinfer_mtp::MtpConfig;
 /// FlashMLA page size (tokens per KV-cache page) used by the runtime.
 pub(crate) const PAGE_SIZE: usize = 64;
 
-/// Default cross-attention key window — the documented CPU-tractability
-/// cap on how many recent self-decoder KV rows a cross-decoder layer
-/// attends over densely (see [`ModelConfig::cross_attn_window`]).
+/// Default cross-attention key window — the documented CPU-tractability cap on how many recent self-decoder KV rows a cross-decoder layer attends over densely (see [`ModelConfig::cross_attn_window`]).
 pub const DEFAULT_CROSS_ATTN_WINDOW: usize = 512;
 
 /// Default sliding-window size of the cross-decoder's local self-attention.
@@ -31,8 +20,7 @@ pub const DEFAULT_SWA_WINDOW: usize = 128;
 
 /// Upper bound on `hidden_size` accepted by [`ModelConfig::validate`].
 pub const MAX_HIDDEN_SIZE: usize = 8192;
-/// Upper bound on `vocab_size` accepted by [`ModelConfig::validate`]
-/// (matches `deepinfer_mtp::config::MAX_VOCAB`).
+/// Upper bound on `vocab_size` accepted by [`ModelConfig::validate`] (matches `deepinfer_mtp::config::MAX_VOCAB`).
 pub const MAX_VOCAB_SIZE: usize = 1 << 21;
 /// Upper bound on the layer count.
 pub const MAX_LAYERS: usize = 128;
@@ -47,25 +35,11 @@ pub const MAX_POSITIONS: usize = 1 << 20;
 /// Upper bound on any attention window field.
 pub const MAX_WINDOW: usize = 1 << 16;
 
-/// Loop topology of the self-decoder stack (L1, the looped-transformer
-/// family: GLM-5.4, Inkling 2 Mini, SenseNova Loop-9B — a fixed pre
-/// stack, a core block re-executed `loop_k` times on shared weight
-/// views, a fixed post stack; vLLM shipped day-0 support for exactly
-/// this shape).
+/// Loop topology of the self-decoder stack (L1, the looped-transformer family: GLM-5.4, Inkling 2 Mini, SenseNova Loop-9B — a fixed pre stack, a core block re-executed `loop_k` times on shared weight views, a fixed post stack; vLLM shipped day-0 support for exactly this shape).
 ///
-/// The stored weights stay `n_self_layers` deep: the *virtual* layer
-/// sequence the model executes is
-/// `[0, loop_pre) + loop_k x [loop_pre, loop_pre + loop_core) +
-/// [loop_pre + loop_core, n_self_layers)`, and every **virtual layer
-/// slot carries its own KV plane** (a distinct cache — the plane
-/// mapping of L2), so pass `p` of the core block sees exactly the cache
-/// state a distinct stored duplicate would: looped(K) is bit-identical
-/// to the unrolled reference (the golden of this lane).
+/// The stored weights stay `n_self_layers` deep: the *virtual* layer sequence the model executes is `[0, loop_pre) + loop_k x [loop_pre, loop_pre + loop_core) + [loop_pre + loop_core, n_self_layers)`, and every **virtual layer slot carries its own KV plane** (a distinct cache — the plane mapping of L2), so pass `p` of the core block sees exactly the cache state a distinct stored duplicate would: looped(K) is bit-identical to the unrolled reference (the golden of this lane).
 ///
-/// `input_injection` is the fidelity flag: re-add the core block's
-/// entry input to each pass's output (`h <- h + h_loop_in`, the
-/// looped-transformer recurrence trick) instead of pure recurrence.
-/// Default: the plain un-looped stack (identity mapping, K = 1).
+/// `input_injection` is the fidelity flag: re-add the core block's entry input to each pass's output (`h <- h + h_loop_in`, the looped-transformer recurrence trick) instead of pure recurrence. Default: the plain un-looped stack (identity mapping, K = 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopSpec {
     /// Fixed self layers before the looped core block.
@@ -80,32 +54,16 @@ pub struct LoopSpec {
 
 impl Default for LoopSpec {
     fn default() -> Self {
-        LoopSpec {
-            loop_pre: 0,
-            loop_core: 0,
-            loop_k: 1,
-            input_injection: false,
-        }
+        LoopSpec { loop_pre: 0, loop_core: 0, loop_k: 1, input_injection: false }
     }
 }
 
-/// Hard bound on the loop re-execution count (DoS guard; the production
-/// dials observed so far are 1-4).
+/// Hard bound on the loop re-execution count (DoS guard; the production dials observed so far are 1-4).
 pub const MAX_LOOP_K: usize = 8;
 
-/// A3 residual-stream readiness spec (the HC -> mHC -> xHC lane:
-/// arXiv:2409.19606 HC, DeepSeek's Dec-2025 mHC doubly-stochastic
-/// variant, arXiv:2607.14530 xHC with N as a scaling axis).
+/// A3 residual-stream readiness spec (the HC -> mHC -> xHC lane: arXiv:2409.19606 HC, DeepSeek's Dec-2025 mHC doubly-stochastic variant, arXiv:2607.14530 xHC with N as a scaling axis).
 ///
-/// Streams and mixing matrices are **checkpoint weights** — the Sinkhorn
-/// projection is a train-time constraint that never runs at inference;
-/// serving cost is N x activation memory plus per-layer
-/// `[N x (N+1)]` mixing matmuls. `n_streams == 1` is the vanilla
-/// residual stack (the bit-identity default); the runtime refuses
-/// `n_streams > 1` at model construction until the stream planes land
-/// (see `crates/runtime/src/hc.rs` for the mixer math and
-/// `MAX_STREAMS` for the xHC cap — memory math first: N = 2 doubles
-/// activation DRAM in serve graphs).
+/// Streams and mixing matrices are **checkpoint weights** — the Sinkhorn projection is a train-time constraint that never runs at inference; serving cost is N x activation memory plus per-layer `[N x (N+1)]` mixing matmuls. `n_streams == 1` is the vanilla residual stack (the bit-identity default); the runtime refuses `n_streams > 1` at model construction until the stream planes land (see `crates/runtime/src/hc.rs` for the mixer math and `MAX_STREAMS` for the xHC cap — memory math first: N = 2 doubles activation DRAM in serve graphs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSpec {
     /// Number of parallel residual streams, `1..=MAX_STREAMS`.
@@ -116,23 +74,18 @@ pub struct StreamSpec {
 
 impl Default for StreamSpec {
     fn default() -> Self {
-        StreamSpec {
-            n_streams: 1,
-            token_wise: false,
-        }
+        StreamSpec { n_streams: 1, token_wise: false }
     }
 }
 
-/// Hard bound on HC residual streams (the xHC N-scaling axis is capped
-/// here; every plane is graph-static activation memory).
+/// Hard bound on HC residual streams (the xHC N-scaling axis is capped here; every plane is graph-static activation memory).
 pub const MAX_STREAMS: usize = 4;
 
 impl StreamSpec {
     /// Validates the stream spec.
     ///
     /// # Errors
-    /// [`Error::OutOfRange`] when `n_streams` is outside
-    /// `[1, MAX_STREAMS]`.
+    /// [`Error::OutOfRange`] when `n_streams` is outside `[1, MAX_STREAMS]`.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.n_streams >= 1 && self.n_streams <= MAX_STREAMS,
@@ -145,15 +98,13 @@ impl StreamSpec {
 }
 
 impl LoopSpec {
-    /// The number of virtual self layers the model executes:
-    /// `loop_pre + loop_k * loop_core + post`.
+    /// The number of virtual self layers the model executes: `loop_pre + loop_k * loop_core + post`.
     pub fn n_virtual(&self, n_self_layers: usize) -> usize {
         let post = n_self_layers - self.loop_pre - self.loop_core;
         self.loop_pre + self.loop_k * self.loop_core + post
     }
 
-    /// The stored (weight) layer a virtual slot executes — the shared
-    /// weight view.
+    /// The stored (weight) layer a virtual slot executes — the shared weight view.
     pub fn stored_layer(&self, v: usize) -> usize {
         if v < self.loop_pre {
             v
@@ -164,8 +115,7 @@ impl LoopSpec {
         }
     }
 
-    /// Whether an input-injection boundary sits between virtual layers
-    /// `v` and `v + 1` (the end of a core pass that is not the last).
+    /// Whether an input-injection boundary sits between virtual layers `v` and `v + 1` (the end of a core pass that is not the last).
     pub fn injection_boundary(&self, v: usize) -> bool {
         if !self.input_injection || self.loop_core == 0 || self.loop_k < 2 {
             return false;
@@ -178,14 +128,9 @@ impl LoopSpec {
     }
 }
 
-/// Full configuration of the DeepSeek-V4.1-Flash runtime model: the YOCO
-/// layer split, MLA geometry, DSA indexer, MoE and MTP sub-configurations.
+/// Full configuration of the DeepSeek-V4.1-Flash runtime model: the YOCO layer split, MLA geometry, DSA indexer, MoE and MTP sub-configurations.
 ///
-/// The first `n_self_layers` layers form the self-decoder (MLA attention
-/// with DSA sparse selection + MoE); the remaining `n_cross_layers` form
-/// the cross-decoder (cross-attention into the self-decoder KV + SWA local
-/// self-attention + MoE) — the "You Only Cache Once" layout (Sun et al.,
-/// arXiv:2405.05254).
+/// The first `n_self_layers` layers form the self-decoder (MLA attention with DSA sparse selection + MoE); the remaining `n_cross_layers` form the cross-decoder (cross-attention into the self-decoder KV + SWA local self-attention + MoE) — the "You Only Cache Once" layout (Sun et al., arXiv:2405.05254).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelConfig {
     /// Model hidden width.
@@ -196,15 +141,13 @@ pub struct ModelConfig {
     pub n_self_layers: usize,
     /// Cross-decoder layers (cross-attn + SWA + MoE).
     pub n_cross_layers: usize,
-    /// Loop topology of the self stack (L1; default = the plain
-    /// un-looped stack).
+    /// Loop topology of the self stack (L1; default = the plain un-looped stack).
     pub loop_spec: LoopSpec,
     /// CSA2 layer-mode plan over the self stack (A1; one mode per
     /// **virtual** layer; default = all-`Dsa`, bit-identical to the
     /// pre-CSA2 runtime).
     pub layer_plan: LayerPlan,
-    /// HC residual-stream spec (A3 readiness; default = the vanilla
-    /// 1-stream stack).
+    /// HC residual-stream spec (A3 readiness; default = the vanilla 1-stream stack).
     pub hc: StreamSpec,
     /// Attention heads per layer.
     pub n_heads: usize,
@@ -228,48 +171,32 @@ pub struct ModelConfig {
     pub o_lora_rank: usize,
     /// SWA window of the cross-decoder's local self-attention.
     pub swa_window: usize,
-    /// Cross-attention key cap: each cross-decoder layer densely attends
-    /// the most recent `cross_attn_window` rows of the self-decoder KV
-    /// cache (a documented CPU-tractability simplification of the YOCO
-    /// cross-attention, which reads the full encoder cache).
+    /// Cross-attention key cap: each cross-decoder layer densely attends the most recent `cross_attn_window` rows of the self-decoder KV cache (a documented CPU-tractability simplification of the YOCO cross-attention, which reads the full encoder cache).
     pub cross_attn_window: usize,
     /// Whether `lm_head` is tied to the token embedding.
     pub tie_word_embeddings: bool,
     /// KV-cache row format (`bf16` reference, or the V4.1 FP8/FP4 rows).
     pub cache: CacheFormat,
-    /// DSA lightning-indexer configuration (hidden pinned to
-    /// `hidden_size`).
+    /// DSA lightning-indexer configuration (hidden pinned to `hidden_size`).
     pub dsa: LightningIndexerConfig,
     /// MoE configuration (hidden pinned to `hidden_size`).
     pub moe: MoeConfig,
-    /// MTP (NEXTN) draft-module shape configuration. The *effective*
-    /// draft length is always read from the environment
-    /// (`DEEPINFER_USE_NEXTN_DECODE`) at generation time; `draft_len`
-    /// here only records the default (5, matching `Env::default`).
+    /// MTP (NEXTN) draft-module shape configuration. The *effective* draft length is always read from the environment (`DEEPINFER_USE_NEXTN_DECODE`) at generation time; `draft_len` here only records the default (5, matching `Env::default`).
     pub mtp: MtpConfig,
 }
 
 impl ModelConfig {
-    /// Parses an HF-style `config.json` document. Missing keys fall back
-    /// to V4.1-Flash-ish defaults; the result is validated
-    /// ([`ModelConfig::validate`]) before being returned.
+    /// Parses an HF-style `config.json` document. Missing keys fall back to V4.1-Flash-ish defaults; the result is validated ([`ModelConfig::validate`]) before being returned.
     ///
     /// # Errors
-    /// [`Error::Checkpoint`] on unreadable/malformed values (the
-    /// document describes an impossible model), [`Error::OutOfRange`] /
-    /// [`Error::InvalidArgument`] / [`Error::CapacityExceeded`] bubbling
-    /// from validation.
+    /// [`Error::Checkpoint`] on unreadable/malformed values (the document describes an impossible model), [`Error::OutOfRange`] / [`Error::InvalidArgument`] / [`Error::CapacityExceeded`] bubbling from validation.
     pub fn from_json(json: &Json) -> Result<Self> {
         let cfg = Self::parse_relaxed(json)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Small self-test configuration exercising every architectural
-    /// element (MLA + DSA + SWA + MoE + MTP) at toy scale: hidden 64,
-    /// 2 self + 2 cross layers, 2 heads over the full V4.1 absorbed
-    /// head width 512 (latent 448 + rope 64), byte-level vocab 256,
-    /// context 256, 4 routed experts of which 2 are active.
+    /// Small self-test configuration exercising every architectural element (MLA + DSA + SWA + MoE + MTP) at toy scale: hidden 64, 2 self + 2 cross layers, 2 heads over the full V4.1 absorbed head width 512 (latent 448 + rope 64), byte-level vocab 256, context 256, 4 routed experts of which 2 are active.
     pub fn v41_tiny() -> Self {
         ModelConfig {
             hidden_size: 64,
@@ -313,47 +240,31 @@ impl ModelConfig {
                 group_size: 1,
                 use_noaux_tc_bias: true,
             },
-            mtp: MtpConfig {
-                hidden: 64,
-                vocab: 256,
-                draft_len: 5,
-            },
+            mtp: MtpConfig { hidden: 64, vocab: 256, draft_len: 5 },
         }
     }
 
-    /// Latent (KV-LoRA) rank: `head_dim - rope_dim` (V4.1 absorbed
-    /// geometry: the cached KV row is `[latent | rope]`).
+    /// Latent (KV-LoRA) rank: `head_dim - rope_dim` (V4.1 absorbed geometry: the cached KV row is `[latent | rope]`).
     pub fn kv_lora_rank(&self) -> usize {
         self.head_dim - self.rope_dim
     }
 
-    /// Base softmax scale of the MLA attention paths: `1/sqrt(head_dim)`.
-    /// (The DSA mscale is folded in on top of this by the self-decoder
-    /// layers; see `deepinfer_dsa::mscale`.)
+    /// Base softmax scale of the MLA attention paths: `1/sqrt(head_dim)`. (The DSA mscale is folded in on top of this by the self-decoder layers; see `deepinfer_dsa::mscale`.)
     pub fn sm_scale(&self) -> f32 {
         1.0 / (self.head_dim as f32).sqrt()
     }
 
-    /// Pages allocatable per paged KV cache: enough for one
-    /// `max_position_embeddings`-token sequence at the FlashMLA page
-    /// size of 64.
+    /// Pages allocatable per paged KV cache: enough for one `max_position_embeddings`-token sequence at the FlashMLA page size of 64.
     pub fn max_pages(&self) -> usize {
         self.max_position_embeddings.div_ceil(PAGE_SIZE).max(1)
     }
 
     /// Validates every field and cross-field invariant.
     ///
-    /// Checks: positive/bounded dimensions; `rope_dim` even and strictly
-    /// inside `head_dim`; `n_self_layers + n_cross_layers == n_layers`
-    /// with at least one self layer (the cross layers read its KV);
-    /// `o_groups` divides `n_heads`; sub-config hidden/vocab fields
-    /// agree with the model; MoE divisibility; RoPE base > 1; finite
-    /// epsilon.
+    /// Checks: positive/bounded dimensions; `rope_dim` even and strictly inside `head_dim`; `n_self_layers + n_cross_layers == n_layers` with at least one self layer (the cross layers read its KV); `o_groups` divides `n_heads`; sub-config hidden/vocab fields agree with the model; MoE divisibility; RoPE base > 1; finite epsilon.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] / [`Error::OutOfRange`] /
-    /// [`Error::CapacityExceeded`] with a message naming the offending
-    /// field.
+    /// [`Error::InvalidArgument`] / [`Error::OutOfRange`] / [`Error::CapacityExceeded`] with a message naming the offending field.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.hidden_size >= 1 && self.hidden_size <= MAX_HIDDEN_SIZE,
@@ -470,19 +381,10 @@ impl ModelConfig {
             ("preselect_per_block", self.dsa.preselect_per_block),
             ("quant_block", self.dsa.quant_block),
         ] {
-            ensure!(
-                (1..=MAX_WINDOW).contains(&v),
-                OutOfRange,
-                "dsa.{name} must be in [1, {MAX_WINDOW}] (got {v})"
-            );
+            ensure!((1..=MAX_WINDOW).contains(&v), OutOfRange, "dsa.{name} must be in [1, {MAX_WINDOW}] (got {v})");
         }
         ensure!(
-            !self.dsa.conv_kernels.is_empty()
-                && self
-                    .dsa
-                    .conv_kernels
-                    .iter()
-                    .all(|k| *k >= 1 && *k <= MAX_WINDOW),
+            !self.dsa.conv_kernels.is_empty() && self.dsa.conv_kernels.iter().all(|k| *k >= 1 && *k <= MAX_WINDOW),
             OutOfRange,
             "dsa.conv_kernels entries must be in [1, {MAX_WINDOW}]"
         );
@@ -519,18 +421,12 @@ impl ModelConfig {
                 );
             }
             if let LayerMode::Swa { window } = m {
-                ensure!(
-                    *window <= MAX_WINDOW,
-                    OutOfRange,
-                    "layer {l}: swa window ({window}) must be <= {MAX_WINDOW}"
-                );
+                ensure!(*window <= MAX_WINDOW, OutOfRange, "layer {l}: swa window ({window}) must be <= {MAX_WINDOW}");
             }
         }
         if self.n_cross_layers > 0 {
             let last = n_virtual - 1;
-            if let Some(bound) =
-                self.layer_plan.modes[last].mode_bound(self.dsa.extrapolation_window)
-            {
+            if let Some(bound) = self.layer_plan.modes[last].mode_bound(self.dsa.extrapolation_window) {
                 ensure!(
                     bound >= self.cross_attn_window,
                     InvalidArgument,
@@ -574,12 +470,7 @@ impl ModelConfig {
             "moe.num_shared must be <= {MAX_WINDOW} (got {})",
             m.num_shared
         );
-        ensure!(
-            m.group_size >= 1,
-            InvalidArgument,
-            "moe.group_size must be >= 1 (got {})",
-            m.group_size
-        );
+        ensure!(m.group_size >= 1, InvalidArgument, "moe.group_size must be >= 1 (got {})", m.group_size);
         ensure!(
             m.num_routed % m.group_size == 0 && m.num_activated % m.group_size == 0,
             InvalidArgument,
@@ -604,11 +495,7 @@ impl ModelConfig {
     /// Field-by-field parse with defaults; no validation.
     fn parse_relaxed(json: &Json) -> Result<Self> {
         let usize_of = |v: u64, what: &str| -> Result<usize> {
-            ensure!(
-                v <= usize::MAX as u64,
-                Checkpoint,
-                "{what} value {v} exceeds usize"
-            );
+            ensure!(v <= usize::MAX as u64, Checkpoint, "{what} value {v} exceeds usize");
             Ok(v as usize)
         };
         let field = |keys: &[&str]| -> Option<u64> {
@@ -718,8 +605,7 @@ impl ModelConfig {
         // stack). JSON keys `hc_streams` / `hc_token_wise`.
         let hc = StreamSpec {
             n_streams: match json.u64_field("hc_streams") {
-                Some(v) => usize::try_from(v)
-                    .map_err(|_| Error::Checkpoint("hc_streams overflows usize".into()))?,
+                Some(v) => usize::try_from(v).map_err(|_| Error::Checkpoint("hc_streams overflows usize".into()))?,
                 None => 1,
             },
             token_wise: json.bool_field("hc_token_wise").unwrap_or(false),
@@ -760,22 +646,17 @@ impl ModelConfig {
         })
     }
 
-    /// Loop-topology section (L1): flat `loop_pre`/`loop_core`/`loop_k`/
-    /// `loop_input_injection` keys (defaults = the plain un-looped
-    /// stack); validated against the self-layer count.
+    /// Loop-topology section (L1): flat `loop_pre`/`loop_core`/`loop_k`/ `loop_input_injection` keys (defaults = the plain un-looped stack); validated against the self-layer count.
     fn parse_loop(json: &Json, n_self_layers: usize) -> Result<LoopSpec> {
         let mut ls = LoopSpec::default();
         if let Some(v) = json.u64_field("loop_pre") {
-            ls.loop_pre = usize::try_from(v)
-                .map_err(|_| Error::Checkpoint("loop_pre overflows usize".into()))?;
+            ls.loop_pre = usize::try_from(v).map_err(|_| Error::Checkpoint("loop_pre overflows usize".into()))?;
         }
         if let Some(v) = json.u64_field("loop_core") {
-            ls.loop_core = usize::try_from(v)
-                .map_err(|_| Error::Checkpoint("loop_core overflows usize".into()))?;
+            ls.loop_core = usize::try_from(v).map_err(|_| Error::Checkpoint("loop_core overflows usize".into()))?;
         }
         if let Some(v) = json.u64_field("loop_k") {
-            ls.loop_k = usize::try_from(v)
-                .map_err(|_| Error::Checkpoint("loop_k overflows usize".into()))?;
+            ls.loop_k = usize::try_from(v).map_err(|_| Error::Checkpoint("loop_k overflows usize".into()))?;
         }
         if let Some(raw) = json.get("loop_input_injection").and_then(|v| v.as_bool()) {
             ls.input_injection = raw;
@@ -797,8 +678,7 @@ impl ModelConfig {
         Ok(ls)
     }
 
-    /// DSA lightning-indexer section: nested `dsa`/`indexer` object with
-    /// V3.2 defaults, hidden pinned to the model.
+    /// DSA lightning-indexer section: nested `dsa`/`indexer` object with V3.2 defaults, hidden pinned to the model.
     fn parse_dsa(json: &Json, hidden: usize) -> Result<LightningIndexerConfig> {
         let default = LightningIndexerConfig::v32_default(hidden);
         let Some(node) = json.get("dsa").or_else(|| json.get("indexer")) else {
@@ -813,20 +693,16 @@ impl ModelConfig {
             None
         };
         let usize_of = |v: u64, what: &str| -> Result<usize> {
-            ensure!(
-                v <= usize::MAX as u64,
-                Checkpoint,
-                "{what} value {v} exceeds usize"
-            );
+            ensure!(v <= usize::MAX as u64, Checkpoint, "{what} value {v} exceeds usize");
             Ok(v as usize)
         };
         let conv_kernels = match node.get("conv_kernels").and_then(Json::as_arr) {
             Some(arr) => {
                 let mut ks = Vec::with_capacity(arr.len());
                 for v in arr {
-                    let raw = v.as_u64().ok_or_else(|| {
-                        Error::Checkpoint("dsa.conv_kernels entries must be integers".into())
-                    })?;
+                    let raw = v
+                        .as_u64()
+                        .ok_or_else(|| Error::Checkpoint("dsa.conv_kernels entries must be integers".into()))?;
                     ks.push(usize_of(raw, "conv_kernels")?);
                 }
                 ks
@@ -867,8 +743,7 @@ impl ModelConfig {
         })
     }
 
-    /// MoE section: nested `moe` object (preferred) with top-level
-    /// DeepSeek-style fallbacks, hidden pinned to the model.
+    /// MoE section: nested `moe` object (preferred) with top-level DeepSeek-style fallbacks, hidden pinned to the model.
     fn parse_moe(json: &Json, hidden: usize) -> Result<MoeConfig> {
         let default = MoeConfig::v41_default(hidden);
         let node = json.get("moe").or_else(|| json.get("mlp"));
@@ -900,11 +775,7 @@ impl ModelConfig {
             None
         };
         let usize_of = |v: u64, what: &str| -> Result<usize> {
-            ensure!(
-                v <= usize::MAX as u64,
-                Checkpoint,
-                "{what} value {v} exceeds usize"
-            );
+            ensure!(v <= usize::MAX as u64, Checkpoint, "{what} value {v} exceeds usize");
             Ok(v as usize)
         };
         Ok(MoeConfig {
@@ -917,11 +788,7 @@ impl ModelConfig {
                 Some(v) => usize_of(v, "moe.num_routed")?,
                 None => default.num_routed,
             },
-            num_activated: match get(&[
-                "num_activated",
-                "num_experts_per_tok",
-                "n_activated_experts",
-            ]) {
+            num_activated: match get(&["num_activated", "num_experts_per_tok", "n_activated_experts"]) {
                 Some(v) => usize_of(v, "moe.num_activated")?,
                 None => default.num_activated,
             },
@@ -1046,15 +913,13 @@ mod tests {
 
     #[test]
     fn from_json_rejects_inconsistent_yoco_split() {
-        let json =
-            Json::parse(r#"{"n_layers": 4, "n_self_layers": 3, "n_cross_layers": 3}"#).unwrap();
+        let json = Json::parse(r#"{"n_layers": 4, "n_self_layers": 3, "n_cross_layers": 3}"#).unwrap();
         assert!(ModelConfig::from_json(&json).is_err());
     }
 
     #[test]
     fn from_json_rejects_absorbed_dim_mismatch() {
-        let json =
-            Json::parse(r#"{"head_dim": 512, "rope_dim": 64, "kv_lora_rank": 384}"#).unwrap();
+        let json = Json::parse(r#"{"head_dim": 512, "rope_dim": 64, "kv_lora_rank": 384}"#).unwrap();
         let err = ModelConfig::from_json(&json).unwrap_err();
         assert!(err.to_string().contains("kv_lora_rank"), "{err}");
     }
@@ -1122,11 +987,7 @@ mod tests {
         // bit-identity golden.
         let cfg = ModelConfig::from_json(&Json::parse("{}").unwrap()).unwrap();
         assert_eq!(cfg.dsa.topk_tokens, 2048);
-        assert!(cfg
-            .layer_plan
-            .modes
-            .iter()
-            .all(|m| matches!(m, LayerMode::Dsa { topk: 2048 })));
+        assert!(cfg.layer_plan.modes.iter().all(|m| matches!(m, LayerMode::Dsa { topk: 2048 })));
         // layer_modes strings (on a 5-layer pure-self model: the plan
         // length must equal the virtual self-layer count).
         let json = Json::parse(
@@ -1150,17 +1011,10 @@ mod tests {
         let json = Json::parse(r#"{"hybrid_ratio": "3:1"}"#).unwrap();
         let cfg = ModelConfig::from_json(&json).unwrap();
         assert_eq!(cfg.n_self_layers, 24); // n_virtual under the default loop
-        let fulls = cfg
-            .layer_plan
-            .modes
-            .iter()
-            .filter(|m| **m == LayerMode::Full)
-            .count();
+        let fulls = cfg.layer_plan.modes.iter().filter(|m| **m == LayerMode::Full).count();
         assert_eq!(fulls, 6, "24-layer stack at 3:1 -> 6 full layers");
         // Widening a layer topk past the checkpoint k: rejected.
-        let json =
-            Json::parse(r#"{"layer_modes": ["full", "dsa:4096"], "dsa": {"topk_tokens": 2048}}"#)
-                .unwrap();
+        let json = Json::parse(r#"{"layer_modes": ["full", "dsa:4096"], "dsa": {"topk_tokens": 2048}}"#).unwrap();
         assert!(ModelConfig::from_json(&json).is_err());
         // Wrong plan length: rejected.
         let json = Json::parse(r#"{"layer_modes": ["full"]}"#).unwrap();
@@ -1171,19 +1025,14 @@ mod tests {
         bad.layer_plan.modes[last] = LayerMode::Swa { window: 128 };
         assert!(bad.validate().is_err());
         // ... a window covering the cross stack is fine.
-        bad.layer_plan.modes[last] = LayerMode::Swa {
-            window: DEFAULT_CROSS_ATTN_WINDOW,
-        };
+        bad.layer_plan.modes[last] = LayerMode::Swa { window: DEFAULT_CROSS_ATTN_WINDOW };
         bad.validate().unwrap();
         // HC stream spec: parse + bound.
         let json = Json::parse(r#"{"hc_streams": 2, "hc_token_wise": true}"#).unwrap();
         let cfg = ModelConfig::from_json(&json).unwrap();
         assert_eq!(cfg.hc.n_streams, 2);
         assert!(cfg.hc.token_wise);
-        assert!(
-            cfg.validate().is_ok(),
-            "config-level readiness: the model constructor owns the n>1 refusal"
-        );
+        assert!(cfg.validate().is_ok(), "config-level readiness: the model constructor owns the n>1 refusal");
         let json = Json::parse(&format!(r#"{{"hc_streams": {}}}"#, MAX_STREAMS + 1)).unwrap();
         assert!(ModelConfig::from_json(&json).is_err());
     }
@@ -1207,25 +1056,12 @@ mod loop_tests {
     fn parse_loop_defaults_and_rejections() {
         // Defaults: the plain un-looped stack.
         let json = Json::parse("{}").unwrap();
-        assert_eq!(
-            ModelConfig::parse_loop(&json, 4).unwrap(),
-            LoopSpec::default()
-        );
+        assert_eq!(ModelConfig::parse_loop(&json, 4).unwrap(), LoopSpec::default());
         // The loop fields parse.
-        let json = Json::parse(
-            r#"{"loop_pre": 1, "loop_core": 2, "loop_k": 3, "loop_input_injection": true}"#,
-        )
-        .unwrap();
+        let json =
+            Json::parse(r#"{"loop_pre": 1, "loop_core": 2, "loop_k": 3, "loop_input_injection": true}"#).unwrap();
         let ls = ModelConfig::parse_loop(&json, 4).unwrap();
-        assert_eq!(
-            ls,
-            LoopSpec {
-                loop_pre: 1,
-                loop_core: 2,
-                loop_k: 3,
-                input_injection: true,
-            }
-        );
+        assert_eq!(ls, LoopSpec { loop_pre: 1, loop_core: 2, loop_k: 3, input_injection: true });
         assert_eq!(ls.n_virtual(4), 1 + 3 * 2 + 1);
         // pre + core beyond the self stack: rejected.
         let json = Json::parse(r#"{"loop_pre": 2, "loop_core": 3}"#).unwrap();

@@ -1,61 +1,34 @@
-//! The energy telemetry lane (E1 of the energy/loop program,
-//! `docs/RESEARCH-LOOPED-EBM.md` §4): the [`EnergyHead`] trait, the
-//! canonical NLL energy, and the host half of the per-pass scalar ring.
+//! The energy telemetry lane (E1 of the energy/loop program, `docs/RESEARCH-LOOPED-EBM.md` §4): the [`EnergyHead`] trait, the canonical NLL energy, and the host half of the per-pass scalar ring.
 //!
 //! **Energy head.** An energy head scores one model pass — the row over
-//! the next token plus the committed token — with a scalar. The
-//! canonical zero-training energy is the **negative log-likelihood**
-//! ([`NllEnergy`]): `energy = −ln softmax(row)[token] = logsumexp(row)
-//! − row[token]`, the sequence-level energy the language model itself
-//! assigns (EDLM, Xu et al., arXiv:2410.21357, merges exactly this class
-//! of sequence-level energies with diffusion decoding; the EBM-lens
-//! statement of verifier-BoN that E3 reranks with). Learned heads plug
-//! in behind the same trait.
+//! the next token plus the committed token — with a scalar. The canonical zero-training energy is the **negative log-likelihood** ([`NllEnergy`]): `energy = −ln softmax(row)[token] = logsumexp(row) − row[token]`, the sequence-level energy the language model itself assigns (EDLM, Xu et al., arXiv:2410.21357, merges exactly this class of sequence-level energies with diffusion decoding; the EBM-lens statement of verifier-BoN that E3 reranks with). Learned heads plug in behind the same trait.
 //!
 //! **Scalar ring.** The device-side per-pass energy buffer of the
-//! reference design is read back asynchronously into a host ring (the
-//! P0-1 slim-readback pattern — never a per-scalar sync). On the CPU
-//! golden path the energies are computed host-side, so
-//! [`ScalarRing`] **is** the ring: a fixed-capacity window with
-//! cumulative `sum`/`count` (the recent-window statistics the E2
-//! `HaltingPolicy::Convergence` and the L4 loop governor will consume;
-//! until then it is telemetry — energies feed only metrics and prof
-//! spans, never token decisions, so every golden output is unchanged).
+//! reference design is read back asynchronously into a host ring (the P0-1 slim-readback pattern — never a per-scalar sync). On the CPU golden path the energies are computed host-side, so [`ScalarRing`] **is** the ring: a fixed-capacity window with cumulative `sum`/`count` (the recent-window statistics the E2 `HaltingPolicy::Convergence` and the L4 loop governor will consume; until then it is telemetry — energies feed only metrics and prof spans, never token decisions, so every golden output is unchanged).
 //!
-//! Determinism: fixed iteration order, `f64` accumulation, and energies
-//! are pure functions of the exposed pass rows.
+//! Determinism: fixed iteration order, `f64` accumulation, and energies are pure functions of the exposed pass rows.
 
 use crate::{ensure, Result};
 
 /// Upper bound on the [`ScalarRing`] capacity (DoS guard).
 pub const RING_MAX_CAPACITY: usize = 65536;
 
-/// One energy head: scores a model pass — `logits` is the row over the
-/// next token, `token` the token actually committed (the EBM-lens
-/// `E(sequence)` in its per-pass form).
+/// One energy head: scores a model pass — `logits` is the row over the next token, `token` the token actually committed (the EBM-lens `E(sequence)` in its per-pass form).
 pub trait EnergyHead {
-    /// The energy of the pass, in nats. Lower = the model assigns the
-    /// committed continuation more mass.
+    /// The energy of the pass, in nats. Lower = the model assigns the committed continuation more mass.
     ///
     /// # Errors
     /// Shape/value violations per implementation.
     fn energy(&self, logits: &[f32], token: u32) -> Result<f64>;
 }
 
-/// The canonical zero-training energy head: the negative log-likelihood
-/// of the committed token under the row — `logsumexp(row) −
-/// row[token]`, one stabilizing max pass plus one exp-sum pass over the
-/// vocabulary (the whole per-token overhead of the lane).
+/// The canonical zero-training energy head: the negative log-likelihood of the committed token under the row — `logsumexp(row) − row[token]`, one stabilizing max pass plus one exp-sum pass over the vocabulary (the whole per-token overhead of the lane).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NllEnergy;
 
 impl EnergyHead for NllEnergy {
     fn energy(&self, logits: &[f32], token: u32) -> Result<f64> {
-        ensure!(
-            !logits.is_empty(),
-            InvalidArgument,
-            "energy: the pass row is empty"
-        );
+        ensure!(!logits.is_empty(), InvalidArgument, "energy: the pass row is empty");
         ensure!(
             (token as usize) < logits.len(),
             OutOfRange,
@@ -89,10 +62,7 @@ impl EnergyHead for NllEnergy {
     }
 }
 
-/// A fixed-capacity scalar ring: the host half of the per-pass energy
-/// readback lane. The window keeps the most recent `capacity` values
-/// (for the convergence policies of E2/L4); `sum`/`count` accumulate
-/// over the whole lifetime (for the telemetry means).
+/// A fixed-capacity scalar ring: the host half of the per-pass energy readback lane. The window keeps the most recent `capacity` values (for the convergence policies of E2/L4); `sum`/`count` accumulate over the whole lifetime (for the telemetry means).
 #[derive(Debug)]
 pub struct ScalarRing {
     buf: Vec<f64>,
@@ -108,21 +78,14 @@ impl ScalarRing {
     /// A ring with the given window capacity.
     ///
     /// # Errors
-    /// [`crate::Error::OutOfRange`] when `capacity` exceeds
-    /// [`RING_MAX_CAPACITY`].
+    /// [`crate::Error::OutOfRange`] when `capacity` exceeds [`RING_MAX_CAPACITY`].
     pub fn new(capacity: usize) -> Result<ScalarRing> {
         ensure!(
             (1..=RING_MAX_CAPACITY).contains(&capacity),
             OutOfRange,
             "ScalarRing: capacity must be in [1, {RING_MAX_CAPACITY}] (got {capacity})"
         );
-        Ok(ScalarRing {
-            buf: vec![0.0; capacity],
-            head: 0,
-            len: 0,
-            sum: 0.0,
-            count: 0,
-        })
+        Ok(ScalarRing { buf: vec![0.0; capacity], head: 0, len: 0, sum: 0.0, count: 0 })
     }
 
     /// Records one value.
@@ -156,8 +119,7 @@ impl ScalarRing {
         }
     }
 
-    /// The mean over the recent window (the last `capacity` values;
-    /// 0 when empty).
+    /// The mean over the recent window (the last `capacity` values; 0 when empty).
     pub fn window_mean(&self) -> f64 {
         if self.len == 0 {
             0.0
@@ -180,9 +142,7 @@ impl ScalarRing {
 mod tests {
     use super::*;
 
-    /// Hand-computed: `row = [0, ln 2]` → softmax = [1/3, 2/3]; the
-    /// energy of token 1 is `−ln(2/3) = ln(3/2)`; of token 0,
-    /// `−ln(1/3) = ln 3`.
+    /// Hand-computed: `row = [0, ln 2]` → softmax = [1/3, 2/3]; the energy of token 1 is `−ln(2/3) = ln(3/2)`; of token 0, `−ln(1/3) = ln 3`.
     #[test]
     fn nll_energy_hand_computed() {
         let row = vec![0.0f32, 2.0f32.ln()];
@@ -195,9 +155,7 @@ mod tests {
         assert!(e1 < e0, "the likelier token has the lower energy");
     }
 
-    /// Greedy fast path identity: the energy of the argmax token is
-    /// `logsumexp(row) − max(row) = ln Σ exp(l − m)` — exactly the
-    /// `−ln(confidence)` of the argmax's softmax mass.
+    /// Greedy fast path identity: the energy of the argmax token is `logsumexp(row) − max(row) = ln Σ exp(l − m)` — exactly the `−ln(confidence)` of the argmax's softmax mass.
     #[test]
     fn nll_energy_of_argmax_is_minus_log_confidence() {
         let row = vec![1.0f32, 3.0, -1.0, 0.5];
@@ -213,10 +171,7 @@ mod tests {
         assert!(NllEnergy.energy(&row, 2).is_err());
         assert!(NllEnergy.energy(&[], 0).is_err());
         // Fully non-finite rows carry no energy information: 0.
-        assert_eq!(
-            NllEnergy.energy(&[f32::NEG_INFINITY, f32::NAN], 0).unwrap(),
-            0.0
-        );
+        assert_eq!(NllEnergy.energy(&[f32::NEG_INFINITY, f32::NAN], 0).unwrap(), 0.0);
         // A mix: non-finite entries are skipped, finite ones carry.
         let e = NllEnergy.energy(&[f32::NEG_INFINITY, 0.0], 1).unwrap();
         assert_eq!(e, 0.0);

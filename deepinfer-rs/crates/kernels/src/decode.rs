@@ -1,9 +1,6 @@
-//! Launchers for the graph-replayable `_dev` decode kernel family
-//! (see `kernels/decode.cu`).
+//! Launchers for the graph-replayable `_dev` decode kernel family (see `kernels/decode.cu`).
 //!
-//! A CUDA/HIP graph bakes launch geometry and scalar arguments at capture
-//! time, but a decode step's scalars change every token. Every launcher in
-//! this module therefore:
+//! A CUDA/HIP graph bakes launch geometry and scalar arguments at capture time, but a decode step's scalars change every token. Every launcher in this module therefore:
 //!
 //! * reads the varying scalars from the device-resident [`DecodeParams`]
 //!   block (written once per step by [`Kernels::step_params`], which itself
@@ -12,8 +9,7 @@
 //!   the current sequence length, so one captured graph serves the whole
 //!   sequence.
 //!
-//! The eager decode path launches the exact same kernels, so graph replay
-//! is bit-identical to eager execution.
+//! The eager decode path launches the exact same kernels, so graph replay is bit-identical to eager execution.
 
 use deepinfer_core::{ensure, Result};
 use deepinfer_gpu::{Buffer, KernelArgs, Launch, Stream};
@@ -22,8 +18,7 @@ use crate::dsamoe::MERGE_CHUNK;
 use crate::gemm::ceil_div;
 use crate::Kernels;
 
-/// Kernel entry points defined in `kernels/decode.cu` (used by the
-/// source-name sanity test).
+/// Kernel entry points defined in `kernels/decode.cu` (used by the source-name sanity test).
 #[cfg(test)]
 pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_step_params_kernel",
@@ -45,9 +40,7 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_conv_gated_norm_dev_kernel",
 ];
 
-/// Field offsets of the device-resident decode parameter block — the Rust
-/// mirror of `kernels/decode_params.h` (ABI: both sides must agree; the
-/// source-name test pins the header's contents).
+/// Field offsets of the device-resident decode parameter block — the Rust mirror of `kernels/decode_params.h` (ABI: both sides must agree; the source-name test pins the header's contents).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeParams;
 
@@ -84,8 +77,7 @@ impl DecodeParams {
     pub const COUNT: usize = 14;
 }
 
-/// Host-side mirror of `di_step_params_kernel` (pure function; unit-tested
-/// against the device kernel's contract).
+/// Host-side mirror of `di_step_params_kernel` (pure function; unit-tested against the device kernel's contract).
 pub fn fanout_params(
     pos: i32,
     start: i32,
@@ -115,8 +107,7 @@ pub fn fanout_params(
     p
 }
 
-/// Fixed launch geometry of the decode step (all maxima; computed once at
-/// model construction and shared by eager and captured launches).
+/// Fixed launch geometry of the decode step (all maxima; computed once at model construction and shared by eager and captured launches).
 #[derive(Debug, Clone)]
 pub struct StepGeometry {
     /// Maximum key count (= max_position_embeddings).
@@ -134,42 +125,27 @@ pub struct StepGeometry {
 }
 
 impl StepGeometry {
-    /// Geometry for a config. `block`/`per` are the DSA preselect
-    /// parameters; `topk` the (fixed) selection width.
+    /// Geometry for a config. `block`/`per` are the DSA preselect parameters; `topk` the (fixed) selection width.
     pub fn new(max_s_kv: usize, topk: usize, block: usize, per: usize) -> Result<StepGeometry> {
         ensure!(max_s_kv >= 1, InvalidArgument, "max_s_kv must be >= 1");
         ensure!(topk >= 1, InvalidArgument, "topk must be >= 1");
-        ensure!(
-            (1..=1024).contains(&block),
-            InvalidArgument,
-            "preselect block in [1, 1024]"
-        );
+        ensure!((1..=1024).contains(&block), InvalidArgument, "preselect block in [1, 1024]");
         ensure!(per >= 1, InvalidArgument, "per must be >= 1");
         let num_blocks = ceil_div(max_s_kv, block);
         let cands_cap = num_blocks
             .checked_mul(per)
             .ok_or_else(|| deepinfer_core::Error::CapacityExceeded("cands_cap overflows".into()))?;
-        Ok(StepGeometry {
-            max_s_kv,
-            topk,
-            block,
-            per,
-            num_blocks,
-            cands_cap,
-        })
+        Ok(StepGeometry { max_s_kv, topk, block, per, num_blocks, cands_cap })
     }
 }
 
-/// Byte offset of field `f` inside a `DecodeParams` block (for raw-pointer
-/// arguments into the device cell).
+/// Byte offset of field `f` inside a `DecodeParams` block (for raw-pointer arguments into the device cell).
 pub(crate) fn p_at(params: &Buffer, f: usize) -> u64 {
     params.ptr() + (f * std::mem::size_of::<i32>()) as u64
 }
 
 impl Kernels {
-    /// Fan the host-written `{pos, start}` pair (in `p_pos[0..2]`) out
-    /// into the `params` cell block `[DecodeParams::COUNT]` i32. Must run
-    /// once per decode step, before every other `_dev` kernel.
+    /// Fan the host-written `{pos, start}` pair (in `p_pos[0..2]`) out into the `params` cell block `[DecodeParams::COUNT]` i32. Must run once per decode step, before every other `_dev` kernel.
     pub fn step_params(
         &self,
         p_pos: &Buffer,
@@ -180,11 +156,7 @@ impl Kernels {
         topk: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            params.len() >= DecodeParams::COUNT * 4,
-            InvalidArgument,
-            "params cell too small"
-        );
+        ensure!(params.len() >= DecodeParams::COUNT * 4, InvalidArgument, "params cell too small");
         self.launch1d(
             "di_step_params_kernel",
             1,
@@ -201,33 +173,20 @@ impl Kernels {
         )
     }
 
-    /// Fill the RoPE position rows for one decode token: `pos_q [H]` all
-    /// equal to the decoded position, `pos_kv [1]` likewise.
-    pub fn pos_fill(
-        &self,
-        pos_q: &Buffer,
-        pos_kv: &Buffer,
-        p_pos: &Buffer,
-        h: usize,
-        stream: &Stream,
-    ) -> Result<()> {
+    /// Fill the RoPE position rows for one decode token: `pos_q [H]` all equal to the decoded position, `pos_kv [1]` likewise.
+    pub fn pos_fill(&self, pos_q: &Buffer, pos_kv: &Buffer, p_pos: &Buffer, h: usize, stream: &Stream) -> Result<()> {
         ensure!(h >= 1, InvalidArgument, "pos_fill needs H >= 1");
         self.launch1d(
             "di_pos_fill_kernel",
             h.max(1),
             128,
             0,
-            KernelArgs::new()
-                .ptr(pos_q)
-                .ptr(pos_kv)
-                .ptr(p_pos)
-                .i32(h as i32),
+            KernelArgs::new().ptr(pos_q).ptr(pos_kv).ptr(p_pos).i32(h as i32),
             stream,
         )
     }
 
-    /// Append one FP8 KV-cache row (`x`: `[D]` f32) at the device-read
-    /// `params[KV_WRITE]` row of `cache`.
+    /// Append one FP8 KV-cache row (`x`: `[D]` f32) at the device-read `params[KV_WRITE]` row of `cache`.
     pub fn kv_encode_fp8_dev(
         &self,
         x: &Buffer,
@@ -239,8 +198,7 @@ impl Kernels {
         self.kv_encode_dev("di_kv_encode_fp8_dev_kernel", x, cache, params, d, stream)
     }
 
-    /// Append one FP4 KV-cache row (`x`: `[D]` f32) at the device-read
-    /// `params[KV_WRITE]` row of `cache`.
+    /// Append one FP4 KV-cache row (`x`: `[D]` f32) at the device-read `params[KV_WRITE]` row of `cache`.
     pub fn kv_encode_fp4_dev(
         &self,
         x: &Buffer,
@@ -263,32 +221,19 @@ impl Kernels {
     ) -> Result<()> {
         ensure!(d >= 32, InvalidArgument, "kv encode needs D >= 32");
         let group = if kernel.contains("fp8") { 32 } else { 16 };
-        ensure!(
-            d % group == 0,
-            InvalidArgument,
-            "D must be a multiple of the group size"
-        );
+        ensure!(d % group == 0, InvalidArgument, "D must be a multiple of the group size");
         let warps_per_block = 64 / self.warp_size() as usize;
         let grid = (d / group).div_ceil(warps_per_block).max(1);
         let f = self.f(kernel)?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (grid as u32, 1, 1),
-                block: (64, 1, 1),
-                shared: 0,
-            },
-            &KernelArgs::new()
-                .ptr(x)
-                .ptr(cache)
-                .raw_ptr(p_at(params, DecodeParams::ROW))
-                .i32(d as i32),
+            Launch { grid: (grid as u32, 1, 1), block: (64, 1, 1), shared: 0 },
+            &KernelArgs::new().ptr(x).ptr(cache).raw_ptr(p_at(params, DecodeParams::ROW)).i32(d as i32),
             stream,
         )
     }
 
-    /// Append one f32 row (`src`: `floats` values) at the device-read
-    /// `params[ROW]` row of `dst` (row stride `floats`).
+    /// Append one f32 row (`src`: `floats` values) at the device-read `params[ROW]` row of `dst` (row stride `floats`).
     pub fn append_row(
         &self,
         src: &Buffer,
@@ -303,17 +248,12 @@ impl Kernels {
             floats,
             256,
             0,
-            KernelArgs::new()
-                .ptr(src)
-                .ptr(dst)
-                .raw_ptr(p_at(params, DecodeParams::ROW))
-                .i32(floats as i32),
+            KernelArgs::new().ptr(src).ptr(dst).raw_ptr(p_at(params, DecodeParams::ROW)).i32(floats as i32),
             stream,
         )
     }
 
-    /// Append the per-(token, head) RMSNormed copy of one indexer k row at
-    /// the device-read `params[ROW]` row (the thunder-side cache).
+    /// Append the per-(token, head) RMSNormed copy of one indexer k row at the device-read `params[ROW]` row (the thunder-side cache).
     pub fn append_norm_row(
         &self,
         src: &Buffer,
@@ -323,31 +263,18 @@ impl Kernels {
         hd: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            nh >= 1 && hd >= 1,
-            InvalidArgument,
-            "append_norm_row needs nh/hd >= 1"
-        );
+        ensure!(nh >= 1 && hd >= 1, InvalidArgument, "append_norm_row needs nh/hd >= 1");
         self.launch1d(
             "di_append_norm_row_kernel",
             nh,
             256,
             0,
-            KernelArgs::new()
-                .ptr(src)
-                .ptr(dst)
-                .raw_ptr(p_at(params, DecodeParams::ROW))
-                .i32(nh as i32)
-                .i32(hd as i32),
+            KernelArgs::new().ptr(src).ptr(dst).raw_ptr(p_at(params, DecodeParams::ROW)).i32(nh as i32).i32(hd as i32),
             stream,
         )
     }
 
-    /// Incremental lightning quant of the LAST quant block (device-read
-    /// `params[LAST_BLOCK]`, completion-guarded by `params[LEN]`).
-    /// No-ops until the block completes; idempotent once it has.
-    /// `sf_bits`: `[max_blocks]` u32 scratch; `sf`: `[max_blocks]` u8;
-    /// `q_base`: `[max_rows * dim]` u8 payload.
+    /// Incremental lightning quant of the LAST quant block (device-read `params[LAST_BLOCK]`, completion-guarded by `params[LEN]`). No-ops until the block completes; idempotent once it has. `sf_bits`: `[max_blocks]` u32 scratch; `sf`: `[max_blocks]` u8; `q_base`: `[max_rows * dim]` u8 payload.
     pub fn lightning_block_quant_dev(
         &self,
         x_base: &Buffer,
@@ -359,23 +286,17 @@ impl Kernels {
         quant_block: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            dim >= 1 && quant_block >= 1,
-            InvalidArgument,
-            "lightning needs dim/quant_block >= 1"
-        );
-        let per_block = quant_block.checked_mul(dim).ok_or_else(|| {
-            deepinfer_core::Error::CapacityExceeded("block elems overflow".into())
-        })?;
+        ensure!(dim >= 1 && quant_block >= 1, InvalidArgument, "lightning needs dim/quant_block >= 1");
+        let per_block = quant_block
+            .checked_mul(dim)
+            .ok_or_else(|| deepinfer_core::Error::CapacityExceeded("block elems overflow".into()))?;
         // 1) zero the block's atomic amax cell
         self.launch1d(
             "di_lightning_block_zero_dev_kernel",
             1,
             256,
             0,
-            KernelArgs::new()
-                .ptr(sf_bits)
-                .raw_ptr(p_at(params, DecodeParams::LAST_BLOCK)),
+            KernelArgs::new().ptr(sf_bits).raw_ptr(p_at(params, DecodeParams::LAST_BLOCK)),
             stream,
         )?;
         // 2) partial amax (fixed chunk grid over one block)
@@ -384,11 +305,7 @@ impl Kernels {
         let f = self.f("di_lightning_amax_dev_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (chunks as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (chunks as u32, 1, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(x_base)
                 .ptr(sf_bits)
@@ -405,10 +322,7 @@ impl Kernels {
             1,
             256,
             0,
-            KernelArgs::new()
-                .ptr(sf_bits)
-                .ptr(sf)
-                .raw_ptr(p_at(params, DecodeParams::LAST_BLOCK)),
+            KernelArgs::new().ptr(sf_bits).ptr(sf).raw_ptr(p_at(params, DecodeParams::LAST_BLOCK)),
             stream,
         )?;
         // 4) quantize the block payload
@@ -429,8 +343,7 @@ impl Kernels {
         )
     }
 
-    /// Thunder logits over a device-read `s_kv` with a fixed max-cols grid.
-    /// `scores`: `[s_q, max_cols]` f32 (only `[., s_kv]` written).
+    /// Thunder logits over a device-read `s_kv` with a fixed max-cols grid. `scores`: `[s_q, max_cols]` f32 (only `[., s_kv]` written).
     #[allow(clippy::too_many_arguments)]
     pub fn thunder_logits_dev(
         &self,
@@ -496,11 +409,7 @@ impl Kernels {
         let f = self.f("di_dot_scores_dev_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (ceil_div(max_cols, 256) as u32, s_q as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (ceil_div(max_cols, 256) as u32, s_q as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(q)
                 .ptr(feat)
@@ -513,8 +422,7 @@ impl Kernels {
         )
     }
 
-    /// Gate blend over the fixed `max_cols` width; entries `j >= s_kv` are
-    /// sanitized to `-inf` (tail masking for the fixed-geometry preselect).
+    /// Gate blend over the fixed `max_cols` width; entries `j >= s_kv` are sanitized to `-inf` (tail masking for the fixed-geometry preselect).
     pub fn gate_blend_dev(
         &self,
         gt: &Buffer,
@@ -543,8 +451,7 @@ impl Kernels {
         )
     }
 
-    /// Causal (`j > i`) + extrapolation-window clip and tail sanitization
-    /// over the fixed `max_cols` width. `window == 0` disables the window.
+    /// Causal (`j > i`) + extrapolation-window clip and tail sanitization over the fixed `max_cols` width. `window == 0` disables the window.
     pub fn causal_window_clip_dev(
         &self,
         scores: &Buffer,
@@ -569,10 +476,7 @@ impl Kernels {
         )
     }
 
-    /// Full fixed-geometry top-K selection over a device-read `s_kv`:
-    /// preselect (device-scalar) + the fixed merge tree + scatter. `out`:
-    /// `[s_q, k]` i32 ascending with `-1` padding; `cands_a`/`cands_b`:
-    /// `[s_q, geo.cands_cap]` u64 scratch (zeroed here).
+    /// Full fixed-geometry top-K selection over a device-read `s_kv`: preselect (device-scalar) + the fixed merge tree + scatter. `out`: `[s_q, k]` i32 ascending with `-1` padding; `cands_a`/`cands_b`: `[s_q, geo.cands_cap]` u64 scratch (zeroed here).
     #[allow(clippy::too_many_arguments)]
     pub fn select_top_k_dev(
         &self,
@@ -587,11 +491,7 @@ impl Kernels {
         stream: &Stream,
     ) -> Result<()> {
         ensure!(s_q > 0, InvalidArgument, "select needs s_q > 0");
-        ensure!(
-            geo.block <= 1024,
-            InvalidArgument,
-            "preselect block must be <= 1024"
-        );
+        ensure!(geo.block <= 1024, InvalidArgument, "preselect block must be <= 1024");
         // 1) zero the candidate buffer (padding keys must be 0)
         self.fill_zero(cands_a, s_q * geo.cands_cap * 8, stream)?;
         // 2) per-block preselect over the device-read s_kv, fixed grid
@@ -627,12 +527,7 @@ impl Kernels {
                     block: (1024, 1, 1),
                     shared: (MERGE_CHUNK * 8) as u32,
                 },
-                &KernelArgs::new()
-                    .ptr(cur)
-                    .ptr(nxt)
-                    .i32(n as i32)
-                    .i32(keep as i32)
-                    .i32(MERGE_CHUNK as i32),
+                &KernelArgs::new().ptr(cur).ptr(nxt).i32(n as i32).i32(keep as i32).i32(MERGE_CHUNK as i32),
                 stream,
             )?;
             std::mem::swap(&mut cur, &mut nxt);
@@ -642,17 +537,8 @@ impl Kernels {
             let f = self.f("di_topk_merge_kernel")?;
             f.launch(
                 self.device(),
-                Launch {
-                    grid: (1, s_q as u32, 1),
-                    block: (1024, 1, 1),
-                    shared: (MERGE_CHUNK * 8) as u32,
-                },
-                &KernelArgs::new()
-                    .ptr(cur)
-                    .ptr(nxt)
-                    .i32(n as i32)
-                    .i32(geo.topk as i32)
-                    .i32(MERGE_CHUNK as i32),
+                Launch { grid: (1, s_q as u32, 1), block: (1024, 1, 1), shared: (MERGE_CHUNK * 8) as u32 },
+                &KernelArgs::new().ptr(cur).ptr(nxt).i32(n as i32).i32(geo.topk as i32).i32(MERGE_CHUNK as i32),
                 stream,
             )?;
         }
@@ -661,16 +547,8 @@ impl Kernels {
         let f = self.f("di_topk_scatter_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (1, s_q as u32, 1),
-                block: (256, 1, 1),
-                shared: (k_pow2 * 4) as u32,
-            },
-            &KernelArgs::new()
-                .ptr(nxt)
-                .ptr(out)
-                .i32(geo.topk as i32)
-                .i32(geo.topk as i32),
+            Launch { grid: (1, s_q as u32, 1), block: (256, 1, 1), shared: (k_pow2 * 4) as u32 },
+            &KernelArgs::new().ptr(nxt).ptr(out).i32(geo.topk as i32).i32(geo.topk as i32),
             stream,
         )?;
         let _ = window; // windowing was applied by causal_window_clip_dev
@@ -722,11 +600,7 @@ impl Kernels {
             1,
             256,
             0,
-            KernelArgs::new()
-                .ptr(feat)
-                .ptr(gain)
-                .raw_ptr(p_at(params, DecodeParams::ROW))
-                .i32(hidden as i32),
+            KernelArgs::new().ptr(feat).ptr(gain).raw_ptr(p_at(params, DecodeParams::ROW)).i32(hidden as i32),
             stream,
         )
     }

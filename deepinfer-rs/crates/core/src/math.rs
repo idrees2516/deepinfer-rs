@@ -1,15 +1,10 @@
-//! Shared numeric kernels: stable softmax, log-sum-exp, dot products,
-//! deterministic top-k and categorical sampling.
+//! Shared numeric kernels: stable softmax, log-sum-exp, dot products, deterministic top-k and categorical sampling.
 //!
-//! Determinism contract: every routine here is a pure function of its
-//! inputs with fully specified tie-breaking, and accumulation order is
-//! fixed (sequential `f32`). This is what allows
-//! `DEEPINFER_BATCH_INVARIANT` style guarantees on the CPU reference.
+//! Determinism contract: every routine here is a pure function of its inputs with fully specified tie-breaking, and accumulation order is fixed (sequential `f32`). This is what allows `DEEPINFER_BATCH_INVARIANT` style guarantees on the CPU reference.
 
 /// Numerically stable in-place softmax over `x`.
 ///
-/// `-inf` entries map to zero probability; an all-`-inf` input maps to an
-/// all-zero vector (never NaN).
+/// `-inf` entries map to zero probability; an all-`-inf` input maps to an all-zero vector (never NaN).
 pub fn softmax_inplace(x: &mut [f32]) {
     let Some(&m) = x.iter().max_by(|a, b| a.total_cmp(b)) else {
         return;
@@ -37,8 +32,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-/// Log-sum-exp of `x` (returns `-inf` for empty input, never NaN for
-/// finite / `-inf` inputs).
+/// Log-sum-exp of `x` (returns `-inf` for empty input, never NaN for finite / `-inf` inputs).
 pub fn logsumexp(x: &[f32]) -> f32 {
     if x.is_empty() {
         return f32::NEG_INFINITY;
@@ -61,8 +55,92 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
-/// Index of the maximum element; ties resolve to the **lowest index**
-/// (deterministic).
+/// Batched transposed matvec: `out[t*rows + r] = Σ_c w[r*cols + c] * x[t*cols + c]` — the prefill form of `s` independent `W @ x_t` matvecs (X `[s, cols]` times `W^T` with `W` row-major `[rows, cols]`).
+///
+/// Every output element accumulates over `c` in the SAME ascending order as the per-token `dot` form, so each element is bit-identical to the sequential per-token loop; the 4x4 register block only widens the independent FMA chains, and batching over tokens reuses each weight row across the whole token block instead of re-streaming it per token.
+///
+/// # Panics (debug only)
+/// `w.len() != rows*cols`, `x.len() != s*cols` or `out.len() != s*rows`.
+pub fn mat_t_batched(w: &[f32], x: &[f32], s: usize, cols: usize, rows: usize, out: &mut [f32]) {
+    debug_assert_eq!(w.len(), rows * cols);
+    debug_assert_eq!(x.len(), s * cols);
+    debug_assert_eq!(out.len(), s * rows);
+    let mut t = 0usize;
+    while t + 4 <= s {
+        let mut r = 0usize;
+        while r + 4 <= rows {
+            let (mut a00, mut a01, mut a02, mut a03) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut a10, mut a11, mut a12, mut a13) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut a20, mut a21, mut a22, mut a23) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut a30, mut a31, mut a32, mut a33) = (0.0f32, 0.0, 0.0, 0.0);
+            for c in 0..cols {
+                let (x0, x1, x2, x3) =
+                    (x[t * cols + c], x[(t + 1) * cols + c], x[(t + 2) * cols + c], x[(t + 3) * cols + c]);
+                let (y0, y1, y2, y3) =
+                    (w[r * cols + c], w[(r + 1) * cols + c], w[(r + 2) * cols + c], w[(r + 3) * cols + c]);
+                a00 += x0 * y0;
+                a01 += x0 * y1;
+                a02 += x0 * y2;
+                a03 += x0 * y3;
+                a10 += x1 * y0;
+                a11 += x1 * y1;
+                a12 += x1 * y2;
+                a13 += x1 * y3;
+                a20 += x2 * y0;
+                a21 += x2 * y1;
+                a22 += x2 * y2;
+                a23 += x2 * y3;
+                a30 += x3 * y0;
+                a31 += x3 * y1;
+                a32 += x3 * y2;
+                a33 += x3 * y3;
+            }
+            let ob = t * rows;
+            out[ob + r] = a00;
+            out[ob + r + 1] = a01;
+            out[ob + r + 2] = a02;
+            out[ob + r + 3] = a03;
+            let ob1 = (t + 1) * rows;
+            out[ob1 + r] = a10;
+            out[ob1 + r + 1] = a11;
+            out[ob1 + r + 2] = a12;
+            out[ob1 + r + 3] = a13;
+            let ob2 = (t + 2) * rows;
+            out[ob2 + r] = a20;
+            out[ob2 + r + 1] = a21;
+            out[ob2 + r + 2] = a22;
+            out[ob2 + r + 3] = a23;
+            let ob3 = (t + 3) * rows;
+            out[ob3 + r] = a30;
+            out[ob3 + r + 1] = a31;
+            out[ob3 + r + 2] = a32;
+            out[ob3 + r + 3] = a33;
+            r += 4;
+        }
+        while r < rows {
+            for tt in 0..4 {
+                let mut acc = 0.0f32;
+                let xr = &x[(t + tt) * cols..(t + tt + 1) * cols];
+                let wr = &w[r * cols..(r + 1) * cols];
+                for c in 0..cols {
+                    acc += xr[c] * wr[c];
+                }
+                out[(t + tt) * rows + r] = acc;
+            }
+            r += 1;
+        }
+        t += 4;
+    }
+    while t < s {
+        let xr = &x[t * cols..(t + 1) * cols];
+        for r in 0..rows {
+            out[t * rows + r] = dot(&w[r * cols..(r + 1) * cols], xr);
+        }
+        t += 1;
+    }
+}
+
+/// Index of the maximum element; ties resolve to the **lowest index** (deterministic).
 pub fn argmax(x: &[f32]) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, &v) in x.iter().enumerate() {
@@ -81,8 +159,7 @@ pub fn argmax(x: &[f32]) -> Option<usize> {
 /// Result of a deterministic top-k selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopK {
-    /// Selected indices, ordered by descending value; ties broken by
-    /// ascending index.
+    /// Selected indices, ordered by descending value; ties broken by ascending index.
     pub indices: Vec<u32>,
     /// Values corresponding to `indices`.
     pub values: Vec<f32>,
@@ -100,17 +177,12 @@ pub fn top_k_desc(x: &[f32], k: usize) -> TopK {
         vb.total_cmp(&va).then(a.cmp(&b))
     });
     idx.truncate(k);
-    TopK {
-        values: idx.iter().map(|&i| x[i as usize]).collect(),
-        indices: idx,
-    }
+    TopK { values: idx.iter().map(|&i| x[i as usize]).collect(), indices: idx }
 }
 
-/// Samples `index` from a (possibly unnormalized) probability vector using
-/// a uniform draw `u ∈ [0, 1)`.
+/// Samples `index` from a (possibly unnormalized) probability vector using a uniform draw `u ∈ [0, 1)`.
 ///
-/// Deterministic: the smallest index whose cumulative mass strictly exceeds
-/// `u * total` is chosen. Zero-mass prefixes are skipped exactly.
+/// Deterministic: the smallest index whose cumulative mass strictly exceeds `u * total` is chosen. Zero-mass prefixes are skipped exactly.
 pub fn sample_categorical(probs: &[f32], u: f32) -> Option<usize> {
     let total: f32 = probs.iter().sum();
     if total.is_nan() || total <= 0.0 || !u.is_finite() || !(0.0..1.0).contains(&u) {

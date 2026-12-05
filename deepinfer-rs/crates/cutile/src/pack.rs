@@ -1,21 +1,12 @@
-//! Host-side byte repacking between DeepInfer's storage layouts and the
-//! layouts cuTile's block-scaled MMA (`mmaf_scaled`) consumes.
+//! Host-side byte repacking between DeepInfer's storage layouts and the layouts cuTile's block-scaled MMA (`mmaf_scaled`) consumes.
 //!
-//! cuTile's `mmaf_scaled` takes E8M0 scale tensors at the hardware
-//! granularity of **one scale byte per 32 elements**. DeepGEMM's DeepSeek
-//! recipe quantizes activations per **1×128** block and weights per
+//! cuTile's `mmaf_scaled` takes E8M0 scale tensors at the hardware granularity of **one scale byte per 32 elements**. DeepGEMM's DeepSeek recipe quantizes activations per **1×128** block and weights per
 //! **128×128** block (on SM100 the UE8M0 bytes are "packed ×4": one byte
-//! covers four consecutive 32-element groups). This module performs exactly
-//! that replication on the host, where weights are repacked once at load
-//! time and activations are repacked by the device quantization kernel
-//! ([`crate::kernels`] `quant_fp8_block128`) which writes each scale byte
-//! into four consecutive 32-lane slots.
+//! covers four consecutive 32-element groups). This module performs exactly that replication on the host, where weights are repacked once at load time and activations are repacked by the device quantization kernel ([`crate::kernels`] `quant_fp8_block128`) which writes each scale byte into four consecutive 32-lane slots.
 //!
-//! All functions here are pure CPU code over byte slices and run in every
-//! build configuration (no CUDA required).
+//! All functions here are pure CPU code over byte slices and run in every build configuration (no CUDA required).
 
-/// Replicates each byte of a `[rows, k/128]` per-128 scale tensor four times
-/// along K, producing the `[rows, k/32]` layout `mmaf_scaled` consumes.
+/// Replicates each byte of a `[rows, k/128]` per-128 scale tensor four times along K, producing the `[rows, k/32]` layout `mmaf_scaled` consumes.
 ///
 /// `k` is the GEMM's K dimension and must be a multiple of 128.
 pub fn replicate_scales_128_to_32(scales: &[u8], rows: usize, k: usize) -> Result<Vec<u8>, String> {
@@ -24,10 +15,7 @@ pub fn replicate_scales_128_to_32(scales: &[u8], rows: usize, k: usize) -> Resul
     }
     let in_cols = k / 128;
     if scales.len() != rows * in_cols {
-        return Err(format!(
-            "scale buffer has {} bytes, expected rows*ceil(K/128) = {rows}*{in_cols}",
-            scales.len()
-        ));
+        return Err(format!("scale buffer has {} bytes, expected rows*ceil(K/128) = {rows}*{in_cols}", scales.len()));
     }
     let out_cols = k / 32;
     let mut out = vec![0u8; rows * out_cols];
@@ -42,18 +30,12 @@ pub fn replicate_scales_128_to_32(scales: &[u8], rows: usize, k: usize) -> Resul
     Ok(out)
 }
 
-/// Replicates a `[n, k/128]` weight-scale tensor to `[n, k/32]` in place of a
-/// fresh allocation — convenience wrapper over
-/// [`replicate_scales_128_to_32`].
+/// Replicates a `[n, k/128]` weight-scale tensor to `[n, k/32]` in place of a fresh allocation — convenience wrapper over [`replicate_scales_128_to_32`].
 pub fn replicate_weight_scales(scales: &[u8], n: usize, k: usize) -> Result<Vec<u8>, String> {
     replicate_scales_128_to_32(scales, n, k)
 }
 
-/// Builds the E8M0 scale byte for one 128-element block from its amax,
-/// matching the CPU reference (`f32_to_e8m0(amax/448, Ceil)` in
-/// `deepinfer-mla`'s cache quantizer and DeepGEMM's `round_sf` Ceil policy):
-/// `scale = 2^ceil(log2(amax / 448))` with exact powers of two *not* rounded
-/// up, and byte `0` (2^-127) for an all-zero block.
+/// Builds the E8M0 scale byte for one 128-element block from its amax, matching the CPU reference (`f32_to_e8m0(amax/448, Ceil)` in `deepinfer-mla`'s cache quantizer and DeepGEMM's `round_sf` Ceil policy): `scale = 2^ceil(log2(amax / 448))` with exact powers of two *not* rounded up, and byte `0` (2^-127) for an all-zero block.
 pub fn fp8_block_scale_byte(amax: f32) -> u8 {
     // NaN / zero / negative amax all map to the minimum scale (2^-127):
     // matching the CPU reference's `!(amax > 0.0)` guard without the

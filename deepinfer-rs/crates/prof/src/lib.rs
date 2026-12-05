@@ -35,13 +35,10 @@
 //!   checks the modeled lane's trace this way).
 //!
 //! ```no_run
-//! deepinfer_prof::init();
-//! for _ in 0..4 {
+//! deepinfer_prof::init(); for _ in 0..4 {
 //!     let _step = deepinfer_prof::step_span(); // ProfilerStep#n
 //!     let _fwd = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "forward");
-//! }
-//! let report = deepinfer_prof::finish();
-//! std::fs::write("trace.json", deepinfer_prof::write_trace_json(&report)).unwrap();
+//! } let report = deepinfer_prof::finish(); std::fs::write("trace.json", deepinfer_prof::write_trace_json(&report)).unwrap();
 //! ```
 
 #![forbid(unsafe_code)]
@@ -78,18 +75,13 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Stops profiling and returns the collected report (empty when the
-/// profiler was never initialized).
+/// Stops profiling and returns the collected report (empty when the profiler was never initialized).
 pub fn finish() -> TraceReport {
     ENABLED.store(false, Ordering::Release);
     match SESSION.get() {
         Some(slot) => match slot.lock() {
             Ok(mut guard) => guard.take().map(Session::finish).unwrap_or_default(),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .take()
-                .map(Session::finish)
-                .unwrap_or_default(),
+            Err(poisoned) => poisoned.into_inner().take().map(Session::finish).unwrap_or_default(),
         },
         None => TraceReport::default(),
     }
@@ -97,8 +89,7 @@ pub fn finish() -> TraceReport {
 
 /// A live span; records on drop. Created by [`span`] — never directly.
 ///
-/// Dropping after [`finish`] is a no-op (the session is gone), which
-/// keeps guard structs usable across a profiling session boundary.
+/// Dropping after [`finish`] is a no-op (the session is gone), which keeps guard structs usable across a profiling session boundary.
 pub struct Span {
     open: Option<OpenSpan>,
 }
@@ -130,9 +121,7 @@ impl Drop for Span {
 
 /// Opens a span of `cat` named `name` — the RAII timing scope.
 ///
-/// When the profiler is disabled this is one atomic load and a zero-sized
-/// guard. Names may be dynamic (per-layer indices etc.); they are
-/// formatted eagerly only when profiling is on.
+/// When the profiler is disabled this is one atomic load and a zero-sized guard. Names may be dynamic (per-layer indices etc.); they are formatted eagerly only when profiling is on.
 #[must_use]
 pub fn span(cat: Category, name: impl Into<String>) -> Span {
     if !enabled() {
@@ -158,9 +147,7 @@ pub fn span(cat: Category, name: impl Into<String>) -> Span {
     }
 }
 
-/// A `ProfilerStep#n` user annotation span — the step marker Proofline's
-/// trace attribution normalizes per-step timings on (`torch.profiler`'s
-/// step naming convention, so the trace needs no special casing).
+/// A `ProfilerStep#n` user annotation span — the step marker Proofline's trace attribution normalizes per-step timings on (`torch.profiler`'s step naming convention, so the trace needs no special casing).
 #[must_use]
 pub fn step_span() -> Span {
     let n = match SESSION.get().map(|s| s.lock()) {
@@ -172,21 +159,14 @@ pub fn step_span() -> Span {
 
 /// Records a complete event directly (no span): the kernel-event path.
 ///
-/// `src: "event"` marks a real measured duration (CUDA/HIP event pair,
-/// resolved by the caller after synchronize); `src: "modeled"` marks the
-/// roofline lane. Passing `None` selects `"event"`.
+/// `src: "event"` marks a real measured duration (CUDA/HIP event pair, resolved by the caller after synchronize); `src: "modeled"` marks the roofline lane. Passing `None` selects `"event"`.
 pub fn record_kernel(name: &str, dur_us: f64, args: &[(&str, &str)]) {
     record_event(Category::Kernel, name, dur_us, args);
 }
 
 /// Records a copy/fill event (`gpu_memcpy` / `gpu_memset`).
 pub fn record_copy(name: &str, dur_us: f64, bytes: f64, direction: &str) {
-    record_event(
-        Category::GpuMemcpy,
-        name,
-        dur_us,
-        &[("bytes", &format!("{bytes:.0}")), ("dir", direction)],
-    );
+    record_event(Category::GpuMemcpy, name, dur_us, &[("bytes", &format!("{bytes:.0}")), ("dir", direction)]);
 }
 
 /// Records a one-shot complete event of any category.
@@ -204,23 +184,15 @@ pub fn record_event(cat: Category, name: &str, dur_us: f64, args: &[(&str, &str)
                 name: name.to_string(),
                 pid,
                 tid,
-                args: args
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                    .collect(),
+                args: args.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
             });
         }
     }
 }
 
-/// Records a complete event with an **explicit** timestamp — the
-/// deterministic modeled lane (a schedule computed by the roofline
-/// ledger, not measured on a wall clock: `ts_us` is the modeled
-/// schedule time, `dur_us` the modeled op duration).
+/// Records a complete event with an **explicit** timestamp — the deterministic modeled lane (a schedule computed by the roofline ledger, not measured on a wall clock: `ts_us` is the modeled schedule time, `dur_us` the modeled op duration).
 ///
-/// Sorting in [`write_trace_json`] still orders by `ts_us`, so a
-/// deterministic schedule produces a byte-identical trace (the CI lane
-/// diffs it).
+/// Sorting in [`write_trace_json`] still orders by `ts_us`, so a deterministic schedule produces a byte-identical trace (the CI lane diffs it).
 pub fn record_event_at(cat: Category, name: &str, ts_us: f64, dur_us: f64, args: &[(&str, &str)]) {
     if !enabled() {
         return;
@@ -235,10 +207,7 @@ pub fn record_event_at(cat: Category, name: &str, ts_us: f64, dur_us: f64, args:
                 name: name.to_string(),
                 pid,
                 tid,
-                args: args
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                    .collect(),
+                args: args.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
             });
         }
     }

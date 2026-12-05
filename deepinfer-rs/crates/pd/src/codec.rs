@@ -1,11 +1,6 @@
 //! Little-endian wire primitives shared by the P/D codecs.
 //!
-//! Every field is length-prefixed and bounds-checked against a caller
-//! supplied cap, so a hostile or corrupted frame can never make the
-//! decoder allocate unbounded memory — the same posture as the HTTP
-//! parser in `deepinfer-server`. All integers travel little-endian
-//! (explicit byte order: the two sides of a link may run on different
-//! hosts one day).
+//! Every field is length-prefixed and bounds-checked against a caller supplied cap, so a hostile or corrupted frame can never make the decoder allocate unbounded memory — the same posture as the HTTP parser in `deepinfer-server`. All integers travel little-endian (explicit byte order: the two sides of a link may run on different hosts one day).
 
 use deepinfer_core::{ensure, Result};
 
@@ -52,24 +47,17 @@ impl<'a> Dec<'a> {
     /// Reads one `u64`.
     pub fn u64(&mut self) -> Result<u64> {
         let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
     /// Reads one `usize` (wire form: `u64`, range-checked).
     pub fn usize(&mut self) -> Result<usize> {
         let v = self.u64()?;
-        ensure!(
-            v <= usize::MAX as u64,
-            OutOfRange,
-            "pd frame usize overflows the platform"
-        );
+        ensure!(v <= usize::MAX as u64, OutOfRange, "pd frame usize overflows the platform");
         Ok(v as usize)
     }
 
-    /// Reads one `f32` (bit pattern; no NaN/inf validation — logits are
-    /// validated by the consumer).
+    /// Reads one `f32` (bit pattern; no NaN/inf validation — logits are validated by the consumer).
     pub fn f32(&mut self) -> Result<f32> {
         let b = self.take(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -78,22 +66,14 @@ impl<'a> Dec<'a> {
     /// Reads a length-prefixed byte vector, capped at `cap` bytes.
     pub fn bytes(&mut self, cap: usize, what: &str) -> Result<Vec<u8>> {
         let n = self.usize()?;
-        ensure!(
-            n <= cap,
-            CapacityExceeded,
-            "pd frame {what} of {n} bytes exceeds the {cap}-byte cap"
-        );
+        ensure!(n <= cap, CapacityExceeded, "pd frame {what} of {n} bytes exceeds the {cap}-byte cap");
         Ok(self.take(n)?.to_vec())
     }
 
     /// Reads a length-prefixed `u32` vector, capped at `cap` elements.
     pub fn u32s(&mut self, cap: usize, what: &str) -> Result<Vec<u32>> {
         let n = self.usize()?;
-        ensure!(
-            n <= cap,
-            CapacityExceeded,
-            "pd frame {what} of {n} elements exceeds the {cap}-element cap"
-        );
+        ensure!(n <= cap, CapacityExceeded, "pd frame {what} of {n} elements exceeds the {cap}-element cap");
         let mut v = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             v.push(self.u32()?);
@@ -104,11 +84,7 @@ impl<'a> Dec<'a> {
     /// Reads a length-prefixed `f32` vector, capped at `cap` elements.
     pub fn f32s(&mut self, cap: usize, what: &str) -> Result<Vec<f32>> {
         let n = self.usize()?;
-        ensure!(
-            n <= cap,
-            CapacityExceeded,
-            "pd frame {what} of {n} elements exceeds the {cap}-element cap"
-        );
+        ensure!(n <= cap, CapacityExceeded, "pd frame {what} of {n} elements exceeds the {cap}-element cap");
         let mut v = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             v.push(self.f32()?);
@@ -116,15 +92,9 @@ impl<'a> Dec<'a> {
         Ok(v)
     }
 
-    /// Fails unless the whole payload was consumed (trailing bytes are
-    /// a protocol violation — they hide length confusion).
+    /// Fails unless the whole payload was consumed (trailing bytes are a protocol violation — they hide length confusion).
     pub fn finish(&self) -> Result<()> {
-        ensure!(
-            self.remaining() == 0,
-            InvalidArgument,
-            "pd frame has {} trailing bytes",
-            self.remaining()
-        );
+        ensure!(self.remaining() == 0, InvalidArgument, "pd frame has {} trailing bytes", self.remaining());
         Ok(())
     }
 }

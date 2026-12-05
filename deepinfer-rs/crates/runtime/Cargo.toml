@@ -18,6 +18,7 @@ deepinfer-dsa = { workspace = true }
 deepinfer-swa = { workspace = true }
 deepinfer-moe = { workspace = true }
 deepinfer-mtp = { workspace = true }
+deepinfer-graph = { workspace = true }
 deepinfer-sampler = { workspace = true }
 deepinfer-gpu = { path = "../gpu" }
 deepinfer-kernels = { path = "../kernels" }

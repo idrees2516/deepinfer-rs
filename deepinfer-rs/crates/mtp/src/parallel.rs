@@ -1,10 +1,6 @@
 //! P-EAGLE-class parallel drafting (A4, arXiv:2602.01469).
 //!
-//! The sequential NEXTN chain ([`crate::NextNetDraft`]'s
-//! [`crate::DraftModel::draft_step`] is inherently one-token-at-a-time) is
-//! the drafter-side bottleneck P-EAGLE removes: a **learnable shared
-//! hidden state** proposes `k` tokens in **one** pass. [`ParallelDraftHead`]
-//! ports the shape on the existing MTP weights:
+//! The sequential NEXTN chain ([`crate::NextNetDraft`]'s [`crate::DraftModel::draft_step`] is inherently one-token-at-a-time) is the drafter-side bottleneck P-EAGLE removes: a **learnable shared hidden state** proposes `k` tokens in **one** pass. [`ParallelDraftHead`] ports the shape on the existing MTP weights:
 //!
 //! * the shared trunk is exactly [`crate::MtpWeights::forward_shared`]
 //!   (`eh_proj` + shared norm + the one shared block — the same shared
@@ -13,13 +9,7 @@
 //!   `[vocab, hidden]` head, the module's own head generalized) read the
 //!   shared state and each produce one future position's logits.
 //!
-//! The honest invariant: parallel drafts are *less conditioned* — every
-//! head sees only the anchor, not the previous drafts — so per-token
-//! acceptance typically drops versus the chain; the win is fewer
-//! sequential drafter passes. Greedy parity holds **per draft source**
-//! (spec(ON) == spec(OFF) for the same drafter), never cross-drafter.
-//! Verification needs no change: `verify_greedy` / `verify_stochastic`
-//! already consume arbitrary draft-row sets.
+//! The honest invariant: parallel drafts are *less conditioned* — every head sees only the anchor, not the previous drafts — so per-token acceptance typically drops versus the chain; the win is fewer sequential drafter passes. Greedy parity holds **per draft source** (spec(ON) == spec(OFF) for the same drafter), never cross-drafter. Verification needs no change: `verify_greedy` / `verify_stochastic` already consume arbitrary draft-row sets.
 
 use deepinfer_core::math::{argmax, softmax_inplace};
 use deepinfer_core::norm::rmsnorm;
@@ -30,30 +20,23 @@ use deepinfer_core::{ensure, Error, Result};
 use crate::config::{MtpConfig, MAX_DRAFT_LEN};
 use crate::weights::{clamped_dims, matvec, MtpWeights, MTP_RMS_EPS};
 
-/// Upper bound on the parallel head count (one head per drafted position;
-/// the engine's draft-length bound is `MAX_DRAFT_LEN`).
+/// Upper bound on the parallel head count (one head per drafted position; the engine's draft-length bound is `MAX_DRAFT_LEN`).
 pub const MAX_PARALLEL_HEADS: usize = MAX_DRAFT_LEN;
 
-/// P-EAGLE-class parallel draft head: one shared trunk (the MTP module
-/// before its head) plus `k` per-position token heads.
+/// P-EAGLE-class parallel draft head: one shared trunk (the MTP module before its head) plus `k` per-position token heads.
 #[derive(Clone)]
 pub struct ParallelDraftHead {
     config: MtpConfig,
-    /// The shared trunk (`eh_proj` / `shared_norm` / `block` are used;
-    /// the trunk's own `head` is bypassed — each position reads its own
-    /// head instead).
+    /// The shared trunk (`eh_proj` / `shared_norm` / `block` are used; the trunk's own `head` is bypassed — each position reads its own head instead).
     pub trunk: MtpWeights,
     /// Shared embedding table `[vocab, hidden]` (row `t` embeds token `t`).
     pub embedding: Vec<f32>,
-    /// Per-position token heads, head `j` drafting position `anchor + 1 +
-    /// j`; each `[vocab, hidden]`.
+    /// Per-position token heads, head `j` drafting position `anchor + 1 + j`; each `[vocab, hidden]`.
     pub heads: Vec<Vec<f32>>,
 }
 
 impl ParallelDraftHead {
-    /// Deterministic random initialization for tests/reference runs.
-    /// The stored [`MtpConfig`] reflects the clamped actual dimensions;
-    /// `k` is clamped into `[1, MAX_PARALLEL_HEADS]`.
+    /// Deterministic random initialization for tests/reference runs. The stored [`MtpConfig`] reflects the clamped actual dimensions; `k` is clamped into `[1, MAX_PARALLEL_HEADS]`.
     pub fn from_config(cfg: &MtpConfig, k: usize, rng: &mut Philox) -> ParallelDraftHead {
         let (hidden, vocab) = clamped_dims(cfg);
         let k = k.clamp(1, MAX_PARALLEL_HEADS);
@@ -63,35 +46,18 @@ impl ParallelDraftHead {
         // -> heads, so identical (seed, stream) pairs always produce
         // bit-identical weights.
         ParallelDraftHead {
-            config: MtpConfig {
-                hidden,
-                vocab,
-                draft_len: cfg.draft_len.clamp(1, MAX_DRAFT_LEN),
-            },
+            config: MtpConfig { hidden, vocab, draft_len: cfg.draft_len.clamp(1, MAX_DRAFT_LEN) },
             embedding: random_matrix(rng, vocab, hidden, 0.02),
-            heads: (0..k)
-                .map(|_| random_matrix(rng, vocab, hidden, 0.02))
-                .collect(),
+            heads: (0..k).map(|_| random_matrix(rng, vocab, hidden, 0.02)).collect(),
             trunk,
         }
     }
 
-    /// Proposes `k` tokens after `(anchor_token, hidden)` in **one**
-    /// forward pass: the shared trunk runs once, then every per-position
-    /// head reads the shared state. Returns exactly `heads.len()` tokens
-    /// (position `anchor + 1 + j` from head `j`), each the greedy argmax
-    /// with its softmax confidence — the same [`crate::DraftToken`]
-    /// shape the chain and block drafters produce.
+    /// Proposes `k` tokens after `(anchor_token, hidden)` in **one** forward pass: the shared trunk runs once, then every per-position head reads the shared state. Returns exactly `heads.len()` tokens (position `anchor + 1 + j` from head `j`), each the greedy argmax with its softmax confidence — the same [`crate::DraftToken`] shape the chain and block drafters produce.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] / [`Error::OutOfRange`] on
-    /// out-of-vocabulary anchors; [`Error::DimensionMismatch`] on shape
-    /// disagreements; [`Error::Numerical`] on non-finite logits.
-    pub fn propose_k(
-        &self,
-        anchor_token: u32,
-        hidden: &[f32],
-    ) -> Result<Vec<crate::draft::DraftToken>> {
+    /// [`Error::InvalidArgument`] / [`Error::OutOfRange`] on out-of-vocabulary anchors; [`Error::DimensionMismatch`] on shape disagreements; [`Error::Numerical`] on non-finite logits.
+    pub fn propose_k(&self, anchor_token: u32, hidden: &[f32]) -> Result<Vec<crate::draft::DraftToken>> {
         let cfg = &self.config;
         ensure!(
             hidden.len() == cfg.hidden,
@@ -116,11 +82,7 @@ impl ParallelDraftHead {
             "propose_k: embedding has {} floats, expected vocab*hidden = {product}",
             self.embedding.len()
         );
-        ensure!(
-            !self.heads.is_empty(),
-            DimensionMismatch,
-            "propose_k: the parallel head has no per-position heads"
-        );
+        ensure!(!self.heads.is_empty(), DimensionMismatch, "propose_k: the parallel head has no per-position heads");
         for (j, head) in self.heads.iter().enumerate() {
             ensure!(
                 head.len() == product,
@@ -145,33 +107,25 @@ impl ParallelDraftHead {
                 Numerical,
                 "propose_k: parallel head produced non-finite logits"
             );
-            let idx = argmax(&logits).ok_or_else(|| {
-                Error::Internal("propose_k: parallel head produced empty logits".into())
-            })?;
+            let idx = argmax(&logits)
+                .ok_or_else(|| Error::Internal("propose_k: parallel head produced empty logits".into()))?;
             let mut probs = logits.clone();
             softmax_inplace(&mut probs);
-            out.push(crate::draft::DraftToken {
-                token: idx as u32,
-                confidence: probs[idx],
-                logits,
-            });
+            out.push(crate::draft::DraftToken { token: idx as u32, confidence: probs[idx], logits });
         }
         Ok(out)
     }
 }
 
 impl crate::draft::DraftModel for ParallelDraftHead {
-    /// The chain-mode fallback: head 0 drafting one position (the
-    /// least-conditioned single-step proposal).
+    /// The chain-mode fallback: head 0 drafting one position (the least-conditioned single-step proposal).
     fn draft_step(&mut self, last_token: u32, hidden: &[f32]) -> Result<crate::draft::DraftToken> {
         let mut all = self.propose_k(last_token, hidden)?;
         ensure!(!all.is_empty(), Internal, "propose_k returned no tokens");
         Ok(all.remove(0))
     }
 
-    /// The real one-pass proposal: `k` tokens from the shared state. `k`
-    /// must not exceed the head count (the heads are the checkpoint's
-    /// position budget).
+    /// The real one-pass proposal: `k` tokens from the shared state. `k` must not exceed the head count (the heads are the checkpoint's position budget).
     fn draft_parallel(
         &mut self,
         anchor_token: u32,
@@ -201,11 +155,7 @@ mod tests {
     use crate::NextNetDraft;
 
     fn cfg() -> MtpConfig {
-        MtpConfig {
-            hidden: 8,
-            vocab: 12,
-            draft_len: 4,
-        }
+        MtpConfig { hidden: 8, vocab: 12, draft_len: 4 }
     }
 
     #[test]
@@ -229,14 +179,8 @@ mod tests {
         // One shared-trunk pass, k distinct heads: at least one head
         // disagrees with another (independent heads, random init).
         assert!(
-            a.iter()
-                .map(|d| d.token)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                > 1
-                || a.iter()
-                    .zip(a.iter().skip(1))
-                    .any(|(x, y)| x.logits != y.logits),
+            a.iter().map(|d| d.token).collect::<std::collections::BTreeSet<_>>().len() > 1
+                || a.iter().zip(a.iter().skip(1)).any(|(x, y)| x.logits != y.logits),
             "per-position heads must differ"
         );
         // Validation.

@@ -1,10 +1,6 @@
 //! # deepinfer-ep
 //!
-//! DeepEP-style expert-parallelism dispatch/combine for **DeepInfer-rs** —
-//! an in-process, single-threaded simulation of DeepSeek's
-//! [DeepEP](https://github.com/deepseek-ai/DeepEP) communication kernels,
-//! mirroring the upstream Python API shapes (normal + low-latency modes,
-//! FP8 payloads, deferred-completion hooks).
+//! DeepEP-style expert-parallelism dispatch/combine for **DeepInfer-rs** — an in-process, single-threaded simulation of DeepSeek's [DeepEP](https://github.com/deepseek-ai/DeepEP) communication kernels, mirroring the upstream Python API shapes (normal + low-latency modes, FP8 payloads, deferred-completion hooks).
 //!
 //! * **Normal dispatch** ([`dispatch`]): every `(token, k)` routing pair of
 //!   a rank's batch is routed to the *owner rank* of its expert
@@ -26,16 +22,9 @@
 //!   sender's original token order (`y[t] = Σ_k w_k · expert_out[t, k]`,
 //!   accumulated in ascending `k`).
 //!
-//! In-process simulation notes (documented deviations from the
-//! multi-process upstream): dispatch/recv are decoupled through explicit
-//! `(payload, handle)` "mailbox" slices instead of NVLink/RDMA buffers, and
-//! [`EpHook`] is always fulfilled at construction — it exists to mirror
-//! DeepEP's `EventOverlap` / `return_recv_hook` structure for future async
-//! transports.
+//! In-process simulation notes (documented deviations from the multi-process upstream): dispatch/recv are decoupled through explicit `(payload, handle)` "mailbox" slices instead of NVLink/RDMA buffers, and [`EpHook`] is always fulfilled at construction — it exists to mirror DeepEP's `EventOverlap` / `return_recv_hook` structure for future async transports.
 //!
-//! Determinism contract: all row orders are total orders, no hash-ordered
-//! iteration participates in any output, and accumulation is sequential
-//! `f32` — identical inputs give bit-identical outputs.
+//! Determinism contract: all row orders are total orders, no hash-ordered iteration participates in any output, and accumulation is sequential `f32` — identical inputs give bit-identical outputs.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -58,15 +47,14 @@ pub use payload::{DispatchPayload, FP8_QUANT_GROUP};
 
 use deepinfer_core::Error;
 
-/// Pads a token count up to `alignment`: `ceil(n / alignment) * alignment`
-/// (checked; overflow is an error, not a panic).
+/// Pads a token count up to `alignment`: `ceil(n / alignment) * alignment` (checked; overflow is an error, not a panic).
 pub(crate) fn align_up(n: usize, alignment: usize) -> deepinfer_core::Result<usize> {
     if alignment <= 1 {
         return Ok(n);
     }
-    n.div_ceil(alignment).checked_mul(alignment).ok_or_else(|| {
-        Error::CapacityExceeded(format!("align_up({n}, {alignment}) overflows usize"))
-    })
+    n.div_ceil(alignment)
+        .checked_mul(alignment)
+        .ok_or_else(|| Error::CapacityExceeded(format!("align_up({n}, {alignment}) overflows usize")))
 }
 
 #[cfg(test)]

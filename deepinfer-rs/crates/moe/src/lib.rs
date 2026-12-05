@@ -1,10 +1,6 @@
 //! # deepinfer-moe
 //!
-//! DeepSeekMoE routing and expert compute for DeepInfer-rs — the CPU
-//! reference port of the Mixture-of-Experts layer described in the
-//! DeepSeek-V3 technical report §2.1.1 (fine-grained expert segmentation +
-//! shared experts + auxiliary-loss-free "noaux-tc" balancing), including the
-//! V3.2-style grouped-expert routing extension.
+//! DeepSeekMoE routing and expert compute for DeepInfer-rs — the CPU reference port of the Mixture-of-Experts layer described in the DeepSeek-V3 technical report §2.1.1 (fine-grained expert segmentation + shared experts + auxiliary-loss-free "noaux-tc" balancing), including the V3.2-style grouped-expert routing extension.
 //!
 //! * **Router** ([`MoeWeights::route`]): `scores = sigmoid(gate · x)`. With
 //!   `use_noaux_tc_bias = true` the `e_score_correction_bias` is added to the
@@ -24,13 +20,9 @@
 //!   experts carry routing weights: `moe_forward` computes
 //!   `y = shared(x) + Σ_k w_k · routed_k(x)`.
 //!
-//! Determinism: selections use a total order (score desc, expert id asc),
-//! weight renormalization accumulates in expert order, the fused matmuls
-//! accumulate sequentially over k, and `moe_forward` accumulates per token in
-//! ascending k — identical inputs give bit-identical outputs.
+//! Determinism: selections use a total order (score desc, expert id asc), weight renormalization accumulates in expert order, the fused matmuls accumulate sequentially over k, and `moe_forward` accumulates per token in ascending k — identical inputs give bit-identical outputs.
 //!
-//! All matmuls use `deepinfer_gemm::f32_gemm_nt` (the workspace's golden
-//! reference NT GEMM).
+//! All matmuls use `deepinfer_gemm::f32_gemm_nt` (the workspace's golden reference NT GEMM).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -47,8 +39,7 @@ use deepinfer_core::{ensure, Error, Result};
 pub struct MoeConfig {
     /// Hidden size (router input and expert output width).
     pub hidden: usize,
-    /// Per-expert FFN intermediate size `I` (gate and up branches each have
-    /// `I` rows in `w_gate_up`).
+    /// Per-expert FFN intermediate size `I` (gate and up branches each have `I` rows in `w_gate_up`).
     pub intermediate: usize,
     /// Number of routed experts (256 for V3-class models).
     pub num_routed: usize,
@@ -56,23 +47,16 @@ pub struct MoeConfig {
     pub num_activated: usize,
     /// Number of shared (always-active) experts (1 for V3-class models).
     pub num_shared: usize,
-    /// Expert group size: `1` disables grouping; `g > 1` partitions experts
-    /// into `num_routed / g` consecutive groups and routes whole groups
-    /// (V3.2-style grouped experts). `num_routed` and `num_activated` must be
-    /// divisible by `g`.
+    /// Expert group size: `1` disables grouping; `g > 1` partitions experts into `num_routed / g` consecutive groups and routes whole groups (V3.2-style grouped experts). `num_routed` and `num_activated` must be divisible by `g`.
     pub group_size: usize,
-    /// V3 "noaux-tc": `gate_bias` affects top-k **selection only**; the
-    /// routing weights use the bias-free sigmoid scores.
+    /// V3 "noaux-tc": `gate_bias` affects top-k **selection only**; the routing weights use the bias-free sigmoid scores.
     pub use_noaux_tc_bias: bool,
 }
 
 impl MoeConfig {
-    /// V4.1-class reference defaults for a given hidden size: 256 routed
-    /// experts, 8 activated, 1 shared expert, noaux-tc bias on, grouping off
-    /// (V3.2 grouped experts are opt-in via `group_size`).
+    /// V4.1-class reference defaults for a given hidden size: 256 routed experts, 8 activated, 1 shared expert, noaux-tc bias on, grouping off (V3.2 grouped experts are opt-in via `group_size`).
     ///
-    /// `intermediate` is set to `hidden / 4` (at least 1) as a compact
-    /// reference default — the real value comes from the checkpoint config.
+    /// `intermediate` is set to `hidden / 4` (at least 1) as a compact reference default — the real value comes from the checkpoint config.
     pub fn v41_default(hidden: usize) -> Self {
         MoeConfig {
             hidden,
@@ -89,8 +73,7 @@ impl MoeConfig {
 /// SwiGLU weights of a single expert (shared or routed).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExpertWeights {
-    /// Fused gate/up projection, row-major `[2 * intermediate, hidden]`:
-    /// rows `[0, I)` are the gate branch, rows `[I, 2I)` the up branch.
+    /// Fused gate/up projection, row-major `[2 * intermediate, hidden]`: rows `[0, I)` are the gate branch, rows `[I, 2I)` the up branch.
     pub w_gate_up: Vec<f32>,
     /// Down projection, row-major `[hidden, intermediate]`.
     pub w_down: Vec<f32>,
@@ -99,65 +82,80 @@ pub struct ExpertWeights {
 /// Routing result for one token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Routing {
-    /// Selected expert ids. Normal mode: selection-score descending, ties to
-    /// the lower expert id. Group mode: selected groups in descending group
-    /// score (ties to the lower group id), experts ascending within each
-    /// selected group.
+    /// Selected expert ids. Normal mode: selection-score descending, ties to the lower expert id. Group mode: selected groups in descending group score (ties to the lower group id), experts ascending within each selected group.
     pub topk_idx: Vec<u32>,
-    /// Routing weights parallel to `topk_idx`: the bias-free sigmoid scores of
-    /// the selected experts, renormalized to sum to one.
+    /// Routing weights parallel to `topk_idx`: the bias-free sigmoid scores of the selected experts, renormalized to sum to one.
     pub topk_weights: Vec<f32>,
 }
 
-/// Full local MoE forward (no expert parallelism):
-/// `y = shared(x) + Σ_k w_k · routed_k(x)` — shared experts contribute
-/// unweighted, routed experts with their renormalized routing weights
-/// (DeepSeek-V3 §2.1.1).
+/// Full local MoE forward (no expert parallelism): `y = shared(x) + Σ_k w_k · routed_k(x)` — shared experts contribute unweighted, routed experts with their renormalized routing weights (DeepSeek-V3 §2.1.1).
 ///
-/// Accumulation order is fixed: shared experts first (ascending expert id),
-/// then the routed contributions of each token in ascending k —
-/// bit-deterministic for identical inputs.
+/// Accumulation order is fixed: shared experts first (ascending expert id), then the routed contributions of each token in ascending k — bit-deterministic for identical inputs.
 pub fn moe_forward(w: &MoeWeights, cfg: &MoeConfig, x: &[f32], tokens: usize) -> Result<Vec<f32>> {
     router::validate_config(cfg)?;
     w.validate_against(cfg)?;
     let h = cfg.hidden;
     let need = tokens.checked_mul(h).ok_or_else(|| {
-        Error::CapacityExceeded(format!(
-            "moe_forward: tokens ({tokens}) * hidden ({h}) overflows usize"
-        ))
+        Error::CapacityExceeded(format!("moe_forward: tokens ({tokens}) * hidden ({h}) overflows usize"))
     })?;
-    ensure!(
-        x.len() == need,
-        DimensionMismatch,
-        "moe_forward: x.len() = {} but tokens*hidden = {need}",
-        x.len()
-    );
-    ensure!(
-        x.iter().all(|v| v.is_finite()),
-        InvalidArgument,
-        "moe_forward: x contains non-finite values"
-    );
+    ensure!(x.len() == need, DimensionMismatch, "moe_forward: x.len() = {} but tokens*hidden = {need}", x.len());
+    ensure!(x.iter().all(|v| v.is_finite()), InvalidArgument, "moe_forward: x contains non-finite values");
     let mut y = w.shared_forward(cfg, x, tokens)?;
     let routings = w.route_batch(cfg, x, tokens)?;
-    for t in 0..tokens {
-        let xt = &x[t * h..(t + 1) * h];
-        for (&e, &wgt) in routings[t]
-            .topk_idx
-            .iter()
-            .zip(routings[t].topk_weights.iter())
-        {
-            let ew = w.routed.get(e as usize).ok_or_else(|| {
+    // Two-phase routed sweep (the grouped-GEMM MoE layout, bit-identical to
+    // the sequential per-(token, k) loop):
+    //
+    // Phase 1 groups the (token, k, weight) triples BY EXPERT and runs one
+    // batched `expert_rows` per expert over its token block — the same
+    // per-element ascending accumulation, with each expert's weights
+    // streamed once per call instead of once per token. Contributions land
+    // in `contrib[t][k]`.
+    // Phase 2 combines per token in the SAME expert-k ascending order the
+    // sequential loop used (`y[t] += w_k * row_k`), threaded over disjoint
+    // token ranges — bit-identical to the sequential form.
+    let n_act = routings.first().map(|r| r.topk_idx.len()).unwrap_or(0);
+    let mut contrib = vec![0.0f32; tokens * n_act * h];
+    {
+        let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); w.routed.len()];
+        for (t, r) in routings.iter().enumerate() {
+            for (k, (&e, &wgt)) in r.topk_idx.iter().zip(r.topk_weights.iter()).enumerate() {
+                by_expert[e as usize].push((t, k, wgt));
+            }
+        }
+        for (e, pairs) in by_expert.iter().enumerate() {
+            if pairs.is_empty() {
+                continue;
+            }
+            let ew = w.routed.get(e).ok_or_else(|| {
                 Error::OutOfRange(format!(
                     "moe_forward: routing selected expert {e} but only {} routed experts exist",
                     w.routed.len()
                 ))
             })?;
-            let row = expert::expert_rows(ew, xt, 1, h, cfg.intermediate)?;
-            for d in 0..h {
-                y[t * h + d] += wgt * row[d];
+            let mut xg = vec![0.0f32; pairs.len() * h];
+            for (li, &(t, _, _)) in pairs.iter().enumerate() {
+                xg[li * h..(li + 1) * h].copy_from_slice(&x[t * h..(t + 1) * h]);
+            }
+            let rows = expert::expert_rows(ew, &xg, pairs.len(), h, cfg.intermediate)?;
+            for (li, &(t, k, _)) in pairs.iter().enumerate() {
+                let dst = &mut contrib[(t * n_act + k) * h..(t * n_act + k + 1) * h];
+                dst.copy_from_slice(&rows[li * h..(li + 1) * h]);
             }
         }
     }
+    deepinfer_core::sync::par_out_rows(&mut y, h, |t0, n, ochunk| {
+        for t in t0..t0 + n {
+            let (topk, wgt) = (&routings[t].topk_idx, &routings[t].topk_weights);
+            let _ = topk;
+            for k in 0..n_act {
+                let wgt = wgt[k];
+                let row = &contrib[(t * n_act + k) * h..(t * n_act + k + 1) * h];
+                for d in 0..h {
+                    ochunk[(t - t0) * h + d] += wgt * row[d];
+                }
+            }
+        }
+    });
     Ok(y)
 }
 
@@ -171,11 +169,7 @@ mod tests {
         let hidden = rng.uniform_usize(1, 9);
         let num_routed = rng.uniform_usize(2, 7);
         let k = rng.uniform_usize(1, num_routed + 1);
-        let group = if num_routed % 2 == 0 && k % 2 == 0 && rng.next_f32() < 0.5 {
-            2
-        } else {
-            1
-        };
+        let group = if num_routed % 2 == 0 && k % 2 == 0 && rng.next_f32() < 0.5 { 2 } else { 1 };
         MoeConfig {
             hidden,
             intermediate: rng.uniform_usize(1, 5),
@@ -217,11 +211,7 @@ mod tests {
             assert_eq!(routings.len(), tokens);
             for t in 0..tokens {
                 assert_eq!(routings[t].topk_idx.len(), cfg.num_activated);
-                for (&e, &wgt) in routings[t]
-                    .topk_idx
-                    .iter()
-                    .zip(routings[t].topk_weights.iter())
-                {
+                for (&e, &wgt) in routings[t].topk_idx.iter().zip(routings[t].topk_weights.iter()) {
                     let row = w.expert_forward(e as usize, &x[t * h..(t + 1) * h], 1)?;
                     for d in 0..h {
                         y_ref[t * h + d] += wgt * row[d];
@@ -271,16 +261,10 @@ mod tests {
         let y = moe_forward(&w, &cfg, &x, tokens).unwrap();
         let r = w.route(&cfg, &x).unwrap();
         assert_eq!(r.topk_idx.len(), 1);
-        let routed = w
-            .expert_forward(r.topk_idx[0] as usize, &x, tokens)
-            .unwrap();
+        let routed = w.expert_forward(r.topk_idx[0] as usize, &x, tokens).unwrap();
         for d in 0..cfg.hidden {
             let expect = shared[d] + r.topk_weights[0] * routed[d];
-            assert!(
-                (y[d] - expect).abs() < 1e-5,
-                "y[{d}] = {} vs {expect}",
-                y[d]
-            );
+            assert!((y[d] - expect).abs() < 1e-5, "y[{d}] = {} vs {expect}", y[d]);
         }
     }
 

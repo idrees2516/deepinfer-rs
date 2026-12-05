@@ -1,9 +1,6 @@
 //! DSpark speculative-decoding rounds for the **batched serve path**.
 //!
-//! The offline `generate` loop drafts with the MTP (NEXTN) head, verifies
-//! the chain against the target and rolls rejected positions back out of
-//! the caches — one sequence at a time. This module lifts the same
-//! algorithm into the continuous-batching engine:
+//! The offline `generate` loop drafts with the MTP (NEXTN) head, verifies the chain against the target and rolls rejected positions back out of the caches — one sequence at a time. This module lifts the same algorithm into the continuous-batching engine:
 //!
 //! * Each decoding step, every spec-eligible request drafts a chain of
 //!   up to `spec_len` tokens with the DSpark confidence scheduler
@@ -25,48 +22,29 @@
 //!   plain-decode requests — on the GPU engine that is one
 //!   `serve_decode` launch for the whole batch.
 //!
-//! Grammar-aware drafting and verification (beyond the offline path,
-//! which disables speculation under a grammar): the draft head's argmax
-//! is masked with the DFA mask at each draft position, the target rows
-//! are masked with the same states, and the DFA state is snapshotted per
-//! position so acceptance advances it and rejection restores it. The
-//! masked-argmax verification rule preserves the plain-path invariant:
+//! Grammar-aware drafting and verification (beyond the offline path, which disables speculation under a grammar): the draft head's argmax is masked with the DFA mask at each draft position, the target rows are masked with the same states, and the DFA state is snapshotted per position so acceptance advances it and rejection restores it. The masked-argmax verification rule preserves the plain-path invariant:
 //! **greedy spec output is token-identical to greedy plain output under
-//! a grammar** (an invalid draft can never equal the masked target
-//! argmax, so it is always corrected).
+//! a grammar** (an invalid draft can never equal the masked target argmax, so it is always corrected).
 //!
-//! Stochastic requests verify with `verify_stochastic` (temperature-only
-//! categorical resampling, no nucleus filtering) — the documented DSpark
-//! verification contract, same as the offline path.
+//! Stochastic requests verify with `verify_stochastic` (temperature-only categorical resampling, no nucleus filtering) — the documented DSpark verification contract, same as the offline path.
 
 use deepinfer_core::mask::TokenMask;
 use deepinfer_core::math::softmax_inplace;
 use deepinfer_grammar::{Grammar, TokenMaskComputer};
 use deepinfer_mtp::DraftToken;
 
-/// The speculative anchor of one request: the last committed token with
-/// the target's next-token logits and residual hidden state at that
-/// position. Established when the prompt finishes prefilling and
-/// refreshed by every round's bonus decode.
+/// The speculative anchor of one request: the last committed token with the target's next-token logits and residual hidden state at that position. Established when the prompt finishes prefilling and refreshed by every round's bonus decode.
 #[derive(Debug, Clone)]
 pub(crate) struct SpecAnchor {
     /// The last committed (emitted) token.
     pub tok: u32,
-    /// Target logits **at** `tok` (predict the token after it) — the
-    /// verification row 0.
+    /// Target logits **at** `tok` (predict the token after it) — the verification row 0.
     pub logits: Vec<f32>,
     /// Residual hidden state at `tok` — the MTP draft input.
     pub hidden: Vec<f32>,
 }
 
-/// Admits one raw draft `d` into the chain under the active grammar /
-/// vocabulary cap — the shared pick walk of the DSpark chain and DFlash
-/// block drafters: grammar-masked argmax with DFA state advance (the
-/// re-picked token is what the next chain draft conditions on), the
-/// cap-masked argmax under byte-mode capping, or the raw pick. Returns
-/// `None` when drafting must stop: dead-end grammar state, empty mask,
-/// or a DFA that cannot advance (that draft stays in the chain so masked
-/// verification rejects it).
+/// Admits one raw draft `d` into the chain under the active grammar / vocabulary cap — the shared pick walk of the DSpark chain and DFlash block drafters: grammar-masked argmax with DFA state advance (the re-picked token is what the next chain draft conditions on), the cap-masked argmax under byte-mode capping, or the raw pick. Returns `None` when drafting must stop: dead-end grammar state, empty mask, or a DFA that cannot advance (that draft stays in the chain so masked verification rejects it).
 pub(crate) fn admit_draft(
     d: DraftToken,
     grammar: Option<(&Grammar, &mut TokenMaskComputer)>,
@@ -89,29 +67,17 @@ pub(crate) fn admit_draft(
                 // Defensive: the mask allowed the token but the DFA
                 // cannot advance — leave the draft in the chain; masked
                 // verification rejects it.
-                drafts.push(DraftToken {
-                    token: tok,
-                    confidence: conf,
-                    logits: d.logits,
-                });
+                drafts.push(DraftToken { token: tok, confidence: conf, logits: d.logits });
                 return None;
             }
         }
-        drafts.push(DraftToken {
-            token: tok,
-            confidence: conf,
-            logits: d.logits,
-        });
+        drafts.push(DraftToken { token: tok, confidence: conf, logits: d.logits });
         Some(tok)
     } else if let Some(cm) = cap {
         // No grammar, but byte-mode capping: the draft pick must stay
         // inside the tokenizer's vocabulary.
         let (tok, conf) = masked_pick(&d.logits, cm)?;
-        drafts.push(DraftToken {
-            token: tok,
-            confidence: conf,
-            logits: d.logits,
-        });
+        drafts.push(DraftToken { token: tok, confidence: conf, logits: d.logits });
         Some(tok)
     } else {
         let tok = d.token;
@@ -120,14 +86,8 @@ pub(crate) fn admit_draft(
     }
 }
 
-/// Grammar mask at `state`, with the EOS-clearing rule the plain sampler
-/// applies (`EOS` is only legal at accepting states).
-pub(crate) fn state_mask(
-    masker: &mut TokenMaskComputer,
-    grammar: &Grammar,
-    state: u32,
-    eos: u32,
-) -> TokenMask {
+/// Grammar mask at `state`, with the EOS-clearing rule the plain sampler applies (`EOS` is only legal at accepting states).
+pub(crate) fn state_mask(masker: &mut TokenMaskComputer, grammar: &Grammar, state: u32, eos: u32) -> TokenMask {
     let mut mk = masker.compute_mask(grammar, state);
     if !grammar.is_accepting(state) {
         mk.clear(eos);
@@ -135,12 +95,7 @@ pub(crate) fn state_mask(
     mk
 }
 
-/// Grammar-masked greedy pick over `logits`: the argmax among allowed
-/// tokens (ties to the lowest id — `iter_ones` ascends), with the
-/// confidence defined as the token's softmax mass over the **full**
-/// distribution — DSpark's "how sure is the draft head" signal, unchanged
-/// by the external grammar constraint. `None` when no token is allowed
-/// (a dead-end state) or every allowed logit is non-finite.
+/// Grammar-masked greedy pick over `logits`: the argmax among allowed tokens (ties to the lowest id — `iter_ones` ascends), with the confidence defined as the token's softmax mass over the **full** distribution — DSpark's "how sure is the draft head" signal, unchanged by the external grammar constraint. `None` when no token is allowed (a dead-end state) or every allowed logit is non-finite.
 pub(crate) fn masked_pick(logits: &[f32], mask: &TokenMask) -> Option<(u32, f32)> {
     let mut best_tok: Option<u32> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -160,10 +115,7 @@ pub(crate) fn masked_pick(logits: &[f32], mask: &TokenMask) -> Option<(u32, f32)
     Some((tok, conf))
 }
 
-/// Applies `mask` to one verification row in place: disallowed logits
-/// become `-inf` (the verifier's `greedy_pick`/sampler treat non-finite
-/// entries as never-winning). Only called for masks with at least one
-/// allowed token.
+/// Applies `mask` to one verification row in place: disallowed logits become `-inf` (the verifier's `greedy_pick`/sampler treat non-finite entries as never-winning). Only called for masks with at least one allowed token.
 pub(crate) fn mask_row(row: &mut [f32], mask: &TokenMask) {
     for (t, v) in row.iter_mut().enumerate() {
         if !mask.test(t as u32) {

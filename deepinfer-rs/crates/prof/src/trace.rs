@@ -1,9 +1,6 @@
-//! Chrome/Catapult trace event emission — the interop format of the
-//! profiling ecosystem.
+//! Chrome/Catapult trace event emission — the interop format of the profiling ecosystem.
 //!
-//! The emitter produces the Catapult "complete event" JSON
-//! (`{"traceEvents": [{"ph": "X", "ts", "dur", "cat", "name", "pid",
-//! "tid", "args"}, ...]}`) that
+//! The emitter produces the Catapult "complete event" JSON (`{"traceEvents": [{"ph": "X", "ts", "dur", "cat", "name", "pid", "tid", "args"}, ...]}`) that
 //!
 //! * `chrome://tracing`, Perfetto and `speedscope` load directly, and
 //! * Proofline's `attribute_from_profiler_trace` consumes offline
@@ -11,8 +8,7 @@
 //!   attribution (host launch/sync bubble, unfused spill, kernel
 //!   microefficiency, canonical floor).
 //!
-//! The category strings are chosen to match `torch.profiler` Chrome
-//! traces so downstream tooling needs no special casing:
+//! The category strings are chosen to match `torch.profiler` Chrome traces so downstream tooling needs no special casing:
 //!
 //! | category | meaning | who emits it |
 //! |---|---|---|
@@ -21,22 +17,17 @@
 //! | `kernel` | one GPU kernel (or kernel group) execution | [`crate::record_kernel`] (live CUDA/`hipEvent` timing or the modeled roofline lane) |
 //! | `gpu_memcpy` / `gpu_memset` | device copies / fills | [`crate::record_kernel`] |
 //!
-//! Timestamps are microseconds since the profiler start (monotonic
-//! `Instant`); events are dumped sorted by `(ts, seq)` so a trace is
-//! byte-stable for a deterministic run (the CI lane diffs it).
+//! Timestamps are microseconds since the profiler start (monotonic `Instant`); events are dumped sorted by `(ts, seq)` so a trace is byte-stable for a deterministic run (the CI lane diffs it).
 
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Trace event category. The strings are the `torch.profiler` Chrome
-/// trace categories, kept as an enum so misspellings cannot silently
-/// break downstream attribution.
+/// Trace event category. The strings are the `torch.profiler` Chrome trace categories, kept as an enum so misspellings cannot silently break downstream attribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     /// Host-side pipeline work (the `cpu_op` bucket).
     CpuOp,
-    /// Step markers and phase annotations (`ProfilerStep#n` is what
-    /// Proofline's trace attribution keys its per-step normalization on).
+    /// Step markers and phase annotations (`ProfilerStep#n` is what Proofline's trace attribution keys its per-step normalization on).
     UserAnnotation,
     /// A GPU kernel (or fused kernel-group) execution.
     Kernel,
@@ -79,8 +70,7 @@ pub struct TraceEvent {
 }
 
 impl TraceEvent {
-    /// Serializes one event as a Catapult JSON object body (no braces
-    /// added here; [`write_trace_json`] composes).
+    /// Serializes one event as a Catapult JSON object body (no braces added here; [`write_trace_json`] composes).
     fn write_json(&self, out: &mut String) {
         out.push_str("{\"ph\":\"X\",\"cat\":\"");
         out.push_str(self.cat.as_str());
@@ -150,15 +140,10 @@ pub struct TraceReport {
     pub wall_us: f64,
 }
 
-/// Serializes a full Catapult trace document (`traceEvents` + the
-/// process/thread-name metadata events and the ns display unit).
+/// Serializes a full Catapult trace document (`traceEvents` + the process/thread-name metadata events and the ns display unit).
 pub fn write_trace_json(report: &TraceReport) -> String {
     let mut events: Vec<&TraceEvent> = report.events.iter().collect();
-    events.sort_by(|a, b| {
-        a.ts_us
-            .partial_cmp(&b.ts_us)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    events.sort_by(|a, b| a.ts_us.partial_cmp(&b.ts_us).unwrap_or(std::cmp::Ordering::Equal));
     let mut out = String::from("{\"displayTimeUnit\":\"ns\",\"traceEvents\":[");
     // ph:"M" metadata: thread names, so viewers show something readable.
     let mut seen_threads: Vec<(u32, u32)> = Vec::new();
@@ -192,17 +177,11 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn open() -> Session {
-        Session {
-            start: Some(Instant::now()),
-            events: Vec::new(),
-            steps: 0,
-        }
+        Session { start: Some(Instant::now()), events: Vec::new(), steps: 0 }
     }
 
     pub(crate) fn now_us(&self) -> f64 {
-        self.start
-            .map(|s| s.elapsed().as_secs_f64() * 1e6)
-            .unwrap_or(0.0)
+        self.start.map(|s| s.elapsed().as_secs_f64() * 1e6).unwrap_or(0.0)
     }
 
     pub(crate) fn push(&mut self, ev: TraceEvent) {
@@ -230,19 +209,14 @@ impl Session {
     pub(crate) fn finish(mut self) -> TraceReport {
         let wall_us = self.now_us();
         self.events.shrink_to_fit();
-        TraceReport {
-            events: self.events,
-            wall_us,
-        }
+        TraceReport { events: self.events, wall_us }
     }
 }
 
-/// A complete-event span under construction (the RAII
-/// [`crate::span`] holds one).
+/// A complete-event span under construction (the RAII [`crate::span`] holds one).
 #[derive(Debug)]
 pub(crate) struct OpenSpan {
-    /// Wall-clock anchor at span open (duration = `start.elapsed()` at
-    /// drop; the session-offset start is recorded separately).
+    /// Wall-clock anchor at span open (duration = `start.elapsed()` at drop; the session-offset start is recorded separately).
     pub start: Instant,
     /// Start offset from profiler start, microseconds.
     pub start_us: f64,
@@ -267,7 +241,5 @@ impl OpenSpan {
     }
 }
 
-/// Mutex-protected session slot; `None` = profiling disabled (the
-/// hot-path cost is then one `Mutex::lock` per span *open* only when
-/// enabled — see [`crate::span`] for the cheap disabled check).
+/// Mutex-protected session slot; `None` = profiling disabled (the hot-path cost is then one `Mutex::lock` per span *open* only when enabled — see [`crate::span`] for the cheap disabled check).
 pub(crate) type SharedSession = Mutex<Option<Session>>;

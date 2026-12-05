@@ -1,9 +1,6 @@
 //! Safetensors checkpoint reading with full validation.
 //!
-//! Format: `u64 LE header-length | JSON header | raw tensor data`.
-//! Every offset, dtype and shape is validated before any byte is handed
-//! out — malformed or hostile checkpoints fail with an error, never a
-//! panic, and never an out-of-bounds access.
+//! Format: `u64 LE header-length | JSON header | raw tensor data`. Every offset, dtype and shape is validated before any byte is handed out — malformed or hostile checkpoints fail with an error, never a panic, and never an out-of-bounds access.
 use crate::ensure;
 
 use crate::dtype::DType;
@@ -41,28 +38,21 @@ const MAX_HEADER_BYTES: usize = 128 * 1024 * 1024;
 impl SafeTensorsFile {
     /// Opens and validates `path`.
     pub fn open(path: &Path) -> Result<SafeTensorsFile> {
-        let bytes = fs::read(path)
-            .map_err(|e| Error::Checkpoint(format!("reading {}: {e}", path.display())))?;
+        let bytes = fs::read(path).map_err(|e| Error::Checkpoint(format!("reading {}: {e}", path.display())))?;
         Self::parse(bytes, path.to_path_buf())
     }
 
     /// Parses an in-memory safetensors buffer (same layout as on disk).
     pub fn parse(bytes: Vec<u8>, path: PathBuf) -> Result<SafeTensorsFile> {
-        ensure!(
-            bytes.len() >= 8,
-            Checkpoint,
-            "{}: file too small for safetensors header",
-            path.display()
-        );
+        ensure!(bytes.len() >= 8, Checkpoint, "{}: file too small for safetensors header", path.display());
         let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
         ensure!(
             header_len <= MAX_HEADER_BYTES,
             CapacityExceeded,
             "safetensors header of {header_len} bytes exceeds limit {MAX_HEADER_BYTES}"
         );
-        let data_start = 8usize
-            .checked_add(header_len)
-            .ok_or_else(|| Error::Checkpoint("header length overflow".into()))?;
+        let data_start =
+            8usize.checked_add(header_len).ok_or_else(|| Error::Checkpoint("header length overflow".into()))?;
         ensure!(
             bytes.len() >= data_start,
             Checkpoint,
@@ -80,12 +70,10 @@ impl SafeTensorsFile {
             if key == "__metadata__" {
                 continue;
             }
-            let dtype_str = val
-                .str_field("dtype")
-                .ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: missing dtype")))?;
-            let dtype = DType::from_safetensors_str(dtype_str).ok_or_else(|| {
-                Error::UnsupportedDType(format!("tensor {key:?}: unknown dtype {dtype_str:?}"))
-            })?;
+            let dtype_str =
+                val.str_field("dtype").ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: missing dtype")))?;
+            let dtype = DType::from_safetensors_str(dtype_str)
+                .ok_or_else(|| Error::UnsupportedDType(format!("tensor {key:?}: unknown dtype {dtype_str:?}")))?;
             let shape = val
                 .get("shape")
                 .and_then(Json::as_arr)
@@ -101,24 +89,14 @@ impl SafeTensorsFile {
             let offsets = val
                 .get("data_offsets")
                 .and_then(Json::as_arr)
-                .ok_or_else(|| {
-                    Error::Checkpoint(format!("tensor {key:?}: missing data_offsets"))
-                })?;
-            ensure!(
-                offsets.len() == 2,
-                Checkpoint,
-                "tensor {key:?}: data_offsets must have 2 entries"
-            );
-            let begin = offsets[0]
-                .as_u64()
-                .ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: bad begin offset")))?;
-            let end = offsets[1]
-                .as_u64()
-                .ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: bad end offset")))?;
+                .ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: missing data_offsets")))?;
+            ensure!(offsets.len() == 2, Checkpoint, "tensor {key:?}: data_offsets must have 2 entries");
             let begin =
-                usize::try_from(begin).map_err(|_| Error::Checkpoint("offset overflow".into()))?;
+                offsets[0].as_u64().ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: bad begin offset")))?;
             let end =
-                usize::try_from(end).map_err(|_| Error::Checkpoint("offset overflow".into()))?;
+                offsets[1].as_u64().ok_or_else(|| Error::Checkpoint(format!("tensor {key:?}: bad end offset")))?;
+            let begin = usize::try_from(begin).map_err(|_| Error::Checkpoint("offset overflow".into()))?;
+            let end = usize::try_from(end).map_err(|_| Error::Checkpoint("offset overflow".into()))?;
             ensure!(end >= begin, Checkpoint, "tensor {key:?}: end < begin");
             let numel: usize = shape.iter().product();
             let expected = numel
@@ -139,37 +117,19 @@ impl SafeTensorsFile {
                 begin,
                 end
             );
-            ensure!(
-                by_name.insert(key.clone(), meta.len()).is_none(),
-                Checkpoint,
-                "duplicate tensor name {key:?}"
-            );
+            ensure!(by_name.insert(key.clone(), meta.len()).is_none(), Checkpoint, "duplicate tensor name {key:?}");
             entries.push((key.clone(), (begin, end)));
-            meta.push(TensorMeta {
-                name: key.clone(),
-                dtype,
-                shape,
-                data_offsets: (begin, end),
-            });
+            meta.push(TensorMeta { name: key.clone(), dtype, shape, data_offsets: (begin, end) });
         }
 
         // Non-overlap check (sorted sweep).
         let mut spans = entries.iter().map(|(_, o)| *o).collect::<Vec<_>>();
         spans.sort_unstable();
         for w in spans.windows(2) {
-            ensure!(
-                w[0].1 <= w[1].0,
-                Checkpoint,
-                "overlapping tensor data ranges detected"
-            );
+            ensure!(w[0].1 <= w[1].0, Checkpoint, "overlapping tensor data ranges detected");
         }
 
-        Ok(SafeTensorsFile {
-            path,
-            data_start,
-            meta,
-            by_name,
-        })
+        Ok(SafeTensorsFile { path, data_start, meta, by_name })
     }
 
     /// Names of all tensors.
@@ -184,23 +144,17 @@ impl SafeTensorsFile {
 
     /// Loads one tensor (data region slice is copied out).
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        let m = self.meta(name).ok_or_else(|| {
-            Error::Checkpoint(format!(
-                "tensor {name:?} not found in {}",
-                self.path.display()
-            ))
-        })?;
-        let file = fs::File::open(&self.path)
-            .map_err(|e| Error::Io(format!("{}: {e}", self.path.display())))?;
+        let m = self
+            .meta(name)
+            .ok_or_else(|| Error::Checkpoint(format!("tensor {name:?} not found in {}", self.path.display())))?;
+        let file = fs::File::open(&self.path).map_err(|e| Error::Io(format!("{}: {e}", self.path.display())))?;
         use std::io::{Read, Seek, SeekFrom};
         let mut file = file;
         let start = self.data_start as u64 + m.data_offsets.0 as u64;
         let len = m.data_offsets.1 - m.data_offsets.0;
-        file.seek(SeekFrom::Start(start))
-            .map_err(|e| Error::Io(format!("seek: {e}")))?;
+        file.seek(SeekFrom::Start(start)).map_err(|e| Error::Io(format!("seek: {e}")))?;
         let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf)
-            .map_err(|e| Error::Io(format!("read {name:?}: {e}")))?;
+        file.read_exact(&mut buf).map_err(|e| Error::Io(format!("read {name:?}: {e}")))?;
         Tensor::from_raw(m.dtype, m.shape.clone(), buf)
     }
 }
@@ -211,8 +165,7 @@ impl SafeTensorsFile {
     fn _unused(&self) {}
 }
 
-/// A directory of sharded safetensors (with or without
-/// `model.safetensors.index.json`).
+/// A directory of sharded safetensors (with or without `model.safetensors.index.json`).
 pub struct CheckpointDir {
     dir: PathBuf,
     files: Vec<SafeTensorsFile>,
@@ -220,15 +173,9 @@ pub struct CheckpointDir {
 }
 
 impl CheckpointDir {
-    /// Opens every `*.safetensors` under `dir` (non-recursive) and builds a
-    /// name → file map. Uses the shard index when present.
+    /// Opens every `*.safetensors` under `dir` (non-recursive) and builds a name → file map. Uses the shard index when present.
     pub fn open(dir: &Path) -> Result<CheckpointDir> {
-        ensure!(
-            dir.is_dir(),
-            Checkpoint,
-            "checkpoint dir {} does not exist",
-            dir.display()
-        );
+        ensure!(dir.is_dir(), Checkpoint, "checkpoint dir {} does not exist", dir.display());
         let mut files = Vec::new();
         let mut index = HashMap::new();
 
@@ -242,12 +189,7 @@ impl CheckpointDir {
             }
         }
         names.sort();
-        ensure!(
-            !names.is_empty(),
-            Checkpoint,
-            "no *.safetensors in {}",
-            dir.display()
-        );
+        ensure!(!names.is_empty(), Checkpoint, "no *.safetensors in {}", dir.display());
 
         for p in names {
             let f = SafeTensorsFile::open(&p)?;
@@ -256,11 +198,7 @@ impl CheckpointDir {
             }
             files.push(f);
         }
-        Ok(CheckpointDir {
-            dir: dir.to_path_buf(),
-            files,
-            index,
-        })
+        Ok(CheckpointDir { dir: dir.to_path_buf(), files, index })
     }
 
     /// Directory that was opened.
@@ -275,12 +213,10 @@ impl CheckpointDir {
 
     /// Loads one tensor by name.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        let fi = *self.index.get(name).ok_or_else(|| {
-            Error::Checkpoint(format!(
-                "tensor {name:?} not found in {}",
-                self.dir.display()
-            ))
-        })?;
+        let fi = *self
+            .index
+            .get(name)
+            .ok_or_else(|| Error::Checkpoint(format!("tensor {name:?} not found in {}", self.dir.display())))?;
         self.files[fi].tensor(name)
     }
 
@@ -296,9 +232,7 @@ mod tests {
 
     fn write_st_file(path: &Path, name: &str) {
         // header: one f32 tensor shape [2,2]
-        let header =
-            format!(r#"{{"{name}":{{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}}}"#)
-                .into_bytes();
+        let header = format!(r#"{{"{name}":{{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}}}"#).into_bytes();
         let mut out = Vec::new();
         out.extend_from_slice(&(header.len() as u64).to_le_bytes());
         out.extend_from_slice(&header);

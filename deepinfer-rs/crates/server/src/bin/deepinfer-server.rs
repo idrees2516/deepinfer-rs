@@ -11,8 +11,7 @@
 //! deepinfer-server --model /path/to/checkpoint --gpu --precision auto
 //!
 //! # configuration file + env overrides:
-//! deepinfer-server --config server.json
-//! DEEPINFER_SERVER_PORT=9000 deepinfer-server --model ...
+//! deepinfer-server --config server.json DEEPINFER_SERVER_PORT=9000 deepinfer-server --model ...
 //! ```
 
 use std::path::PathBuf;
@@ -26,11 +25,7 @@ use deepinfer_server::engine::{CpuTokenEngine, GpuTokenEngine, TokenEngine};
 use deepinfer_server::metrics;
 use deepinfer_server::Server;
 
-/// Builds the vocabulary byte table for a model, padding to the model's
-/// vocabulary when the tokenizer's is smaller (byte-mode serving on a
-/// full checkpoint): ids beyond the tokenizer's alphabet are unreachable
-/// — the engine's sampling cap masks them out — and carry empty bytes
-/// so the structured-output mask stays consistent.
+/// Builds the vocabulary byte table for a model, padding to the model's vocabulary when the tokenizer's is smaller (byte-mode serving on a full checkpoint): ids beyond the tokenizer's alphabet are unreachable — the engine's sampling cap masks them out — and carry empty bytes so the structured-output mask stays consistent.
 fn padded_vocab_bytes(tok: &dyn Tokenizer, eos: u32, model_vocab: usize) -> Vec<Vec<u8>> {
     let mut vb = DeepSeekModel::vocab_bytes_from_tokenizer(tok, eos).unwrap_or_else(|e| {
         eprintln!("error: cannot build the vocabulary byte table: {e}");
@@ -45,12 +40,7 @@ fn padded_vocab_bytes(tok: &dyn Tokenizer, eos: u32, model_vocab: usize) -> Vec<
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let value = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
 
     if flag("--help") || flag("-h") {
         print_help();
@@ -141,8 +131,7 @@ fn main() {
         // The byte tokenizer with the DeepSeek chat pieces: the
         // conversation control tokens are single ids (256-259), so the
         // template costs 4 tokens instead of ~64 bytes of context.
-        let tok: Box<dyn Tokenizer> =
-            Box::new(ByteTokenizer::chat_specials().expect("chat specials"));
+        let tok: Box<dyn Tokenizer> = Box::new(ByteTokenizer::chat_specials().expect("chat specials"));
         let eos = tok.eos_token_id();
         let mut cfg = ModelConfig::v41_tiny();
         cfg.vocab_size = tok.vocab_size();
@@ -154,8 +143,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let vocab_bytes =
-            DeepSeekModel::vocab_bytes_from_tokenizer(tok.as_ref(), eos).expect("vocab bytes");
+        let vocab_bytes = DeepSeekModel::vocab_bytes_from_tokenizer(tok.as_ref(), eos).expect("vocab bytes");
         let mut model = Box::new(model);
         model.set_vocab_bytes(vocab_bytes.clone());
         Loaded::Cpu(model, tok, eos, vocab_bytes)
@@ -190,8 +178,7 @@ fn main() {
         } else {
             match std::fs::read_to_string(dir.join("tokenizer.json")) {
                 Ok(text) => match Json::parse(&text) {
-                    Ok(j) => match deepinfer_core::tokenizer::BpeTokenizer::from_tokenizer_json(&j)
-                    {
+                    Ok(j) => match deepinfer_core::tokenizer::BpeTokenizer::from_tokenizer_json(&j) {
                         Ok(b) => Box::new(b),
                         Err(e) => {
                             eprintln!("warning: tokenizer.json unreadable ({e}); falling back to the byte tokenizer");
@@ -204,9 +191,7 @@ fn main() {
                     }
                 },
                 Err(_) => {
-                    eprintln!(
-                        "warning: no tokenizer.json; using the byte tokenizer with chat specials"
-                    );
+                    eprintln!("warning: no tokenizer.json; using the byte tokenizer with chat specials");
                     Box::new(ByteTokenizer::chat_specials().expect("chat specials"))
                 }
             }
@@ -277,30 +262,18 @@ fn main() {
             deepinfer_server::pd::PdRole::Decode => {
                 // The peer fleet: --pd-peers (comma list, multi-peer
                 // routing) or the single --pd-peer.
-                let fleet = cfg
-                    .pd_peers
-                    .clone()
-                    .or_else(|| cfg.pd_peer.clone())
-                    .unwrap_or_else(|| {
-                        eprintln!("error: --pd-role decode needs --pd-peer <addr> or --pd-peers <a,b,...>");
-                        std::process::exit(2);
-                    });
-                let clients = match deepinfer_server::pd::connect_clients(
-                    &fleet,
-                    &geometry,
-                    cfg.pd_max_inflight,
-                ) {
+                let fleet = cfg.pd_peers.clone().or_else(|| cfg.pd_peer.clone()).unwrap_or_else(|| {
+                    eprintln!("error: --pd-role decode needs --pd-peer <addr> or --pd-peers <a,b,...>");
+                    std::process::exit(2);
+                });
+                let clients = match deepinfer_server::pd::connect_clients(&fleet, &geometry, cfg.pd_max_inflight) {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("error: cannot connect to the prefill peers {fleet}: {e}");
                         std::process::exit(2);
                     }
                 };
-                println!(
-                    "pd: decode role, {} prefill peer(s) [{}]",
-                    clients.len(),
-                    fleet
-                );
+                println!("pd: decode role, {} prefill peer(s) [{}]", clients.len(), fleet);
                 Some(deepinfer_server::engine::PdStartup {
                     clients,
                     service_conns: None,
@@ -356,19 +329,12 @@ fn main() {
     println!(
         "deepinfer-server listening on http://{} (engine: {}, model: {}, ready in {:.1?})",
         server.local_addr(),
-        if server.engine().failed() {
-            "DEGRADED"
-        } else {
-            "up"
-        },
+        if server.engine().failed() { "DEGRADED" } else { "up" },
         server.config().model_name,
         started.elapsed()
     );
     let spec = if server.config().spec_draft_len > 0 {
-        format!(
-            "DSpark speculative decoding: draft {} per step",
-            server.config().spec_draft_len
-        )
+        format!("DSpark speculative decoding: draft {} per step", server.config().spec_draft_len)
     } else {
         "DSpark speculative decoding: off".to_string()
     };

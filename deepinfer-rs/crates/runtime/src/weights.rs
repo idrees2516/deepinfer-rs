@@ -1,5 +1,4 @@
-//! Runtime weight containers and the deterministic random initializer
-//! used by `--tiny` self-tests.
+//! Runtime weight containers and the deterministic random initializer used by `--tiny` self-tests.
 //!
 //! Layouts mirror the sibling crates' contracts exactly:
 //! * [`deepinfer_mla::MlaWeights`] — self-attention projections
@@ -25,9 +24,7 @@ use deepinfer_mtp::{MtpBlockWeights, MtpWeights};
 
 use crate::config::ModelConfig;
 
-/// Hard cap on the total number of f32 values the random initializer will
-/// allocate (DoS guard — `random_init` is a self-test constructor; real
-/// models come from checkpoints).
+/// Hard cap on the total number of f32 values the random initializer will allocate (DoS guard — `random_init` is a self-test constructor; real models come from checkpoints).
 pub const MAX_RANDOM_INIT_FLOATS: u64 = 1 << 26;
 
 /// Weights of one self-decoder layer (MLA + DSA indexer + MoE).
@@ -45,9 +42,7 @@ pub(crate) struct SelfLayerWeights {
     pub(crate) ffn_norm: Vec<f32>,
 }
 
-/// Weights of one cross-decoder layer (cross-attn q/o + MoE). The
-/// cross-attention keys/values come from the self-decoder's KV cache
-/// (YOCO "cache once"), so no KV projections exist here.
+/// Weights of one cross-decoder layer (cross-attn q/o + MoE). The cross-attention keys/values come from the self-decoder's KV cache (YOCO "cache once"), so no KV projections exist here.
 #[derive(Clone)]
 pub(crate) struct CrossLayerWeights {
     /// Cross-attention query projection `[n_heads * head_dim, hidden]`.
@@ -74,34 +69,25 @@ pub(crate) struct ModelWeights {
     pub(crate) self_layers: Vec<SelfLayerWeights>,
     /// Cross-decoder layers, in stack order.
     pub(crate) cross_layers: Vec<CrossLayerWeights>,
-    /// MTP (NEXTN) draft-module weights; `None` when the checkpoint has
-    /// no MTP head (speculative decoding is then disabled).
+    /// MTP (NEXTN) draft-module weights; `None` when the checkpoint has no MTP head (speculative decoding is then disabled).
     pub(crate) mtp: Option<MtpWeights>,
-    /// DFlash block-diffusion drafter (loaded checkpoints only — random
-    /// init does not synthesize one; attached by [`crate::loader`] or
-    /// [`crate::DeepSeekModel::set_block_drafter`]).
+    /// DFlash block-diffusion drafter (loaded checkpoints only — random init does not synthesize one; attached by [`crate::loader`] or [`crate::DeepSeekModel::set_block_drafter`]).
     pub(crate) block_drafter: Option<deepinfer_mtp::BlockDrafter>,
-    /// P-EAGLE-class parallel draft head (A4; optional — attached by
-    /// [`crate::DeepSeekModel::set_parallel_drafter`]; random init does
-    /// not synthesize one).
+    /// P-EAGLE-class parallel draft head (A4; optional — attached by [`crate::DeepSeekModel::set_parallel_drafter`]; random init does not synthesize one).
     pub(crate) parallel_drafter: Option<deepinfer_mtp::ParallelDraftHead>,
-    /// Shared RoPE table (built once from the config; cloned into each
-    /// layer's `MlaWeights`).
+    /// Shared RoPE table (built once from the config; cloned into each layer's `MlaWeights`).
     pub(crate) rope: Rope,
 }
 
-/// Allocates `len` zeroed f32 values without aborting on allocation
-/// failure.
+/// Allocates `len` zeroed f32 values without aborting on allocation failure.
 pub(crate) fn zeros(len: usize) -> Result<Vec<f32>> {
     let mut v = Vec::new();
-    v.try_reserve_exact(len)
-        .map_err(|_| Error::CapacityExceeded(format!("cannot allocate {len} f32 values")))?;
+    v.try_reserve_exact(len).map_err(|_| Error::CapacityExceeded(format!("cannot allocate {len} f32 values")))?;
     v.resize(len, 0.0);
     Ok(v)
 }
 
-/// Row-major matrix–vector product: `out[r] = Σ_j w[r*cols + j] · x[j]`,
-/// sequential f32 accumulation (fixed order ⇒ deterministic).
+/// Row-major matrix–vector product: `out[r] = Σ_j w[r*cols + j] · x[j]`, sequential f32 accumulation (fixed order ⇒ deterministic).
 pub(crate) fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
     ensure!(
         (w.len() as u64) == rows as u64 * cols as u64,
@@ -109,12 +95,7 @@ pub(crate) fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<V
         "matvec: weight buffer has {} floats, expected {rows}x{cols}",
         w.len()
     );
-    ensure!(
-        x.len() == cols,
-        DimensionMismatch,
-        "matvec: input length {} does not match column count {cols}",
-        x.len()
-    );
+    ensure!(x.len() == cols, DimensionMismatch, "matvec: input length {} does not match column count {cols}", x.len());
     let mut out = zeros(rows)?;
     for (r, o) in out.iter_mut().enumerate() {
         *o = dot(&w[r * cols..(r + 1) * cols], x);
@@ -122,45 +103,9 @@ pub(crate) fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<V
     Ok(out)
 }
 
-/// In-place variant of [`matvec`] writing into a caller-owned buffer.
-pub(crate) fn matvec_into(
-    w: &[f32],
-    x: &[f32],
-    rows: usize,
-    cols: usize,
-    out: &mut [f32],
-) -> Result<()> {
-    ensure!(
-        (w.len() as u64) == rows as u64 * cols as u64,
-        DimensionMismatch,
-        "matvec_into: weight buffer has {} floats, expected {rows}x{cols}",
-        w.len()
-    );
-    ensure!(
-        x.len() == cols,
-        DimensionMismatch,
-        "matvec_into: input length {} does not match column count {cols}",
-        x.len()
-    );
-    ensure!(
-        out.len() == rows,
-        DimensionMismatch,
-        "matvec_into: output length {} does not match row count {rows}",
-        out.len()
-    );
-    for (r, o) in out.iter_mut().enumerate() {
-        *o = dot(&w[r * cols..(r + 1) * cols], x);
-    }
-    Ok(())
-}
-
 /// Uniform init helper with the `±0.02/sqrt(fan_in)` bound.
 fn fill_fan(rng: &mut Philox, len: usize, fan_in: usize) -> Result<Vec<f32>> {
-    let b = if fan_in >= 1 {
-        0.02 / (fan_in as f32).sqrt()
-    } else {
-        0.02
-    };
+    let b = if fan_in >= 1 { 0.02 / (fan_in as f32).sqrt() } else { 0.02 };
     let mut v = zeros(len)?;
     rng.fill_uniform(&mut v, -b, b);
     Ok(v)
@@ -173,32 +118,19 @@ fn unit_gain(len: usize) -> Result<Vec<f32>> {
     Ok(v)
 }
 
-/// Builds the shared rope table for a config (interleaved V4.1 style,
-/// no YaRN — callers can replace the per-layer ropes if they need it).
+/// Builds the shared rope table for a config (interleaved V4.1 style, no YaRN — callers can replace the per-layer ropes if they need it).
 pub(crate) fn build_rope(cfg: &ModelConfig) -> Result<Rope> {
-    Rope::new(
-        cfg.rope_dim,
-        RopeStyle::Interleaved,
-        cfg.rope_base,
-        None,
-        cfg.max_position_embeddings,
-    )
+    Rope::new(cfg.rope_dim, RopeStyle::Interleaved, cfg.rope_base, None, cfg.max_position_embeddings)
 }
 
 /// Total number of f32 values a full random init would allocate.
 fn total_floats(cfg: &ModelConfig) -> Result<u64> {
     let mut total: u64 = 0;
     let mut add = |n: u64| -> Result<()> {
-        total = total
-            .checked_add(n)
-            .ok_or_else(|| Error::CapacityExceeded("parameter count overflows u64".into()))?;
+        total = total.checked_add(n).ok_or_else(|| Error::CapacityExceeded("parameter count overflows u64".into()))?;
         Ok(())
     };
-    let (h, hd, vocab) = (
-        cfg.hidden_size as u64,
-        cfg.head_dim as u64,
-        cfg.vocab_size as u64,
-    );
+    let (h, hd, vocab) = (cfg.hidden_size as u64, cfg.head_dim as u64, cfg.vocab_size as u64);
     add(vocab * h)?; // embed
     if !cfg.tie_word_embeddings {
         add(vocab * h)?; // lm_head
@@ -214,10 +146,7 @@ fn total_floats(cfg: &ModelConfig) -> Result<u64> {
         add(cfg.q_lora_rank as u64 * h)?; // q_a
         add(cfg.n_heads as u64 * hd * cfg.q_lora_rank as u64)?; // q_b
         add(hd * h)?; // kv_a
-        add(cfg.o_groups as u64
-            * cfg.o_lora_rank as u64
-            * (cfg.n_heads as u64 / cfg.o_groups as u64)
-            * hd)?; // wv
+        add(cfg.o_groups as u64 * cfg.o_lora_rank as u64 * (cfg.n_heads as u64 / cfg.o_groups as u64) * hd)?; // wv
         add(h * cfg.o_groups as u64 * cfg.o_lora_rank as u64)?; // wo
         add(hd - cfg.rope_dim as u64)?; // kv_norm
         add(2 * h)?; // attn/ffn norms
@@ -238,15 +167,10 @@ fn total_floats(cfg: &ModelConfig) -> Result<u64> {
     Ok(total)
 }
 
-/// Deterministic random initialization: every matrix is filled uniformly
-/// in `±0.02/sqrt(fan_in)` (norm gains start at 1), consuming a single
-/// Philox stream in a fixed, documented order: embedding, per self layer
-/// (norms, MLA, indexer, MoE), per cross layer (norms, q/o, MoE),
-/// final norm, LM head, MTP module.
+/// Deterministic random initialization: every matrix is filled uniformly in `±0.02/sqrt(fan_in)` (norm gains start at 1), consuming a single Philox stream in a fixed, documented order: embedding, per self layer (norms, MLA, indexer, MoE), per cross layer (norms, q/o, MoE), final norm, LM head, MTP module.
 ///
 /// **Self-test only** — production weights come from
-/// [`crate::DeepSeekModel::load_checkpoint`]. The total parameter count
-/// is checked against [`MAX_RANDOM_INIT_FLOATS`] before any allocation.
+/// [`crate::DeepSeekModel::load_checkpoint`]. The total parameter count is checked against [`MAX_RANDOM_INIT_FLOATS`] before any allocation.
 pub(crate) fn random_init(cfg: &ModelConfig, seed: u64) -> Result<ModelWeights> {
     let total = total_floats(cfg)?;
     ensure!(
@@ -268,34 +192,20 @@ pub(crate) fn random_init(cfg: &ModelConfig, seed: u64) -> Result<ModelWeights> 
         let indexer = random_indexer(&mut rng, cfg)?;
         let mla = MlaWeights {
             q_a_proj: fill_fan(&mut rng, cfg.q_lora_rank * h, h)?,
-            q_b_proj: fill_fan(
-                &mut rng,
-                cfg.n_heads * hd * cfg.q_lora_rank,
-                cfg.q_lora_rank,
-            )?,
+            q_b_proj: fill_fan(&mut rng, cfg.n_heads * hd * cfg.q_lora_rank, cfg.q_lora_rank)?,
             kv_a_proj: fill_fan(&mut rng, hd * h, h)?,
             wv_proj: fill_fan(
                 &mut rng,
                 cfg.o_groups * cfg.o_lora_rank * (cfg.n_heads / cfg.o_groups) * hd,
                 (cfg.n_heads / cfg.o_groups) * hd,
             )?,
-            wo_proj: fill_fan(
-                &mut rng,
-                h * cfg.o_groups * cfg.o_lora_rank,
-                cfg.o_groups * cfg.o_lora_rank,
-            )?,
+            wo_proj: fill_fan(&mut rng, h * cfg.o_groups * cfg.o_lora_rank, cfg.o_groups * cfg.o_lora_rank)?,
             q_norm: None,
             kv_norm: unit_gain(latent)?,
             attn_sink: None,
             rope: rope.clone(),
         };
-        self_layers.push(SelfLayerWeights {
-            mla,
-            indexer,
-            moe,
-            attn_norm: unit_gain(h)?,
-            ffn_norm: unit_gain(h)?,
-        });
+        self_layers.push(SelfLayerWeights { mla, indexer, moe, attn_norm: unit_gain(h)?, ffn_norm: unit_gain(h)? });
     }
     let mut cross_layers = Vec::with_capacity(cfg.n_cross_layers);
     for _ in 0..cfg.n_cross_layers {
@@ -308,11 +218,7 @@ pub(crate) fn random_init(cfg: &ModelConfig, seed: u64) -> Result<ModelWeights> 
         });
     }
     let final_norm = unit_gain(h)?;
-    let lm_head = if cfg.tie_word_embeddings {
-        embed.clone()
-    } else {
-        fill_fan(&mut rng, cfg.vocab_size * h, h)?
-    };
+    let lm_head = if cfg.tie_word_embeddings { embed.clone() } else { fill_fan(&mut rng, cfg.vocab_size * h, h)? };
     // MTP module (random-init models always carry one so the self-test
     // exercises the speculative path).
     let mtp = MtpWeights {
@@ -398,10 +304,7 @@ mod tests {
         assert_eq!(a.embed, b.embed);
         assert_eq!(a.lm_head, b.lm_head);
         assert_eq!(a.final_norm, b.final_norm);
-        assert_eq!(
-            a.self_layers[1].mla.kv_a_proj,
-            b.self_layers[1].mla.kv_a_proj
-        );
+        assert_eq!(a.self_layers[1].mla.kv_a_proj, b.self_layers[1].mla.kv_a_proj);
         assert_eq!(a.cross_layers[0].q_proj, b.cross_layers[0].q_proj);
         assert_eq!(a.self_layers[0].moe.gate, b.self_layers[0].moe.gate);
         assert!(a.mtp.is_some());
@@ -417,10 +320,7 @@ mod tests {
         assert_eq!(sl.mla.q_b_proj.len(), cfg.n_heads * hd * cfg.q_lora_rank);
         assert_eq!(sl.mla.kv_a_proj.len(), hd * h);
         assert_eq!(sl.mla.kv_norm.len(), hd - cfg.rope_dim);
-        assert_eq!(
-            sl.indexer.wq.len(),
-            cfg.dsa.num_heads * cfg.dsa.head_dim * h
-        );
+        assert_eq!(sl.indexer.wq.len(), cfg.dsa.num_heads * cfg.dsa.head_dim * h);
         assert_eq!(sl.moe.gate.len(), cfg.moe.num_routed * h);
         assert_eq!(sl.moe.routed.len(), cfg.moe.num_routed);
         assert_eq!(sl.moe.shared.len(), cfg.moe.num_shared);
@@ -463,10 +363,7 @@ mod tests {
         // mode per (virtual) self layer so validation still passes.
         cfg.layer_plan.modes = vec![deepinfer_dsa::LayerMode::Dsa { topk: 8 }; cfg.n_self_layers];
         cfg.validate().unwrap();
-        assert!(matches!(
-            random_init(&cfg, 1),
-            Err(Error::CapacityExceeded(_))
-        ));
+        assert!(matches!(random_init(&cfg, 1), Err(Error::CapacityExceeded(_))));
     }
 
     #[test]
@@ -476,9 +373,5 @@ mod tests {
         let out = matvec(&w, &x, 3, 2).unwrap();
         assert_eq!(out, vec![1.0 * 0.5 + -2.0, 3.0 * 0.5 - 4.0, 2.5 - 6.0]);
         assert!(matvec(&w, &x, 2, 2).is_err());
-        let mut buf = vec![0.0f32; 3];
-        matvec_into(&w, &x, 3, 2, &mut buf).unwrap();
-        assert_eq!(buf, out);
-        assert!(matvec_into(&w, &x, 3, 3, &mut buf).is_err());
     }
 }

@@ -1,31 +1,21 @@
 //! The DSA "cascade conv" branch: spatial (locality-based) scoring.
 //!
-//! DeepSeek Sparse Attention (arXiv:2509.07152, "Lightning Indexer")
-//! complements the semantic thunder branch with a cascade of CAUSAL
-//! depthwise convolutions over the key sequence, capturing local n-gram
-//! patterns that pure content matching misses.
+//! DeepSeek Sparse Attention (arXiv:2509.07152, "Lightning Indexer") complements the semantic thunder branch with a cascade of CAUSAL depthwise convolutions over the key sequence, capturing local n-gram patterns that pure content matching misses.
 //!
-//! For each cascade kernel `kw` of size `ks` the feature accumulator is
-//! the causal, zero-padded moving sum
+//! For each cascade kernel `kw` of size `ks` the feature accumulator is the causal, zero-padded moving sum
 //!
 //! ```text
 //! convfeat_j[d] += sum_{t=0..ks-1} kw[t] * k_{j-t}[d]
 //! ```
 //!
-//! The indexer key is one vector per token, so each cascade is depthwise
-//! with a SINGLE channel: the taps are scalars shared across dims. The
-//! cascade outputs are summed elementwise. The accumulated features are
-//! then normalized with a gated RMSNorm
+//! The indexer key is one vector per token, so each cascade is depthwise with a SINGLE channel: the taps are scalars shared across dims. The cascade outputs are summed elementwise. The accumulated features are then normalized with a gated RMSNorm
 //!
 //! ```text
 //! convfeat_j = convfeat_j * sigmoid(norm_gain . convfeat_j)
 //!              / sqrt(mean(convfeat_j^2) + 1e-6)
 //! ```
 //!
-//! (modeling choice: `norm_gain` is a per-dim learnable vector — upstream's
-//! dedicated `conv_norm_gain`; in the end-to-end path it is derived from the
-//! key projection, see [`crate::weights`]) and scored as
-//! `score(i, j) = q_i . convfeat_j`.
+//! (modeling choice: `norm_gain` is a per-dim learnable vector — upstream's dedicated `conv_norm_gain`; in the end-to-end path it is derived from the key projection, see [`crate::weights`]) and scored as `score(i, j) = q_i . convfeat_j`.
 
 use deepinfer_core::math::dot;
 use deepinfer_core::norm::rms_mean_square;
@@ -46,8 +36,7 @@ use crate::{checked_dim, ensure_finite, sigmoid, NORM_EPS};
 ///   where `p_i = s_kv - s_q + i` is query `i`'s absolute position (the
 ///   queries are the SUFFIX of the KV sequence; `j == p_i` is kept).
 ///
-/// Determinism: features accumulate cascade-major, then tap, then dim; all
-/// reductions are sequential f32.
+/// Determinism: features accumulate cascade-major, then tap, then dim; all reductions are sequential f32.
 pub fn conv_scores(
     q: &[f32],
     k: &[f32],
@@ -58,11 +47,7 @@ pub fn conv_scores(
     norm_gain: &[f32],
     causal: bool,
 ) -> Result<Vec<f32>> {
-    ensure!(
-        hidden >= 1,
-        InvalidArgument,
-        "hidden (feature dim) must be >= 1 (got {hidden})"
-    );
+    ensure!(hidden >= 1, InvalidArgument, "hidden (feature dim) must be >= 1 (got {hidden})");
     ensure!(
         norm_gain.len() == hidden,
         DimensionMismatch,
@@ -73,19 +58,9 @@ pub fn conv_scores(
         ensure!(!kw.is_empty(), InvalidArgument, "conv kernel {c} is empty");
     }
     let q_len = checked_dim(s_q, hidden, "q length")?;
-    ensure!(
-        q.len() == q_len,
-        DimensionMismatch,
-        "q has {} elements, expected s_q*hidden = {q_len}",
-        q.len()
-    );
+    ensure!(q.len() == q_len, DimensionMismatch, "q has {} elements, expected s_q*hidden = {q_len}", q.len());
     let k_len = checked_dim(s_kv, hidden, "k length")?;
-    ensure!(
-        k.len() == k_len,
-        DimensionMismatch,
-        "k has {} elements, expected s_kv*hidden = {k_len}",
-        k.len()
-    );
+    ensure!(k.len() == k_len, DimensionMismatch, "k has {} elements, expected s_kv*hidden = {k_len}", k.len());
     ensure_finite(q, "q")?;
     ensure_finite(k, "k")?;
     ensure_finite(norm_gain, "norm_gain")?;
@@ -138,9 +113,7 @@ pub fn conv_scores(
     Ok(out)
 }
 
-/// The conv scoring loop over PREPARED feature rows (`cfeat`: the
-/// gated-RMSNorm-ed conv features, `[s_kv, hidden]`). Every cell
-/// accumulates `d`-ascending — bit-identical to the per-call loop.
+/// The conv scoring loop over PREPARED feature rows (`cfeat`: the gated-RMSNorm-ed conv features, `[s_kv, hidden]`). Every cell accumulates `d`-ascending — bit-identical to the per-call loop.
 pub(crate) fn conv_scoring_core(
     q: &[f32],
     cfeat: &[f32],
@@ -197,8 +170,7 @@ mod tests {
     use deepinfer_core::prop::{prop, random_vec};
     use deepinfer_core::rng::Philox;
 
-    /// Naive transcription of the conv branch (independent ordering of the
-    /// same math; used for exact comparison).
+    /// Naive transcription of the conv branch (independent ordering of the same math; used for exact comparison).
     fn naive_conv(
         q: &[f32],
         k: &[f32],
@@ -284,11 +256,7 @@ mod tests {
         assert!((out[5] - s12).abs() < 1e-4, "s(1,1) {}", out[5]);
         assert!((out[6] - s12).abs() < 1e-4, "s(1,2) {}", out[6]);
         // s(1,3) = dot([0,1], out_3) = -(g3 * inv3) with g3 = sigma(5).
-        assert!(
-            (out[7] + 0.993_307_2 * (1.0f32 / (13.0f32 + 1e-6).sqrt())).abs() < 1e-4,
-            "s(1,3) {}",
-            out[7]
-        );
+        assert!((out[7] + 0.993_307_2 * (1.0f32 / (13.0f32 + 1e-6).sqrt())).abs() < 1e-4, "s(1,3) {}", out[7]);
 
         // Naive comparison must be bit-identical.
         let want = naive_conv(&q, &k, 2, 4, 2, &kernels, &gain, false);
@@ -306,17 +274,9 @@ mod tests {
         let k = [2.0f32, 5.0, 7.0, 11.0];
         let out = conv_scores(&q, &k, 1, 2, 2, &kernels, &gain, false).unwrap();
         // feat_0 = [2, 5] -> score(0,0) = 2 * 0.5 / sqrt(14.5 + eps)
-        assert!(
-            (out[0] - 1.0f32 / (14.5f32 + 1e-6).sqrt()).abs() < 1e-4,
-            "s(0,0) {}",
-            out[0]
-        );
+        assert!((out[0] - 1.0f32 / (14.5f32 + 1e-6).sqrt()).abs() < 1e-4, "s(0,0) {}", out[0]);
         // feat_1 = [7 + 2*2, 11 + 2*5] = [11, 21] -> score(0,1) = 11 * 0.5 / sqrt(281 + eps)
-        assert!(
-            (out[1] - 5.5f32 / (281.0f32 + 1e-6).sqrt()).abs() < 1e-4,
-            "s(0,1) {}",
-            out[1]
-        );
+        assert!((out[1] - 5.5f32 / (281.0f32 + 1e-6).sqrt()).abs() < 1e-4, "s(0,1) {}", out[1]);
         // Zero-padding causality: perturbing every token after the first
         // must not change score(*, 0) at all.
         let mut k2 = k;

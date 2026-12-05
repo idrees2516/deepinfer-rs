@@ -8,8 +8,7 @@ use crate::Kernels;
 
 pub(crate) const MERGE_CHUNK: usize = 2048; // bitonic entries per merge CTA
 
-/// DSA kernel entry points defined in `kernels/dsa.cu` (used by the
-/// source-name sanity test).
+/// DSA kernel entry points defined in `kernels/dsa.cu` (used by the source-name sanity test).
 #[cfg(test)]
 pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_indexer_rmsnorm_per_head_kernel",
@@ -64,20 +63,12 @@ impl Kernels {
             rows * nh,
             256,
             0,
-            KernelArgs::new()
-                .ptr(x)
-                .i32(rows as i32)
-                .i32(nh as i32)
-                .i32(hd as i32),
+            KernelArgs::new().ptr(x).i32(rows as i32).i32(nh as i32).i32(hd as i32),
             stream,
         )
     }
 
-    /// Lightning quantization of `x_f32` (`[rows, dim]`, already per-head
-    /// normed) into `q_u8` + `sf_u8`, using `amax_bits` (`[nblocks]` u32) as
-    /// scratch. Only COMPLETE `quant_block` chunks are quantized (the CPU
-    /// contract); trailing rows stay f32 and are consumed by
-    /// [`Kernels::thunder_logits`].
+    /// Lightning quantization of `x_f32` (`[rows, dim]`, already per-head normed) into `q_u8` + `sf_u8`, using `amax_bits` (`[nblocks]` u32) as scratch. Only COMPLETE `quant_block` chunks are quantized (the CPU contract); trailing rows stay f32 and are consumed by [`Kernels::thunder_logits`].
     pub fn lightning_quant(
         &self,
         x_f32: &Buffer,
@@ -104,11 +95,7 @@ impl Kernels {
         let f = self.f("di_lightning_amax_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (nblocks as u32, chunks as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (nblocks as u32, chunks as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(x_f32)
                 .ptr(amax_bits)
@@ -124,10 +111,7 @@ impl Kernels {
             nblocks,
             256,
             0,
-            KernelArgs::new()
-                .ptr(amax_bits)
-                .ptr(sf_u8)
-                .i32(nblocks as i32),
+            KernelArgs::new().ptr(amax_bits).ptr(sf_u8).i32(nblocks as i32),
             stream,
         )?;
         // 4) quantize the complete blocks
@@ -173,11 +157,7 @@ impl Kernels {
         let f = self.f("di_thunder_logits_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (ceil_div(s_kv, 256) as u32, s_q as u32, 1),
-                block: (256, 1, 1),
-                shared: (dim * 4) as u32,
-            },
+            Launch { grid: (ceil_div(s_kv, 256) as u32, s_q as u32, 1), block: (256, 1, 1), shared: (dim * 4) as u32 },
             &KernelArgs::new()
                 .ptr(q_f32)
                 .ptr(q_u8)
@@ -202,8 +182,7 @@ impl Kernels {
     // DSA: conv branch + gate
     // ------------------------------------------------------------------
 
-    /// Cascade causal depthwise conv features for rows `[j0, j1)`.
-    /// `kw`: flattened taps; `kw_off`: `[num_kernels + 1]` i32 offsets.
+    /// Cascade causal depthwise conv features for rows `[j0, j1)`. `kw`: flattened taps; `kw_off`: `[num_kernels + 1]` i32 offsets.
     pub fn conv_feat(
         &self,
         k: &Buffer,
@@ -251,11 +230,7 @@ impl Kernels {
             rows,
             256,
             0,
-            KernelArgs::new()
-                .ptr(feat)
-                .ptr(gain)
-                .i32(rows as i32)
-                .i32(hidden as i32),
+            KernelArgs::new().ptr(feat).ptr(gain).i32(rows as i32).i32(hidden as i32),
             stream,
         )
     }
@@ -274,41 +249,20 @@ impl Kernels {
         let f = self.f("di_dot_scores_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (ceil_div(s_kv, 256) as u32, s_q as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
-            &KernelArgs::new()
-                .ptr(q)
-                .ptr(feat)
-                .ptr(out)
-                .i32(s_q as i32)
-                .i32(s_kv as i32)
-                .i32(hidden as i32),
+            Launch { grid: (ceil_div(s_kv, 256) as u32, s_q as u32, 1), block: (256, 1, 1), shared: 0 },
+            &KernelArgs::new().ptr(q).ptr(feat).ptr(out).i32(s_q as i32).i32(s_kv as i32).i32(hidden as i32),
             stream,
         )
     }
 
     /// Column mean of `q` (`[s_q, hidden]`) — i-ascending accumulation.
-    pub fn qmean(
-        &self,
-        q: &Buffer,
-        mean: &Buffer,
-        s_q: usize,
-        hidden: usize,
-        stream: &Stream,
-    ) -> Result<()> {
+    pub fn qmean(&self, q: &Buffer, mean: &Buffer, s_q: usize, hidden: usize, stream: &Stream) -> Result<()> {
         self.launch1d(
             "di_qmean_kernel",
             hidden,
             256,
             0,
-            KernelArgs::new()
-                .ptr(q)
-                .ptr(mean)
-                .i32(s_q as i32)
-                .i32(hidden as i32),
+            KernelArgs::new().ptr(q).ptr(mean).i32(s_q as i32).i32(hidden as i32),
             stream,
         )
     }
@@ -330,14 +284,7 @@ impl Kernels {
             s_q,
             256,
             0,
-            KernelArgs::new()
-                .ptr(q)
-                .ptr(mean)
-                .ptr(gate_proj)
-                .ptr(gt)
-                .ptr(gc)
-                .i32(s_q as i32)
-                .i32(hidden as i32),
+            KernelArgs::new().ptr(q).ptr(mean).ptr(gate_proj).ptr(gt).ptr(gc).i32(s_q as i32).i32(hidden as i32),
             stream,
         )
     }
@@ -358,20 +305,12 @@ impl Kernels {
             s_q * cols,
             256,
             0,
-            KernelArgs::new()
-                .ptr(gt)
-                .ptr(gc)
-                .ptr(conv)
-                .ptr(thunder)
-                .i32(s_q as i32)
-                .i32(cols as i32),
+            KernelArgs::new().ptr(gt).ptr(gc).ptr(conv).ptr(thunder).i32(s_q as i32).i32(cols as i32),
             stream,
         )
     }
 
-    /// Causal + extrapolation-window clip (baked sizes — the prefill path;
-    /// `window == 0` disables the window restriction and this equals
-    /// [`Kernels::causal_clip`]).
+    /// Causal + extrapolation-window clip (baked sizes — the prefill path; `window == 0` disables the window restriction and this equals [`Kernels::causal_clip`]).
     pub fn causal_window_clip(
         &self,
         scores: &Buffer,
@@ -385,32 +324,19 @@ impl Kernels {
             s_q * s_kv,
             256,
             0,
-            KernelArgs::new()
-                .ptr(scores)
-                .i32(s_q as i32)
-                .i32(s_kv as i32)
-                .i32(window as i32),
+            KernelArgs::new().ptr(scores).i32(s_q as i32).i32(s_kv as i32).i32(window as i32),
             stream,
         )
     }
 
     /// Causal clip: `scores[i][j] = -inf` for `j > i`.
-    pub fn causal_clip(
-        &self,
-        scores: &Buffer,
-        s_q: usize,
-        s_kv: usize,
-        stream: &Stream,
-    ) -> Result<()> {
+    pub fn causal_clip(&self, scores: &Buffer, s_q: usize, s_kv: usize, stream: &Stream) -> Result<()> {
         self.launch1d(
             "di_causal_clip_kernel",
             s_q * s_kv,
             256,
             0,
-            KernelArgs::new()
-                .ptr(scores)
-                .i32(s_q as i32)
-                .i32(s_kv as i32),
+            KernelArgs::new().ptr(scores).i32(s_q as i32).i32(s_kv as i32),
             stream,
         )
     }
@@ -419,9 +345,7 @@ impl Kernels {
     // DSA: top-K selection (block preselect + merge tree + scatter)
     // ------------------------------------------------------------------
 
-    /// Full selection: `scores` `[s_q, s_kv]` -> `out` `[s_q, k_out]` i32
-    /// positions ascending, -1 padded. `cands_a`/`cands_b`: scratch
-    /// `[s_q, cap]` u64 key buffers with `cap >= num_blocks * per`.
+    /// Full selection: `scores` `[s_q, s_kv]` -> `out` `[s_q, k_out]` i32 positions ascending, -1 padded. `cands_a`/`cands_b`: scratch `[s_q, cap]` u64 key buffers with `cap >= num_blocks * per`.
     #[allow(clippy::too_many_arguments)]
     pub fn select_top_k(
         &self,
@@ -438,17 +362,9 @@ impl Kernels {
         stream: &Stream,
     ) -> Result<()> {
         ensure!(s_q > 0, InvalidArgument, "select needs s_q > 0");
-        ensure!(
-            block <= 1024,
-            InvalidArgument,
-            "preselect block must be <= 1024"
-        );
+        ensure!(block <= 1024, InvalidArgument, "preselect block must be <= 1024");
         let num_blocks = ceil_div(s_kv, block);
-        ensure!(
-            cands_cap >= num_blocks * per,
-            InvalidArgument,
-            "cands scratch too small"
-        );
+        ensure!(cands_cap >= num_blocks * per, InvalidArgument, "cands scratch too small");
         // 1) zero the candidate buffer (padding keys must be 0)
         self.fill_zero(cands_a, s_q * cands_cap * 8, stream)?;
         // 2) per-block preselect
@@ -483,12 +399,7 @@ impl Kernels {
                     block: (1024, 1, 1),
                     shared: (MERGE_CHUNK * 8) as u32,
                 },
-                &KernelArgs::new()
-                    .ptr(cur)
-                    .ptr(nxt)
-                    .i32(n as i32)
-                    .i32(keep as i32)
-                    .i32(MERGE_CHUNK as i32),
+                &KernelArgs::new().ptr(cur).ptr(nxt).i32(n as i32).i32(keep as i32).i32(MERGE_CHUNK as i32),
                 stream,
             )?;
             std::mem::swap(&mut cur, &mut nxt);
@@ -499,17 +410,8 @@ impl Kernels {
             let f = self.f("di_topk_merge_kernel")?;
             f.launch(
                 self.device(),
-                Launch {
-                    grid: (1, s_q as u32, 1),
-                    block: (1024, 1, 1),
-                    shared: (MERGE_CHUNK * 8) as u32,
-                },
-                &KernelArgs::new()
-                    .ptr(cur)
-                    .ptr(nxt)
-                    .i32(n as i32)
-                    .i32(k as i32)
-                    .i32(MERGE_CHUNK as i32),
+                Launch { grid: (1, s_q as u32, 1), block: (1024, 1, 1), shared: (MERGE_CHUNK * 8) as u32 },
+                &KernelArgs::new().ptr(cur).ptr(nxt).i32(n as i32).i32(k as i32).i32(MERGE_CHUNK as i32),
                 stream,
             )?;
         }
@@ -518,16 +420,8 @@ impl Kernels {
         let f = self.f("di_topk_scatter_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (1, s_q as u32, 1),
-                block: (256, 1, 1),
-                shared: (k_pow2 * 4) as u32,
-            },
-            &KernelArgs::new()
-                .ptr(nxt)
-                .ptr(out)
-                .i32(k as i32)
-                .i32(k as i32),
+            Launch { grid: (1, s_q as u32, 1), block: (256, 1, 1), shared: (k_pow2 * 4) as u32 },
+            &KernelArgs::new().ptr(nxt).ptr(out).i32(k as i32).i32(k as i32),
             stream,
         )
     }
@@ -536,10 +430,7 @@ impl Kernels {
     // MoE
     // ------------------------------------------------------------------
 
-    /// Routing: `logits` `[tokens, E]` (pre-sigmoid GEMM output) ->
-    /// `topk_w` `[tokens, K]` f32 (renormalized, noaux-tc semantics) and
-    /// `topk_idx` `[tokens, K]` i32. Requires `E <= 1024` and
-    /// group-free routing (V4.1 default).
+    /// Routing: `logits` `[tokens, E]` (pre-sigmoid GEMM output) -> `topk_w` `[tokens, K]` f32 (renormalized, noaux-tc semantics) and `topk_idx` `[tokens, K]` i32. Requires `E <= 1024` and group-free routing (V4.1 default).
     pub fn moe_route(
         &self,
         logits: &Buffer,
@@ -551,27 +442,15 @@ impl Kernels {
         k: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            tokens > 0 && e > 0 && k > 0,
-            InvalidArgument,
-            "route needs positive dims"
-        );
-        ensure!(
-            e <= 1024,
-            InvalidArgument,
-            "route supports up to 1024 experts"
-        );
+        ensure!(tokens > 0 && e > 0 && k > 0, InvalidArgument, "route needs positive dims");
+        ensure!(e <= 1024, InvalidArgument, "route supports up to 1024 experts");
         ensure!(k <= e, InvalidArgument, "k must be <= E");
         let pow2 = e.next_power_of_two();
         let shared = pow2 * 8 + e * 4;
         let f = self.f("di_moe_route_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (tokens as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: shared as u32,
-            },
+            Launch { grid: (tokens as u32, 1, 1), block: (256, 1, 1), shared: shared as u32 },
             &KernelArgs::new()
                 .ptr(logits)
                 .u64(bias.map(|b| b.ptr()).unwrap_or(0))
@@ -586,16 +465,9 @@ impl Kernels {
     }
 
     /// **Bound-launched dispatch** — the graph-safe prefill-MoE variant of
-    /// [`Kernels::moe_dispatch`]: identical kernel sequence (count ->
-    /// aligned prefix -> scatter) with **no host readback**. The perm
-    /// buffer is zeroed up to `perm_bound_rows` (a capture-time constant
-    /// covering the worst-case padded total); the grouped GEMMs are then
-    /// launched at the same bound and exit per-segment from the device
-    /// `offsets`, so the whole MoE block is CUDA/HIP-graph capturable.
+    /// [`Kernels::moe_dispatch`]: identical kernel sequence (count -> aligned prefix -> scatter) with **no host readback**. The perm buffer is zeroed up to `perm_bound_rows` (a capture-time constant covering the worst-case padded total); the grouped GEMMs are then launched at the same bound and exit per-segment from the device `offsets`, so the whole MoE block is CUDA/HIP-graph capturable.
     ///
-    /// `perm_bound_rows` must be `tokens * K + 127 * min(tokens * K, E)`
-    /// rounded up to the alignment — the same bound the eager path
-    /// computes (see `serve_moe_prefill`).
+    /// `perm_bound_rows` must be `tokens * K + 127 * min(tokens * K, E)` rounded up to the alignment — the same bound the eager path computes (see `serve_moe_prefill`).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_dispatch_bound(
         &self,
@@ -614,11 +486,7 @@ impl Kernels {
         perm_bound_rows: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            align % 128 == 0 || align == 1,
-            InvalidArgument,
-            "align must be a multiple of 128"
-        );
+        ensure!(align % 128 == 0 || align == 1, InvalidArgument, "align must be a multiple of 128");
         ensure!(
             perm_bound_rows >= tokens * k,
             InvalidArgument,
@@ -632,12 +500,7 @@ impl Kernels {
             tokens * k,
             256,
             0,
-            KernelArgs::new()
-                .ptr(topk_idx)
-                .ptr(counts)
-                .i32(tokens as i32)
-                .i32(k as i32)
-                .i32(e as i32),
+            KernelArgs::new().ptr(topk_idx).ptr(counts).i32(tokens as i32).i32(k as i32).i32(e as i32),
             stream,
         )?;
         self.launch1d(
@@ -645,11 +508,7 @@ impl Kernels {
             256,
             256,
             0,
-            KernelArgs::new()
-                .ptr(counts)
-                .ptr(offsets)
-                .i32(e as i32)
-                .i32(align as i32),
+            KernelArgs::new().ptr(counts).ptr(offsets).i32(e as i32).i32(align as i32),
             stream,
         )?;
         // Zero the whole bound (fixed size, replay-safe); rows past the
@@ -658,11 +517,7 @@ impl Kernels {
         let f = self.f("di_moe_scatter_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: ((tokens * k) as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: ((tokens * k) as u32, 1, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(x)
                 .ptr(topk_idx)
@@ -677,8 +532,7 @@ impl Kernels {
         )
     }
 
-    /// Dispatch orchestration: counts -> aligned offsets -> scatter. All
-    /// scratch buffers are caller-allocated:
+    /// Dispatch orchestration: counts -> aligned offsets -> scatter. All scratch buffers are caller-allocated:
     /// * `counts`, `rank_counters`: `[E]` i32 (zeroed here)
     /// * `offsets`: `[E + 1]` i32
     /// * `perm`: `[m_total_padded, hidden]` f32 (zeroed here)
@@ -701,11 +555,7 @@ impl Kernels {
         align: usize,
         stream: &Stream,
     ) -> Result<usize> {
-        ensure!(
-            align % 128 == 0 || align == 1,
-            InvalidArgument,
-            "align must be a multiple of 128"
-        );
+        ensure!(align % 128 == 0 || align == 1, InvalidArgument, "align must be a multiple of 128");
         self.fill_zero(counts, e * 4, stream)?;
         self.fill_zero(rank_counters, e * 4, stream)?;
         self.launch1d(
@@ -713,12 +563,7 @@ impl Kernels {
             tokens * k,
             256,
             0,
-            KernelArgs::new()
-                .ptr(topk_idx)
-                .ptr(counts)
-                .i32(tokens as i32)
-                .i32(k as i32)
-                .i32(e as i32),
+            KernelArgs::new().ptr(topk_idx).ptr(counts).i32(tokens as i32).i32(k as i32).i32(e as i32),
             stream,
         )?;
         // offsets need counts on device -> read back the padded total
@@ -727,11 +572,7 @@ impl Kernels {
             256,
             256,
             0,
-            KernelArgs::new()
-                .ptr(counts)
-                .ptr(offsets)
-                .i32(e as i32)
-                .i32(align as i32),
+            KernelArgs::new().ptr(counts).ptr(offsets).i32(e as i32).i32(align as i32),
             stream,
         )?;
         let mut off_host = vec![0i32; e + 1];
@@ -743,11 +584,7 @@ impl Kernels {
         let f = self.f("di_moe_scatter_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: ((tokens * k) as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: ((tokens * k) as u32, 1, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(x)
                 .ptr(topk_idx)
@@ -778,11 +615,7 @@ impl Kernels {
         let f = self.f("di_moe_combine_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (tokens as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (tokens as u32, 1, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(perm_out)
                 .ptr(map)
@@ -797,38 +630,18 @@ impl Kernels {
 
     /// Zero `n` bytes of a device buffer.
     pub fn fill_zero(&self, p: &Buffer, n: usize, stream: &Stream) -> Result<()> {
-        self.launch1d(
-            "di_fill_zero_kernel",
-            n.max(1),
-            256,
-            0,
-            KernelArgs::new().raw_ptr(p.ptr()).u64(n as u64),
-            stream,
-        )
+        self.launch1d("di_fill_zero_kernel", n.max(1), 256, 0, KernelArgs::new().raw_ptr(p.ptr()).u64(n as u64), stream)
     }
 
     /// Elementwise sigmoid (router logits -> scores).
     pub fn sigmoid(&self, z: &Buffer, s: &Buffer, n: usize, stream: &Stream) -> Result<()> {
-        self.launch1d(
-            "di_sigmoid_kernel",
-            n.max(1),
-            256,
-            0,
-            KernelArgs::new().ptr(z).ptr(s).i32(n as i32),
-            stream,
-        )
+        self.launch1d("di_sigmoid_kernel", n.max(1), 256, 0, KernelArgs::new().ptr(z).ptr(s).i32(n as i32), stream)
     }
 
     /// **Masked (capacity) dispatch** — the CUDA-graph / DeepEP
-    /// low-latency-style MoE path. `perm`: `[e * cap, hidden]` f32;
-    /// `counters`: `[e]` i32 (zeroed here; after the scatter it holds the
-    /// per-expert row counts = the `masked_m` of the masked GEMM);
-    /// `map`: `[tokens, k]` i32 (row index or -1); `drops`: `[1]` i32
-    /// (zeroed here; counts over-capacity pairs).
+    /// low-latency-style MoE path. `perm`: `[e * cap, hidden]` f32; `counters`: `[e]` i32 (zeroed here; after the scatter it holds the per-expert row counts = the `masked_m` of the masked GEMM); `map`: `[tokens, k]` i32 (row index or -1); `drops`: `[1]` i32 (zeroed here; counts over-capacity pairs).
     ///
-    /// No host readback — the whole sequence is graph-capturable. Row order
-    /// within an expert comes from atomics, which does not affect any
-    /// per-token output (same argument as the aligned path).
+    /// No host readback — the whole sequence is graph-capturable. Row order within an expert comes from atomics, which does not affect any per-token output (same argument as the aligned path).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_dispatch_masked(
         &self,
@@ -855,11 +668,7 @@ impl Kernels {
         let f = self.f("di_moe_scatter_masked_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: ((tokens * k) as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: ((tokens * k) as u32, 1, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(x)
                 .ptr(topk_idx)
@@ -875,10 +684,7 @@ impl Kernels {
         )
     }
 
-    /// Masked fused-layout SiLU-mul: `x` is `[groups * cap, 2 * row_elems]`
-    /// (gate cols `[0, W)`, up cols `[W, 2W)`), `out` is
-    /// `[groups * cap, row_elems]`; only rows `r < masked_m[g]` of group
-    /// `g` are computed (invalid rows are never read downstream).
+    /// Masked fused-layout SiLU-mul: `x` is `[groups * cap, 2 * row_elems]` (gate cols `[0, W)`, up cols `[W, 2W)`), `out` is `[groups * cap, row_elems]`; only rows `r < masked_m[g]` of group `g` are computed (invalid rows are never read downstream).
     pub fn silu_mul_masked(
         &self,
         x: &Buffer,
@@ -889,36 +695,22 @@ impl Kernels {
         row_elems: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            cap > 0 && groups > 0 && row_elems > 0,
-            InvalidArgument,
-            "masked silu needs positive dims"
-        );
+        ensure!(cap > 0 && groups > 0 && row_elems > 0, InvalidArgument, "masked silu needs positive dims");
         let total = groups
             .checked_mul(cap)
             .and_then(|v| v.checked_mul(row_elems))
-            .ok_or_else(|| {
-                deepinfer_core::Error::CapacityExceeded("silu total overflows".into())
-            })?;
+            .ok_or_else(|| deepinfer_core::Error::CapacityExceeded("silu total overflows".into()))?;
         self.launch1d(
             "di_silu_mul_masked_kernel",
             total,
             256,
             0,
-            KernelArgs::new()
-                .ptr(x)
-                .ptr(out)
-                .ptr(masked_m)
-                .i32(cap as i32)
-                .i32(groups as i32)
-                .u64(row_elems as u64),
+            KernelArgs::new().ptr(x).ptr(out).ptr(masked_m).i32(cap as i32).i32(groups as i32).u64(row_elems as u64),
             stream,
         )
     }
 
-    /// Unmasked fused-layout SiLU-mul (`x` `[rows, 2 * row_elems]` ->
-    /// `out` `[rows, row_elems]`) — the eager contiguous MoE path and the
-    /// shared experts.
+    /// Unmasked fused-layout SiLU-mul (`x` `[rows, 2 * row_elems]` -> `out` `[rows, row_elems]`) — the eager contiguous MoE path and the shared experts.
     pub fn silu_mul_fused(
         &self,
         x: &Buffer,
@@ -927,21 +719,13 @@ impl Kernels {
         row_elems: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            rows > 0 && row_elems > 0,
-            InvalidArgument,
-            "silu needs rows/row_elems > 0"
-        );
+        ensure!(rows > 0 && row_elems > 0, InvalidArgument, "silu needs rows/row_elems > 0");
         self.launch1d(
             "di_silu_mul_fused_kernel",
             rows * row_elems,
             256,
             0,
-            KernelArgs::new()
-                .ptr(x)
-                .ptr(out)
-                .u64(rows as u64)
-                .i32(row_elems as i32),
+            KernelArgs::new().ptr(x).ptr(out).u64(rows as u64).i32(row_elems as i32),
             stream,
         )
     }

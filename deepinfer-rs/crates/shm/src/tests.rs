@@ -1,15 +1,6 @@
-//! In-process test suite — the thread-level mirror of upstream
-//! `tests/distributed/test_shm_broadcast.py` (commit `7008148`): a
-//! writer thread plus reader threads, each with its own create/attach
-//! handle on one segment, exchange seeded batteries (the analogue of
-//! upstream's `get_arrays(n, seed)` shared by rank 0 and the readers —
-//! every side regenerates the identical bytes from the same Philox
-//! seed, so no expected data ever crosses a channel).
+//! In-process test suite — the thread-level mirror of upstream `tests/distributed/test_shm_broadcast.py` (commit `7008148`): a writer thread plus reader threads, each with its own create/attach handle on one segment, exchange seeded batteries (the analogue of upstream's `get_arrays(n, seed)` shared by rank 0 and the readers — every side regenerates the identical bytes from the same Philox seed, so no expected data ever crosses a channel).
 //!
-//! House contract: CPU-only, deterministic (fixed seeds), no sleeps
-//! except the backpressure test's single stall window, and no
-//! `#[should_panic]`s. The true multi-process counterpart of upstream's
-//! 4-rank gloo test is `tests/multiproc.rs`.
+//! House contract: CPU-only, deterministic (fixed seeds), no sleeps except the backpressure test's single stall window, and no `#[should_panic]`s. The true multi-process counterpart of upstream's 4-rank gloo test is `tests/multiproc.rs`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,21 +11,16 @@ use deepinfer_core::prop::prop;
 use deepinfer_core::rng::Philox;
 
 use crate::{
-    decode_msg, encode_msg, round_up_pow2, MessageQueue, ShmBroadcast, ShmError, MIN_BUF_SIZE,
-    MSG_HEADER_LEN,
+    decode_msg, encode_msg, round_up_pow2, MessageQueue, ShmBroadcast, ShmError, MIN_BUF_SIZE, MSG_HEADER_LEN,
 };
 
 // ---------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------
 
-/// A globally unique segment name (`pid` + nanotime, the upstream
-/// `/deepinfer_bcst_<pid>_<uuid>` convention without the uuid crate).
+/// A globally unique segment name (`pid` + nanotime, the upstream `/deepinfer_bcst_<pid>_<uuid>` convention without the uuid crate).
 fn unique_name(tag: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after the Unix epoch")
-        .as_nanos();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock after the Unix epoch").as_nanos();
     format!("/deepinfer_shm_{tag}_{}_{}", std::process::id(), nanos)
 }
 
@@ -50,10 +36,7 @@ fn fill_random(rng: &mut Philox, len: usize) -> Vec<u8> {
     out
 }
 
-/// Seeded message battery — the counterpart of upstream `get_arrays(n,
-/// seed)`: sizes drawn from one Philox stream, message `i`'s bytes from
-/// stream `i + 1`, so the writer and every reader derive the identical
-/// `Vec<Vec<u8>>` from `(seed, n, max_len)` alone.
+/// Seeded message battery — the counterpart of upstream `get_arrays(n, seed)`: sizes drawn from one Philox stream, message `i`'s bytes from stream `i + 1`, so the writer and every reader derive the identical `Vec<Vec<u8>>` from `(seed, n, max_len)` alone.
 fn battery(seed: u64, n: usize, max_len: usize) -> Vec<Vec<u8>> {
     let mut size_rng = Philox::new(seed, u64::from(u32::MAX));
     (0..n)
@@ -64,8 +47,7 @@ fn battery(seed: u64, n: usize, max_len: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Creates a ring as rank 0 plus `world - 1` attached reader handles
-/// (every multithreaded test starts with this upstream handshake).
+/// Creates a ring as rank 0 plus `world - 1` attached reader handles (every multithreaded test starts with this upstream handshake).
 fn ring_trio(tag: &str, world: usize, buf_size: usize) -> (ShmBroadcast, Vec<ShmBroadcast>) {
     let name = unique_name(tag);
     let writer = ShmBroadcast::create(&name, world, buf_size).expect("rank 0 creates the ring");
@@ -91,8 +73,7 @@ fn spawn_reader(mut rx: ShmBroadcast, expected: Vec<Vec<u8>>) -> thread::JoinHan
 fn spawn_writer(mut wx: ShmBroadcast, msgs: Vec<Vec<u8>>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         for (i, m) in msgs.iter().enumerate() {
-            wx.send(m)
-                .unwrap_or_else(|e| panic!("writer message {i}: {e}"));
+            wx.send(m).unwrap_or_else(|e| panic!("writer message {i}: {e}"));
         }
     })
 }
@@ -103,32 +84,24 @@ fn spawn_writer(mut wx: ShmBroadcast, msgs: Vec<Vec<u8>>) -> thread::JoinHandle<
 
 #[test]
 fn framing_round_trip_property() {
-    prop(
-        "encode_msg/decode_msg round-trip",
-        0x5EED_BCA5,
-        64,
-        |i, rng| {
-            let len = rng.uniform_usize(0, 4096);
-            let payload = fill_random(rng, len);
-            let framed = encode_msg(&payload);
-            // wire format: 8-byte little-endian <Q header + payload
-            assert_eq!(framed.len(), MSG_HEADER_LEN + len);
-            assert_eq!(
-                &framed[..MSG_HEADER_LEN],
-                (len as u64).to_le_bytes().as_slice()
-            );
-            match decode_msg(&framed) {
-                Ok(decoded) if decoded == payload => Ok(()),
-                Ok(other) => Err(deepinfer_core::Error::internal(format!(
-                    "iter {i}: round-trip corrupted a {len}-byte payload (got {})",
-                    other.len()
-                ))),
-                Err(e) => Err(deepinfer_core::Error::internal(format!(
-                    "iter {i}: decode of a {len}-byte frame failed: {e}"
-                ))),
+    prop("encode_msg/decode_msg round-trip", 0x5EED_BCA5, 64, |i, rng| {
+        let len = rng.uniform_usize(0, 4096);
+        let payload = fill_random(rng, len);
+        let framed = encode_msg(&payload);
+        // wire format: 8-byte little-endian <Q header + payload
+        assert_eq!(framed.len(), MSG_HEADER_LEN + len);
+        assert_eq!(&framed[..MSG_HEADER_LEN], (len as u64).to_le_bytes().as_slice());
+        match decode_msg(&framed) {
+            Ok(decoded) if decoded == payload => Ok(()),
+            Ok(other) => Err(deepinfer_core::Error::internal(format!(
+                "iter {i}: round-trip corrupted a {len}-byte payload (got {})",
+                other.len()
+            ))),
+            Err(e) => {
+                Err(deepinfer_core::Error::internal(format!("iter {i}: decode of a {len}-byte frame failed: {e}")))
             }
-        },
-    );
+        }
+    });
 }
 
 #[test]
@@ -169,11 +142,7 @@ fn round_up_pow2_matches_upstream_formula() {
     assert_eq!(round_up_pow2(100 * 1024).unwrap(), 128 * 1024);
     for b in 1..=8192usize {
         // Python's (b - 1).bit_length()
-        let bit_length = if b == 1 {
-            0
-        } else {
-            ((b - 1) as u64).ilog2() + 1
-        };
+        let bit_length = if b == 1 { 0 } else { ((b - 1) as u64).ilog2() + 1 };
         assert_eq!(round_up_pow2(b).unwrap(), 1usize << bit_length, "b = {b}");
     }
     assert_eq!(round_up_pow2(1).unwrap(), 1);
@@ -190,17 +159,11 @@ fn round_up_pow2_matches_upstream_formula() {
 fn required_bytes_layout() {
     // ring data + one 8-byte cursor per rank (upstream required_bytes)
     assert_eq!(ShmBroadcast::required_bytes(1024, 4), 1024 + 4 * 8);
-    assert_eq!(
-        ShmBroadcast::required_bytes(MIN_BUF_SIZE, 2),
-        MIN_BUF_SIZE + 16
-    );
+    assert_eq!(ShmBroadcast::required_bytes(MIN_BUF_SIZE, 2), MIN_BUF_SIZE + 16);
     assert_eq!(ShmBroadcast::required_bytes(0, 0), 0);
     // absurd geometry saturates instead of overflowing (no panics on
     // user input); create/attach reject such geometries afterwards.
-    assert_eq!(
-        ShmBroadcast::required_bytes(usize::MAX, usize::MAX),
-        usize::MAX
-    );
+    assert_eq!(ShmBroadcast::required_bytes(usize::MAX, usize::MAX), usize::MAX);
     assert_eq!(ShmBroadcast::required_bytes(usize::MAX - 8, 1), usize::MAX);
 }
 
@@ -225,10 +188,7 @@ fn geometry_validation_rejects_bad_configs() {
     // buf_size must be a power of two >= alignof(max_align_t) = 16
     for bad_buf in [0usize, 8, 15, 24, 100] {
         let err = ShmBroadcast::create(&name, 2, bad_buf).unwrap_err();
-        assert!(
-            matches!(err, ShmError::InvalidConfig(_)),
-            "buf {bad_buf}: {err}"
-        );
+        assert!(matches!(err, ShmError::InvalidConfig(_)), "buf {bad_buf}: {err}");
     }
     // rank 0 must use create(), not attach()
     let err = ShmBroadcast::attach(&name, 0, 2, 16).unwrap_err();
@@ -237,10 +197,7 @@ fn geometry_validation_rejects_bad_configs() {
     // rank out of range for world_size
     for bad_rank in [2usize, 3] {
         let err = ShmBroadcast::attach(&name, bad_rank, 2, 16).unwrap_err();
-        assert!(
-            matches!(err, ShmError::InvalidConfig(_)),
-            "rank {bad_rank}: {err}"
-        );
+        assert!(matches!(err, ShmError::InvalidConfig(_)), "rank {bad_rank}: {err}");
     }
     // every rejection above happened *before* any /dev/shm side effect
     // (upstream ctor comment: validate before shm_open)
@@ -268,16 +225,10 @@ fn unlink_is_idempotent_and_the_mapping_outlives_the_name() {
     let mut writer = ShmBroadcast::create(&name, 2, 64).unwrap();
     let mut reader = ShmBroadcast::attach(&name, 1, 2, 64).unwrap();
     let entry = format!("/dev/shm/{}", &name[1..]);
-    assert!(
-        std::path::Path::new(&entry).exists(),
-        "created entry exists"
-    );
+    assert!(std::path::Path::new(&entry).exists(), "created entry exists");
     writer.unlink().unwrap(); // group attached → remove the name
     writer.unlink().unwrap(); // idempotent (ENOENT is Ok)
-    assert!(
-        !std::path::Path::new(&entry).exists(),
-        "the /dev/shm name must be gone after unlink"
-    );
+    assert!(!std::path::Path::new(&entry).exists(), "the /dev/shm name must be gone after unlink");
     // both handles still hold the mapping: the stream keeps flowing
     // (upstream: the segment lives until every process munmaps)
     writer.send(b"still alive").unwrap();
@@ -294,14 +245,7 @@ fn attach_rejects_capacity_or_world_mismatch_via_st_size() {
     assert!(matches!(err, ShmError::SegmentTooSmall { .. }), "{err}");
     // reader claims a bigger world: 64 + 3*8 = 88 > 80
     let err = ShmBroadcast::attach(&name, 1, 3, 64).unwrap_err();
-    assert_eq!(
-        err,
-        ShmError::SegmentTooSmall {
-            name: name.clone(),
-            required: 88,
-            actual: 80
-        }
-    );
+    assert_eq!(err, ShmError::SegmentTooSmall { name: name.clone(), required: 88, actual: 80 });
     assert!(err.to_string().contains("consistent with"), "{err}");
     // the creator's exact geometry attaches fine
     let reader = ShmBroadcast::attach(&name, 1, 2, 64);
@@ -362,14 +306,9 @@ fn recv_into_validates_buffer_before_touching_the_ring() {
 fn multithread_two_readers_tiny_messages() {
     // 24 messages of 1..5 bytes (70 bytes total) through a 64-byte ring:
     // every message is smaller than max_step; the total crosses one wrap.
-    let msgs: Vec<Vec<u8>> = (0..24)
-        .map(|i| vec![(i % 251) as u8; (i % 5) + 1])
-        .collect();
+    let msgs: Vec<Vec<u8>> = (0..24).map(|i| vec![(i % 251) as u8; (i % 5) + 1]).collect();
     let (writer, readers) = ring_trio("tiny", 3, 64);
-    let hs: Vec<_> = readers
-        .into_iter()
-        .map(|rx| spawn_reader(rx, msgs.clone()))
-        .collect();
+    let hs: Vec<_> = readers.into_iter().map(|rx| spawn_reader(rx, msgs.clone())).collect();
     let hw = spawn_writer(writer, msgs);
     for h in hs {
         h.join().expect("reader thread panicked");
@@ -388,10 +327,7 @@ fn multithread_wrapping_copies_split_at_buf_end() {
         .collect();
     assert_eq!(msgs.iter().map(Vec::len).sum::<usize>(), 297);
     let (writer, readers) = ring_trio("wrap", 3, 64);
-    let hs: Vec<_> = readers
-        .into_iter()
-        .map(|rx| spawn_reader(rx, msgs.clone()))
-        .collect();
+    let hs: Vec<_> = readers.into_iter().map(|rx| spawn_reader(rx, msgs.clone())).collect();
     let hw = spawn_writer(writer, msgs);
     for h in hs {
         h.join().expect("reader thread panicked");
@@ -409,10 +345,7 @@ fn multithread_messages_larger_than_the_ring() {
         .map(|(i, len)| fill_random(&mut Philox::new(0x51EE_D320, i as u64), len))
         .collect();
     let (writer, readers) = ring_trio("big", 3, 128);
-    let hs: Vec<_> = readers
-        .into_iter()
-        .map(|rx| spawn_reader(rx, msgs.clone()))
-        .collect();
+    let hs: Vec<_> = readers.into_iter().map(|rx| spawn_reader(rx, msgs.clone())).collect();
     let hw = spawn_writer(writer, msgs);
     for h in hs {
         h.join().expect("reader thread panicked");
@@ -432,9 +365,7 @@ fn multithread_seeded_battery_mirrors_upstream_four_process_test() {
     let name = unique_name("battery");
     let writer = MessageQueue::create(&name, 3, 100 * 1024).unwrap();
     assert_eq!(writer.ring().unwrap().buf_size(), 128 * 1024);
-    let readers: Vec<MessageQueue> = (1..3)
-        .map(|r| MessageQueue::attach(&name, r, 3, 100 * 1024).unwrap())
-        .collect();
+    let readers: Vec<MessageQueue> = (1..3).map(|r| MessageQueue::attach(&name, r, 3, 100 * 1024).unwrap()).collect();
     let msgs = battery(seed, N, MAX_LEN);
     assert!(msgs.len() >= 100);
     assert!(
@@ -447,9 +378,7 @@ fn multithread_seeded_battery_mirrors_upstream_four_process_test() {
         let msgs = msgs.clone();
         thread::spawn(move || {
             for (i, m) in msgs.iter().enumerate() {
-                writer
-                    .enqueue(m)
-                    .unwrap_or_else(|e| panic!("enqueue {i}: {e}"));
+                writer.enqueue(m).unwrap_or_else(|e| panic!("enqueue {i}: {e}"));
             }
         })
     };
@@ -495,14 +424,8 @@ fn backpressure_blocks_writer_until_the_reader_catches_up() {
     });
 
     thread::sleep(Duration::from_millis(150)); // let the writer fill and block
-    assert!(
-        !done.load(Ordering::SeqCst),
-        "writer finished a 4x-ring message while the reader was stalled"
-    );
-    assert!(
-        !hw.is_finished(),
-        "writer thread must be parked in the spin"
-    );
+    assert!(!done.load(Ordering::SeqCst), "writer finished a 4x-ring message while the reader was stalled");
+    assert!(!hw.is_finished(), "writer thread must be parked in the spin");
 
     // the reader catches up → progress resumes
     assert_eq!(reader.recv(256).unwrap(), msg);
@@ -522,10 +445,7 @@ fn noop_queue_discards_sends_and_rejects_reads() {
     q.enqueue(b"").unwrap();
     let mut buf = [0u8; 8];
     assert!(matches!(q.dequeue().unwrap_err(), ShmError::NoopQueue));
-    assert!(matches!(
-        q.dequeue_into(&mut buf).unwrap_err(),
-        ShmError::NoopQueue
-    ));
+    assert!(matches!(q.dequeue_into(&mut buf).unwrap_err(), ShmError::NoopQueue));
     q.unlink().unwrap(); // no-op for the no-op queue
     assert!(q.ring().is_none());
     let _ = format!("{q:?}"); // Debug renders the noop case
@@ -541,11 +461,7 @@ fn message_queue_round_trips_empty_and_oversized_messages() {
     let name = unique_name("mqrt");
     let mut wq = MessageQueue::create(&name, 2, 64).unwrap();
     let mut rq = MessageQueue::attach(&name, 1, 2, 64).unwrap();
-    let payloads: Vec<Vec<u8>> = vec![
-        Vec::new(),
-        b"x".to_vec(),
-        fill_random(&mut Philox::new(0x00FE_51E0, 0), 200),
-    ];
+    let payloads: Vec<Vec<u8>> = vec![Vec::new(), b"x".to_vec(), fill_random(&mut Philox::new(0x00FE_51E0, 0), 200)];
     let expected = payloads.clone();
     let hw = thread::spawn(move || {
         for (i, p) in payloads.iter().enumerate() {

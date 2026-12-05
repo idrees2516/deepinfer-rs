@@ -1,11 +1,6 @@
 //! hipRTC FFI, transcribed from `hiprtc.h` (ROCm 5.x–7.x).
 //!
-//! Kernel sources are shared with the NVIDIA path and guarded with
-//! `#if defined(__HIP__)` in the C++ layer; here we only compile and fetch
-//! the native code object (`hiprtcGetCode`), which `hipModuleLoadDataEx`
-//! accepts directly. This is the same flow as the public hipRTC examples:
-//! options `["-D__HIP_PLATFORM_AMD__", "--gpu-architecture=<gfx target>"]`
-//! with the target taken from the device's `gcnArchName` (see `ffi::hip`).
+//! Kernel sources are shared with the NVIDIA path and guarded with `#if defined(__HIP__)` in the C++ layer; here we only compile and fetch the native code object (`hiprtcGetCode`), which `hipModuleLoadDataEx` accepts directly. This is the same flow as the public hipRTC examples: options `["-D__HIP_PLATFORM_AMD__", "--gpu-architecture=<gfx target>"]` with the target taken from the device's `gcnArchName` (see `ffi::hip`).
 
 use std::ffi::c_void;
 
@@ -23,8 +18,7 @@ pub(crate) type FnCreateProgram = unsafe extern "C" fn(
     *const *const std::ffi::c_char,
     *const *const std::ffi::c_char,
 ) -> HiprtcResult;
-pub(crate) type FnCompileProgram =
-    unsafe extern "C" fn(Program, i32, *const *const std::ffi::c_char) -> HiprtcResult;
+pub(crate) type FnCompileProgram = unsafe extern "C" fn(Program, i32, *const *const std::ffi::c_char) -> HiprtcResult;
 pub(crate) type FnGetLogSize = unsafe extern "C" fn(Program, *mut usize) -> HiprtcResult;
 pub(crate) type FnGetLog = unsafe extern "C" fn(Program, *mut std::ffi::c_char) -> HiprtcResult;
 pub(crate) type FnGetCodeSize = unsafe extern "C" fn(Program, *mut usize) -> HiprtcResult;

@@ -1,9 +1,6 @@
 //! Target-architecture mapping for the cuTile backend.
 //!
-//! The target machines of record for DeepInfer-rs are the NVIDIA GB200 NVL72
-//! (sm_100, 72-GPU NVLink domain) and GB300 / B300 NVL72 (Blackwell Ultra,
-//! sm_103, 288 GB HBM3e), plus AMD Instinct MI335X — which has no CUDA Rust
-//! path and is served by the HIP backend in `deepinfer-kernels` instead.
+//! The target machines of record for DeepInfer-rs are the NVIDIA GB200 NVL72 (sm_100, 72-GPU NVLink domain) and GB300 / B300 NVL72 (Blackwell Ultra, sm_103, 288 GB HBM3e), plus AMD Instinct MI335X — which has no CUDA Rust path and is served by the HIP backend in `deepinfer-kernels` instead.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -49,8 +46,7 @@ impl ComputeCapability {
         self.major == 10 && self.minor == 3
     }
 
-    /// Blackwell or newer: block-scaled MMA (MXFP8 / MXFP4) and FP4 packing
-    /// are available (Tile IR 13.3 + sm_100+).
+    /// Blackwell or newer: block-scaled MMA (MXFP8 / MXFP4) and FP4 packing are available (Tile IR 13.3 + sm_100+).
     pub fn has_block_scaled_mma(&self) -> bool {
         self.major >= 10
     }
@@ -67,11 +63,7 @@ impl fmt::Display for ComputeCapability {
     }
 }
 
-/// Maps a CUDA device name (as reported by the driver) to its compute
-/// capability when the naming is unambiguous; `None` otherwise (the driver's
-/// reported attribute is authoritative and should be preferred). AMD
-/// Instinct names map to `None` — they carry a `gcnArchName`, not a CC, and
-/// select the HIP backend in [`backend_for`].
+/// Maps a CUDA device name (as reported by the driver) to its compute capability when the naming is unambiguous; `None` otherwise (the driver's reported attribute is authoritative and should be preferred). AMD Instinct names map to `None` — they carry a `gcnArchName`, not a CC, and select the HIP backend in [`backend_for`].
 pub fn cc_from_device_name(name: &str) -> Option<ComputeCapability> {
     let cc = match name {
         "NVIDIA GB200" | "NVIDIA B200" | "NVIDIA B100" => ComputeCapability::new(10, 0),
@@ -79,9 +71,7 @@ pub fn cc_from_device_name(name: &str) -> Option<ComputeCapability> {
         "NVIDIA DGX Spark" | "NVIDIA GB10" => ComputeCapability::new(12, 1),
         "NVIDIA GeForce RTX 5090" | "NVIDIA GeForce RTX 5080" => ComputeCapability::new(12, 0),
         "NVIDIA H100" | "NVIDIA H100 80GB HBM3" | "NVIDIA H200" => ComputeCapability::new(9, 0),
-        "NVIDIA A100-SXM4-40GB" | "NVIDIA A100-SXM4-80GB" | "NVIDIA A100" => {
-            ComputeCapability::new(8, 0)
-        }
+        "NVIDIA A100-SXM4-40GB" | "NVIDIA A100-SXM4-80GB" | "NVIDIA A100" => ComputeCapability::new(8, 0),
         _ => return None,
     };
     Some(cc)
@@ -89,8 +79,7 @@ pub fn cc_from_device_name(name: &str) -> Option<ComputeCapability> {
 
 /// Chooses the backend for a device.
 ///
-/// `cc` is `None` for non-CUDA (AMD) devices, where the driver reports a
-/// `gcnArchName` instead.
+/// `cc` is `None` for non-CUDA (AMD) devices, where the driver reports a `gcnArchName` instead.
 pub fn backend_for(name: &str, cc: Option<ComputeCapability>) -> Backend {
     if let Some(cc) = cc {
         if cc.is_supported_nvidia() {
@@ -110,17 +99,11 @@ pub const FORCE_BF16_FALLBACK_ENV: &str = "DEEPINFER_FORCE_BF16_GEMM";
 static FORCE_BF16: AtomicBool = AtomicBool::new(false);
 static INITIALIZED: AtomicU8 = AtomicU8::new(0);
 
-/// When enabled, FP8 block-scaled GEMM requests degrade to the BF16 path
-/// (dequantize weights on host) instead of erroring on architectures without
-/// block-scaled MMA. Initialized once from `DEEPINFER_FORCE_BF16_GEMM=1`.
+/// When enabled, FP8 block-scaled GEMM requests degrade to the BF16 path (dequantize weights on host) instead of erroring on architectures without block-scaled MMA. Initialized once from `DEEPINFER_FORCE_BF16_GEMM=1`.
 pub fn force_bf16_fallback() -> bool {
-    if INITIALIZED
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let v = std::env::var(FORCE_BF16_FALLBACK_ENV)
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    if INITIALIZED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        let v =
+            std::env::var(FORCE_BF16_FALLBACK_ENV).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
         FORCE_BF16.store(v, Ordering::Release);
     }
     FORCE_BF16.load(Ordering::Acquire)
@@ -132,37 +115,19 @@ mod tests {
 
     #[test]
     fn cc_mapping() {
-        assert_eq!(
-            cc_from_device_name("NVIDIA GB200"),
-            Some(ComputeCapability::new(10, 0))
-        );
-        assert_eq!(
-            cc_from_device_name("NVIDIA GB300"),
-            Some(ComputeCapability::new(10, 3))
-        );
-        assert_eq!(
-            cc_from_device_name("NVIDIA B100"),
-            Some(ComputeCapability::new(10, 0))
-        );
-        assert_eq!(
-            cc_from_device_name("NVIDIA H100 80GB HBM3"),
-            Some(ComputeCapability::new(9, 0))
-        );
+        assert_eq!(cc_from_device_name("NVIDIA GB200"), Some(ComputeCapability::new(10, 0)));
+        assert_eq!(cc_from_device_name("NVIDIA GB300"), Some(ComputeCapability::new(10, 3)));
+        assert_eq!(cc_from_device_name("NVIDIA B100"), Some(ComputeCapability::new(10, 0)));
+        assert_eq!(cc_from_device_name("NVIDIA H100 80GB HBM3"), Some(ComputeCapability::new(9, 0)));
         assert!(cc_from_device_name("Strawberry").is_none());
         assert!(cc_from_device_name("AMD Instinct MI335X").is_none());
     }
 
     #[test]
     fn backend_selection() {
-        assert_eq!(
-            backend_for("NVIDIA GB200", Some(ComputeCapability::new(10, 0))),
-            Backend::Cutile
-        );
+        assert_eq!(backend_for("NVIDIA GB200", Some(ComputeCapability::new(10, 0))), Backend::Cutile);
         assert_eq!(backend_for("AMD Instinct MI335X", None), Backend::Hip);
-        assert_eq!(
-            backend_for("Old GPU", Some(ComputeCapability::new(6, 1))),
-            Backend::Unsupported
-        );
+        assert_eq!(backend_for("Old GPU", Some(ComputeCapability::new(6, 1))), Backend::Unsupported);
     }
 
     #[test]

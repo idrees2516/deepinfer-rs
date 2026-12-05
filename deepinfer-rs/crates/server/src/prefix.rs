@@ -1,48 +1,26 @@
-//! The prompt prefix cache: a radix tree over token ids mapping shared
-//! prompt prefixes to reusable engine state snapshots.
+//! The prompt prefix cache: a radix tree over token ids mapping shared prompt prefixes to reusable engine state snapshots.
 //!
-//! This is the CPU engine's answer to SGLang's RadixAttention and
-//! vLLM's automatic prefix caching: it snapshots the exact f32 KV
-//! shadow rows, DSA indexer rows and SWA rings of a completed prompt
-//! ([`deepinfer_runtime::PrefixState`]) and *re-appends* them on a
-//! later request sharing the prefix — a memory-bound copy replacing a
-//! compute-bound forward, bit-identical at the same chunk boundary
-//! (see the runtime `prefix_snapshot_restore_is_bit_identical` test).
-//! The GPU paged-serve engine does **not** use this index — its
-//! prefix cache is engine-internal block-granular page sharing over
-//! the paged pools (`deepinfer_runtime`'s `serve_prefix_*` surface,
-//! reported through [`crate::engine::TokenEngine::prefix_stats`]).
+//! This is the CPU engine's answer to SGLang's RadixAttention and vLLM's automatic prefix caching: it snapshots the exact f32 KV shadow rows, DSA indexer rows and SWA rings of a completed prompt ([`deepinfer_runtime::PrefixState`]) and *re-appends* them on a later request sharing the prefix — a memory-bound copy replacing a compute-bound forward, bit-identical at the same chunk boundary (see the runtime `prefix_snapshot_restore_is_bit_identical` test). The GPU paged-serve engine does **not** use this index — its prefix cache is engine-internal block-granular page sharing over the paged pools (`deepinfer_runtime`'s `serve_prefix_*` surface, reported through [`crate::engine::TokenEngine::prefix_stats`]).
 //!
-//! Workloads that win: multi-turn conversations (every turn extends
-//! the previous conversation), few-shot prompts with a shared system
-//! preamble, and agentic loops re-issuing near-identical prompts.
+//! Workloads that win: multi-turn conversations (every turn extends the previous conversation), few-shot prompts with a shared system preamble, and agentic loops re-issuing near-identical prompts.
 //!
-//! Concurrency: the index is shared between the coordinator thread
-//! (lookup at admission) and the engine thread (insert after prompt
-//! completion, restore before the first chunk) through a
-//! `Arc<Mutex<PrefixIndex>>`; the critical sections are O(prompt)
-//! tree walks with no model work inside.
+//! Concurrency: the index is shared between the coordinator thread (lookup at admission) and the engine thread (insert after prompt completion, restore before the first chunk) through a `Arc<Mutex<PrefixIndex>>`; the critical sections are O(prompt) tree walks with no model work inside.
 //!
-//! Eviction: LRU over snapshot-bearing nodes, bounded by a total
-//! cached-token budget (`ServerConfig::prefix_cache_tokens`, 0
-//! disables the feature). Tree nodes without snapshots are pruned
-//! bottom-up after eviction so a long-dead branch costs nothing.
+//! Eviction: LRU over snapshot-bearing nodes, bounded by a total cached-token budget (`ServerConfig::prefix_cache_tokens`, 0 disables the feature). Tree nodes without snapshots are pruned bottom-up after eviction so a long-dead branch costs nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use deepinfer_runtime::PrefixState;
 
-/// One radix-tree node: the token on the edge from its parent, an
-/// optional snapshot for the prefix ending here, and child edges.
+/// One radix-tree node: the token on the edge from its parent, an optional snapshot for the prefix ending here, and child edges.
 #[derive(Debug, Default)]
 struct Node {
     /// Child edges keyed by the next prompt token.
     children: HashMap<u32, Node>,
     /// Snapshot for the prefix ending at this node, if any.
     snap: Option<Arc<PrefixState>>,
-    /// LRU stamp of the last lookup/insert touching this node's
-    /// snapshot (0 = never).
+    /// LRU stamp of the last lookup/insert touching this node's snapshot (0 = never).
     last_used: u64,
 }
 
@@ -67,8 +45,7 @@ pub struct PrefixIndex {
 }
 
 impl PrefixIndex {
-    /// An index holding at most `max_tokens` prompt tokens of
-    /// snapshots (0 = the feature is off: lookups always miss).
+    /// An index holding at most `max_tokens` prompt tokens of snapshots (0 = the feature is off: lookups always miss).
     pub fn new(max_tokens: usize) -> PrefixIndex {
         PrefixIndex {
             root: Node::default(),
@@ -121,12 +98,7 @@ impl PrefixIndex {
         n.children.values().map(Self::count_snaps).sum::<usize>() + n.snap.is_some() as usize
     }
 
-    /// Longest cached prefix of `prompt`: walks the prompt through the
-    /// tree, touching LRU stamps, and returns the length of the deepest
-    /// prefix with a live snapshot (0 on a miss). Never returns
-    /// `prompt.len()`-or-more callers cannot act on: the *caller*
-    /// clamps the result below the prompt length before scheduling
-    /// reuse (the engine must always prefill at least one token).
+    /// Longest cached prefix of `prompt`: walks the prompt through the tree, touching LRU stamps, and returns the length of the deepest prefix with a live snapshot (0 on a miss). Never returns `prompt.len()`-or-more callers cannot act on: the *caller* clamps the result below the prompt length before scheduling reuse (the engine must always prefill at least one token).
     pub fn lookup(&mut self, prompt: &[u32]) -> usize {
         if !self.enabled() {
             return 0;
@@ -152,18 +124,8 @@ impl PrefixIndex {
         best
     }
 
-    /// The deepest snapshot of `prompt[..at_most]` still live, for the
-    /// engine's restore: returns `(depth, snapshot)` with
-    /// `depth <= at_most`, or `(0, None)` on a miss (the entry was
-    /// evicted between the coordinator's admission lookup and this
-    /// step's execution — the caller falls back to a cold prefill of
-    /// the merged slice). Does NOT touch LRU stamps (the admission
-    /// lookup already did).
-    pub fn take_at_most(
-        &self,
-        prompt: &[u32],
-        at_most: usize,
-    ) -> (usize, Option<Arc<PrefixState>>) {
+    /// The deepest snapshot of `prompt[..at_most]` still live, for the engine's restore: returns `(depth, snapshot)` with `depth <= at_most`, or `(0, None)` on a miss (the entry was evicted between the coordinator's admission lookup and this step's execution — the caller falls back to a cold prefill of the merged slice). Does NOT touch LRU stamps (the admission lookup already did).
+    pub fn take_at_most(&self, prompt: &[u32], at_most: usize) -> (usize, Option<Arc<PrefixState>>) {
         let limit = at_most.min(prompt.len());
         let mut best: Option<(usize, Arc<PrefixState>)> = None;
         let mut node = &self.root;
@@ -182,9 +144,7 @@ impl PrefixIndex {
         }
     }
 
-    /// Inserts (or replaces) the snapshot for `prompt`. Evicts LRU
-    /// entries until the token budget holds, then prunes snapshot-less
-    /// leaves. A zero-length prompt or a disabled index is a no-op.
+    /// Inserts (or replaces) the snapshot for `prompt`. Evicts LRU entries until the token budget holds, then prunes snapshot-less leaves. A zero-length prompt or a disabled index is a no-op.
     pub fn insert(&mut self, prompt: &[u32], snap: Arc<PrefixState>) {
         if !self.enabled() || prompt.is_empty() || snap.len != prompt.len() {
             return;
@@ -207,8 +167,7 @@ impl PrefixIndex {
         Self::prune_node(&mut self.root);
     }
 
-    /// LRU eviction down to the token budget: repeatedly drops the
-    /// least-recently-used snapshot anywhere in the tree.
+    /// LRU eviction down to the token budget: repeatedly drops the least-recently-used snapshot anywhere in the tree.
     fn evict(&mut self) {
         while self.cached_tokens > self.max_tokens {
             let (path, len) = match Self::lru_path(&self.root, &mut Vec::new()) {
@@ -226,14 +185,10 @@ impl PrefixIndex {
         }
     }
 
-    /// Finds the LRU snapshot-bearing node: returns `(last_used stamp,
-    /// edge path from the root, snapshot length)` for the node with the
-    /// smallest stamp anywhere in the subtree.
+    /// Finds the LRU snapshot-bearing node: returns `(last_used stamp, edge path from the root, snapshot length)` for the node with the smallest stamp anywhere in the subtree.
     fn lru_path(node: &Node, path: &mut Vec<u32>) -> Option<(u64, Vec<u32>, usize)> {
-        let mut best: Option<(u64, Vec<u32>, usize)> = node
-            .snap
-            .as_ref()
-            .map(|s| (node.last_used, path.clone(), s.len));
+        let mut best: Option<(u64, Vec<u32>, usize)> =
+            node.snap.as_ref().map(|s| (node.last_used, path.clone(), s.len));
         for (&t, child) in &node.children {
             path.push(t);
             if let Some(found) = Self::lru_path(child, path) {
@@ -246,8 +201,7 @@ impl PrefixIndex {
         best
     }
 
-    /// Bottom-up pruning of snapshot-less, childless nodes (called by
-    /// [`PrefixIndex::insert`] after eviction).
+    /// Bottom-up pruning of snapshot-less, childless nodes (called by [`PrefixIndex::insert`] after eviction).
     fn prune_node(node: &mut Node) {
         let keys: Vec<u32> = node.children.keys().copied().collect();
         for k in keys {
@@ -267,12 +221,7 @@ mod tests {
 
     /// A minimal stand-in snapshot with the given length.
     fn snap(len: usize) -> Arc<PrefixState> {
-        Arc::new(PrefixState {
-            len,
-            kv_shadow: Vec::new(),
-            indexer_k: Vec::new(),
-            rings: Vec::new(),
-        })
+        Arc::new(PrefixState { len, kv_shadow: Vec::new(), indexer_k: Vec::new(), rings: Vec::new() })
     }
 
     #[test]
@@ -312,11 +261,7 @@ mod tests {
         // Evict everything: the only entry cannot fit a 1-token budget.
         ix = PrefixIndex::new(1);
         ix.insert(&[1, 2, 3], snap(3));
-        assert_eq!(
-            ix.tokens(),
-            0,
-            "a 3-token snapshot cannot fit a 1-token budget"
-        );
+        assert_eq!(ix.tokens(), 0, "a 3-token snapshot cannot fit a 1-token budget");
         assert_eq!(ix.entries(), 0);
     }
 

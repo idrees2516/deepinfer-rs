@@ -1,5 +1,4 @@
-//! `DEEPINFER_*` environment configuration, mirroring the environment
-//! contract of the upstream DeepInfer release:
+//! `DEEPINFER_*` environment configuration, mirroring the environment contract of the upstream DeepInfer release:
 //!
 //! | Variable | Meaning | Default |
 //! |---|---|---|
@@ -16,17 +15,9 @@
 //! | `DEEPINFER_MAX_BACKTRACKING_TOKENS` | Business rollback token limit | `0` |
 //! | `DEEPINFER_MAX_TOP_LOGPROBS` | Static top-logprob capacity (0 disables) | `1024` |
 //!
-//! Parsing is total and panic-free: invalid values fall back to defaults
-//! and are reported through [`EnvReport::warnings`] so callers can log them.
-//! (Upstream raises `ValueError` on invalid booleans; our panic-free input
-//! contract keeps the same strict acceptance set but reports instead of
-//! panicking — documented divergence.)
+//! Parsing is total and panic-free: invalid values fall back to defaults and are reported through [`EnvReport::warnings`] so callers can log them. (Upstream raises `ValueError` on invalid booleans; our panic-free input contract keeps the same strict acceptance set but reports instead of panicking — documented divergence.)
 //!
-//! Booleans are parsed strictly, mirroring upstream commit `5537415`
-//! ("validate boolean environment variables with strict parsing"): exactly
-//! `1`/`true` (true) and `0`/`false`/empty (false), case-insensitive.
-//! Historically accepted spellings such as `yes`, `no`, `on`, `off` are now
-//! rejected.
+//! Booleans are parsed strictly, mirroring upstream commit `5537415` ("validate boolean environment variables with strict parsing"): exactly `1`/`true` (true) and `0`/`false`/empty (false), case-insensitive. Historically accepted spellings such as `yes`, `no`, `on`, `off` are now rejected.
 
 use std::path::PathBuf;
 
@@ -75,12 +66,7 @@ impl YocoTruncationMode {
     }
 }
 
-/// KV block allocator policy (`DEEPINFER_KV_BLOCK_ALLOCATOR`), mirroring
-/// upstream commit `7008148`: the block manager factors its allocation
-/// policy behind [`crate::env`] selection — a plain intrusive FIFO
-/// free-list (default) or a buddy allocator that keeps block tables
-/// physically contiguous (chunked prefill / preemption-recompute friendly).
-/// State slots always use the freelist.
+/// KV block allocator policy (`DEEPINFER_KV_BLOCK_ALLOCATOR`), mirroring upstream commit `7008148`: the block manager factors its allocation policy behind [`crate::env`] selection — a plain intrusive FIFO free-list (default) or a buddy allocator that keeps block tables physically contiguous (chunked prefill / preemption-recompute friendly). State slots always use the freelist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KvBlockAllocator {
     /// Intrusive FIFO free-list (upstream `freelist`).
@@ -101,13 +87,9 @@ impl KvBlockAllocator {
     }
 }
 
-/// MTP varlen data-parallel draft-width synchronization algorithm
-/// (`DEEPINFER_MTP_DP_SYNC_ALGORITHM`), mirroring upstream commit
-/// `7008148` (csrc/engine/mtp_varlen.hpp): how ranks agree on the
-/// speculative width `Q` when the perf curve admits several buckets.
+/// MTP varlen data-parallel draft-width synchronization algorithm (`DEEPINFER_MTP_DP_SYNC_ALGORITHM`), mirroring upstream commit `7008148` (csrc/engine/mtp_varlen.hpp): how ranks agree on the speculative width `Q` when the perf curve admits several buckets.
 ///
-/// `auto` defers to the consumer (upstream's scheduler maps it to
-/// `disable` unless the engine opts in).
+/// `auto` defers to the consumer (upstream's scheduler maps it to `disable` unless the engine opts in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MtpDpSync {
     /// Each rank keeps its local optimum (upstream `auto`→`disable`).
@@ -115,11 +97,9 @@ pub enum MtpDpSync {
     /// Consumer decides (upstream default).
     #[default]
     Auto,
-    /// Upper-median of the ranks' local optima, clamped to the request
-    /// floor and rounded up to the next graph bucket.
+    /// Upper-median of the ranks' local optima, clamped to the request floor and rounded up to the next graph bucket.
     Simple,
-    /// Max-rank coordination: sum benefits / max times over the graph
-    /// bucket range shared by all ranks.
+    /// Max-rank coordination: sum benefits / max times over the graph bucket range shared by all ranks.
     Complex,
 }
 
@@ -136,13 +116,9 @@ impl MtpDpSync {
     }
 }
 
-/// Strict boolean parsing, mirroring upstream commit `5537415`
-/// (`environ.py::_bool`): exactly `1`/`true` (true) and `0`/`false`/empty
-/// (false), case-insensitive; every other spelling is rejected (`None`).
+/// Strict boolean parsing, mirroring upstream commit `5537415` (`environ.py::_bool`): exactly `1`/`true` (true) and `0`/`false`/empty (false), case-insensitive; every other spelling is rejected (`None`).
 ///
-/// The historical permissive set (`yes`, `no`, `on`, `off`) is deliberately
-/// no longer accepted — upstream found unknown strings silently parsed as
-/// `true`, which is the dangerous direction.
+/// The historical permissive set (`yes`, `no`, `on`, `off`) is deliberately no longer accepted — upstream found unknown strings silently parsed as `true`, which is the dangerous direction.
 pub fn parse_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" => Some(true),
@@ -170,17 +146,13 @@ pub struct Env {
     pub batch_invariant: bool,
     /// `DEEPINFER_KV_BLOCK_ALLOCATOR` (upstream `7008148`).
     pub kv_block_allocator: KvBlockAllocator,
-    /// `DEEPINFER_ZERO_OVERHEAD_SCHEDULING` (upstream `7008148`; default on,
-    /// matching upstream's NORMAL/COMPLETION engine defaults).
+    /// `DEEPINFER_ZERO_OVERHEAD_SCHEDULING` (upstream `7008148`; default on, matching upstream's NORMAL/COMPLETION engine defaults).
     pub zero_overhead_scheduling: bool,
     /// `DEEPINFER_MTP_DP_SYNC_ALGORITHM` (upstream `7008148`).
     pub mtp_dp_sync_algorithm: MtpDpSync,
-    /// `DEEPINFER_MAX_BACKTRACKING_TOKENS` — the pure *business* rollback
-    /// limit; the runtime reserve is `max(env, 3*nextn + 1)` when MTP is
-    /// enabled (upstream `7008148`, `cache_engine.py`).
+    /// `DEEPINFER_MAX_BACKTRACKING_TOKENS` — the pure *business* rollback limit; the runtime reserve is `max(env, 3*nextn + 1)` when MTP is enabled (upstream `7008148`, `cache_engine.py`).
     pub max_backtracking_tokens: usize,
-    /// `DEEPINFER_MAX_TOP_LOGPROBS` — static sampler top-logprob capacity
-    /// (upstream `7008148`; 0 disables; rounded up to a multiple of 8).
+    /// `DEEPINFER_MAX_TOP_LOGPROBS` — static sampler top-logprob capacity (upstream `7008148`; 0 disables; rounded up to a multiple of 8).
     pub max_top_logprobs: usize,
 }
 
@@ -203,8 +175,7 @@ impl Default for Env {
     }
 }
 
-/// Result of reading the environment: the config plus any warnings
-/// produced by invalid values.
+/// Result of reading the environment: the config plus any warnings produced by invalid values.
 #[derive(Debug, Clone, Default)]
 pub struct EnvReport {
     /// Parsed configuration.
@@ -231,8 +202,7 @@ impl Env {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
-    /// Testable variant: values come from `lookup` instead of the real
-    /// environment.
+    /// Testable variant: values come from `lookup` instead of the real environment.
     pub fn from_lookup<F>(mut lookup: F) -> EnvReport
     where
         F: FnMut(&str) -> Option<String>,
@@ -243,9 +213,9 @@ impl Env {
         if let Some(v) = lookup("DEEPINFER_ACCELERATOR") {
             match Accelerator::parse(&v) {
                 Some(a) => env.accelerator = a,
-                None => warnings.push(format!(
-                    "ignoring invalid DEEPINFER_ACCELERATOR={v:?} (expected nvidia/ascend/cpu)"
-                )),
+                None => {
+                    warnings.push(format!("ignoring invalid DEEPINFER_ACCELERATOR={v:?} (expected nvidia/ascend/cpu)"))
+                }
             }
         }
         if let Some(v) = lookup("DEEPINFER_HF_MODEL_DIR") {
@@ -266,9 +236,9 @@ impl Env {
                     "DEEPINFER_USE_NEXTN_DECODE={n} outside [0, 64]; keeping default {}",
                     env.use_nextn_decode
                 )),
-                Err(_) => warnings.push(format!(
-                    "ignoring invalid DEEPINFER_USE_NEXTN_DECODE={v:?} (expected integer)"
-                )),
+                Err(_) => {
+                    warnings.push(format!("ignoring invalid DEEPINFER_USE_NEXTN_DECODE={v:?} (expected integer)"))
+                }
             }
         }
         if let Some(v) = lookup("DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE") {
@@ -296,9 +266,8 @@ impl Env {
         if let Some(v) = lookup("DEEPINFER_KV_BLOCK_ALLOCATOR") {
             match KvBlockAllocator::parse(&v) {
                 Some(a) => env.kv_block_allocator = a,
-                None => warnings.push(format!(
-                    "ignoring invalid DEEPINFER_KV_BLOCK_ALLOCATOR={v:?} (expected freelist/buddy)"
-                )),
+                None => warnings
+                    .push(format!("ignoring invalid DEEPINFER_KV_BLOCK_ALLOCATOR={v:?} (expected freelist/buddy)")),
             }
         }
         if let Some(v) = lookup("DEEPINFER_ZERO_OVERHEAD_SCHEDULING") {
@@ -344,11 +313,7 @@ mod tests {
     use super::*;
 
     fn lookup<'a>(map: &'a [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| {
-            map.iter()
-                .find(|(key, _)| *key == k)
-                .map(|(_, v)| v.to_string())
-        }
+        move |k| map.iter().find(|(key, _)| *key == k).map(|(_, v)| v.to_string())
     }
 
     #[test]
@@ -375,16 +340,10 @@ mod tests {
             ("DEEPINFER_MAX_TOP_LOGPROBS", "2048"),
         ]));
         assert_eq!(r.env.accelerator, Accelerator::Nvidia);
-        assert_eq!(
-            r.env.hf_model_dir.as_deref(),
-            Some(std::path::Path::new("/models/v4.1"))
-        );
+        assert_eq!(r.env.hf_model_dir.as_deref(), Some(std::path::Path::new("/models/v4.1")));
         assert!(r.env.enable_mtp_varlen);
         assert_eq!(r.env.use_nextn_decode, 3);
-        assert_eq!(
-            r.env.yoco_prefill_truncation_mode,
-            YocoTruncationMode::Compact
-        );
+        assert_eq!(r.env.yoco_prefill_truncation_mode, YocoTruncationMode::Compact);
         assert_eq!(r.env.yoco_prefill_keep_tokens, 140);
         assert!(r.env.batch_invariant);
         assert_eq!(r.env.kv_block_allocator, KvBlockAllocator::Buddy);
@@ -408,8 +367,7 @@ mod tests {
         assert_eq!(r.warnings.len(), 5, "{:?}", r.warnings);
     }
 
-    /// Upstream `5537415`: exactly `1`/`true` and `0`/`false`/empty are
-    /// booleans; anything else is an error.
+    /// Upstream `5537415`: exactly `1`/`true` and `0`/`false`/empty are booleans; anything else is an error.
     #[test]
     fn strict_bool_acceptance_set() {
         for raw in ["1", "true", "TRUE", "True", " 1 "] {
@@ -418,9 +376,7 @@ mod tests {
         for raw in ["0", "false", "FALSE", "False", ""] {
             assert_eq!(parse_bool(raw), Some(false), "{raw:?}");
         }
-        for raw in [
-            "yes", "no", "on", "off", "2", "-1", "maybe", "y", "n", "tr ue", "01",
-        ] {
+        for raw in ["yes", "no", "on", "off", "2", "-1", "maybe", "y", "n", "tr ue", "01"] {
             assert_eq!(parse_bool(raw), None, "{raw:?}");
         }
     }
@@ -428,20 +384,11 @@ mod tests {
     /// The strict rejection flows into warnings for every boolean knob.
     #[test]
     fn rejected_bool_spelling_warns() {
-        for var in [
-            "DEEPINFER_ENABLE_MTP_VARLEN",
-            "DEEPINFER_BATCH_INVARIANT",
-            "DEEPINFER_ZERO_OVERHEAD_SCHEDULING",
-        ] {
+        for var in ["DEEPINFER_ENABLE_MTP_VARLEN", "DEEPINFER_BATCH_INVARIANT", "DEEPINFER_ZERO_OVERHEAD_SCHEDULING"] {
             let r = Env::from_lookup(lookup(&[(var, "on")]));
             assert!(r.warnings.len() == 1, "{}: {:?}", var, r.warnings);
             assert!(r.warnings[0].contains(var), "{}: {:?}", var, r.warnings);
-            assert!(
-                r.warnings[0].contains("case-insensitive"),
-                "{}: {:?}",
-                var,
-                r.warnings
-            );
+            assert!(r.warnings[0].contains("case-insensitive"), "{}: {:?}", var, r.warnings);
         }
     }
 
@@ -464,38 +411,23 @@ mod tests {
             ("DEEPINFER_MAX_TOP_LOGPROBS", "-8"),
         ]));
         assert_eq!(r.env.kv_block_allocator, Env::default().kv_block_allocator);
-        assert_eq!(
-            r.env.mtp_dp_sync_algorithm,
-            Env::default().mtp_dp_sync_algorithm
-        );
-        assert_eq!(
-            r.env.max_backtracking_tokens,
-            Env::default().max_backtracking_tokens
-        );
+        assert_eq!(r.env.mtp_dp_sync_algorithm, Env::default().mtp_dp_sync_algorithm);
+        assert_eq!(r.env.max_backtracking_tokens, Env::default().max_backtracking_tokens);
         assert_eq!(r.env.max_top_logprobs, Env::default().max_top_logprobs);
         assert_eq!(r.warnings.len(), 4, "{:?}", r.warnings);
     }
 
-    /// Upstream rounds the top-logprob capacity up to a multiple of 8;
-    /// 0 stays 0 (disabled).
+    /// Upstream rounds the top-logprob capacity up to a multiple of 8; 0 stays 0 (disabled).
     #[test]
     fn top_logprobs_round_up_to_multiple_of_8() {
-        let cases: &[(&str, usize)] = &[
-            ("0", 0),
-            ("1", 8),
-            ("8", 8),
-            ("100", 104),
-            ("1023", 1024),
-            ("1025", 1032),
-        ];
+        let cases: &[(&str, usize)] = &[("0", 0), ("1", 8), ("8", 8), ("100", 104), ("1023", 1024), ("1025", 1032)];
         for (raw, want) in cases {
             let r = Env::from_lookup(lookup(&[("DEEPINFER_MAX_TOP_LOGPROBS", raw)]));
             assert_eq!(r.env.max_top_logprobs, *want, "{raw}");
         }
     }
 
-    /// Upstream `7008148`: `DEEPINFER_USE_NEXTN_DECODE=0` disables MTP
-    /// (range `[0, max_nextn]`); our mirror keeps the [0, 64] window.
+    /// Upstream `7008148`: `DEEPINFER_USE_NEXTN_DECODE=0` disables MTP (range `[0, max_nextn]`); our mirror keeps the [0, 64] window.
     #[test]
     fn nextn_zero_disables() {
         let r = Env::from_lookup(lookup(&[("DEEPINFER_USE_NEXTN_DECODE", "0")]));

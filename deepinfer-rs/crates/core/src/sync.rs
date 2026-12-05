@@ -1,11 +1,6 @@
-//! Threading utilities: a fixed thread pool with deterministic
-//! disjoint-range parallelism, plus a global default pool.
+//! Threading utilities: a fixed thread pool with deterministic disjoint-range parallelism, plus a global default pool.
 //!
-//! The scheduling layer's "zero-overhead asynchronous" pipeline
-//! (overlapping CPU batch scheduling with execution) is built on top of
-//! these primitives with `std::sync::mpsc` channels (lock-free fast paths
-//! provided by the standard library) — deliberately dependency-free and
-//! `unsafe`-free.
+//! The scheduling layer's "zero-overhead asynchronous" pipeline (overlapping CPU batch scheduling with execution) is built on top of these primitives with `std::sync::mpsc` channels (lock-free fast paths provided by the standard library) — deliberately dependency-free and `unsafe`-free.
 
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -40,27 +35,17 @@ impl ThreadPool {
                 }
             });
         }
-        ThreadPool {
-            inner: Arc::new(PoolInner { tx: Mutex::new(tx) }),
-        }
+        ThreadPool { inner: Arc::new(PoolInner { tx: Mutex::new(tx) }) }
     }
 
     /// Submits a job for asynchronous execution.
     pub fn spawn<F: FnOnce() + Send + 'static>(&self, f: F) {
-        self.inner
-            .tx
-            .lock()
-            .expect("pool channel poisoned")
-            .send(Box::new(f))
-            .expect("pool worker died");
+        self.inner.tx.lock().expect("pool channel poisoned").send(Box::new(f)).expect("pool worker died");
     }
 
-    /// Runs `f(start, end)` over `[0, total)` in disjoint chunks across
-    /// workers and blocks until every chunk has completed.
+    /// Runs `f(start, end)` over `[0, total)` in disjoint chunks across workers and blocks until every chunk has completed.
     ///
-    /// Chunks are disjoint, so results are independent of thread
-    /// interleaving — the basis of deterministic parallel execution
-    /// (batch invariance).
+    /// Chunks are disjoint, so results are independent of thread interleaving — the basis of deterministic parallel execution (batch invariance).
     pub fn par_for<F>(&self, total: usize, min_chunk: usize, f: F)
     where
         F: Fn(usize, usize) + Send + Sync + 'static,
@@ -100,17 +85,49 @@ impl Drop for ThreadPool {
 
 static GLOBAL: std::sync::OnceLock<ThreadPool> = std::sync::OnceLock::new();
 
-/// The process-wide default pool (`available_parallelism` workers,
-/// clamped to `[1, 8]` to bound memory pressure in constrained
-/// environments).
+/// The process-wide default pool (`available_parallelism` workers, clamped to `[1, 8]` to bound memory pressure in constrained environments).
 pub fn global_pool() -> &'static ThreadPool {
     GLOBAL.get_or_init(|| {
-        let n = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(1, 8);
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8);
         ThreadPool::new(n)
     })
+}
+
+/// Minimum token count per worker before a parallel sweep pays for its thread spawns (each spawn costs microseconds; the prefill batches that hit the parallel path are thousands of tokens).
+pub const PAR_TOKEN_MIN: usize = 8;
+
+/// Runs `f(t0, n, out_chunk)` over the `tokens = out.len() / row_len` token rows of a flat row-major output buffer — on scoped threads when the token count is large enough to amortize the spawn cost, inline otherwise. Each call receives its own DISJOINT `out_chunk` (the token block `[t0, t1)` of `out`), so a `f` that only reads shared data and writes its `out_chunk` is deterministic: bit-identical to the sequential sweep regardless of thread placement.
+///
+/// Thread-local scratch belongs INSIDE `f` (each worker allocates its own); shared mutable state beyond `out_chunk` is a data race the type system already rejects.
+pub fn par_out_rows(out: &mut [f32], row_len: usize, f: impl Fn(usize, usize, &mut [f32]) + Sync + Send) {
+    debug_assert!(row_len > 0 && out.len() % row_len == 0);
+    let tokens = out.len().checked_div(row_len).unwrap_or(0);
+    if tokens < PAR_TOKEN_MIN {
+        f(0, tokens, out);
+        return;
+    }
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8).min(tokens);
+    if workers <= 1 {
+        f(0, tokens, out);
+        return;
+    }
+    let chunk = tokens.div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|s| {
+        let mut rest = out;
+        let mut t0 = 0usize;
+        for _ in 0..workers {
+            let owned = (t0 + chunk).min(tokens) - t0;
+            if owned == 0 {
+                break;
+            }
+            let (head, tail) = rest.split_at_mut(owned * row_len);
+            rest = tail;
+            let start = t0;
+            s.spawn(move || f(start, owned, head));
+            t0 += owned;
+        }
+    });
 }
 
 #[cfg(test)]

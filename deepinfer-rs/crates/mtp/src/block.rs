@@ -1,22 +1,8 @@
-//! The DFlash block-diffusion drafter: parallel draft blocks on the
-//! existing verification path.
+//! The DFlash block-diffusion drafter: parallel draft blocks on the existing verification path.
 //!
-//! Port of the DFlash drafter (Chen et al., *DFlash: Block Diffusion for
-//! Flash Speculative Decoding*, arXiv:2602.06036; reference
-//! implementation `z-lab/dflash` `dflash/model.py`, `dflash_generate`).
-//! DFlash replaces the sequential draft chain with a **block diffusion
-//! model that proposes a whole block of `k` draft tokens in one forward
-//! pass**, conditioned on (a) context features extracted from the
-//! target's hidden states and (b) noise inputs — the token embedding of
-//! the committed anchor followed by `k` mask-token embeddings. The
-//! drafted block is then verified through **exactly the same
-//! prefix-match acceptance rule** the DSpark chain path uses
-//! (`verify_greedy` over `[anchor row, verification rows]`), which is the
-//! reference's `(block[1:] == argmax(rows[:-1])).cumprod()` acceptance —
-//! see the round-trip test at the bottom of this module.
+//! Port of the DFlash drafter (Chen et al., *DFlash: Block Diffusion for Flash Speculative Decoding*, arXiv:2602.06036; reference implementation `z-lab/dflash` `dflash/model.py`, `dflash_generate`). DFlash replaces the sequential draft chain with a **block diffusion model that proposes a whole block of `k` draft tokens in one forward pass**, conditioned on (a) context features extracted from the target's hidden states and (b) noise inputs — the token embedding of the committed anchor followed by `k` mask-token embeddings. The drafted block is then verified through **exactly the same prefix-match acceptance rule** the DSpark chain path uses (`verify_greedy` over `[anchor row, verification rows]`), which is the reference's `(block[1:] == argmax(rows[:-1])).cumprod()` acceptance — see the round-trip test at the bottom of this module.
 //!
-//! Structure of one drafter layer (the reference's `Qwen3DFlashDecoderLayer`,
-//! single-head CPU golden form, as in [`crate::weights::MtpBlockWeights`):
+//! Structure of one drafter layer (the reference's `Qwen3DFlashDecoderLayer`, single-head CPU golden form, as in [`crate::weights::MtpBlockWeights`):
 //!
 //! * pre-attention RMSNorm (`attn_norm`), then query/key/value
 //!   projections. The **keys and values are dual-source**: `K = [K_ctx ;
@@ -34,19 +20,9 @@
 //! * pre-MLP RMSNorm (`mlp_norm`) and the SwiGLU MLP, both pre-norm
 //!   residual like the house MTP block.
 //!
-//! The context feature is the reference's `extract_context_feature`:
-//! the selected target layers' hidden states at a position concatenated
-//! into one row ([`build_target_layer_ids`] is the ported selection
-//! rule), then projected by `fc` and normalized by `hidden_norm`. The
-//! serve path feeds the single-layer anchor feature ([`SpecAnchor`]'s
-//! residual hidden state); the loader therefore accepts drafter
-//! checkpoints whose `fc` input width is exactly one hidden width.
+//! The context feature is the reference's `extract_context_feature`: the selected target layers' hidden states at a position concatenated into one row ([`build_target_layer_ids`] is the ported selection rule), then projected by `fc` and normalized by `hidden_norm`. The serve path feeds the single-layer anchor feature ([`SpecAnchor`]'s residual hidden state); the loader therefore accepts drafter checkpoints whose `fc` input width is exactly one hidden width.
 //!
-//! Output logits are `head @ x * output_multiplier` with optional
-//! soft-capping (the reference's `compute_logits`), `argmax` picks with
-//! ties to the lowest id and full-softmax confidence — the same
-//! [`crate::draft::DraftToken`] semantics the DSpark scheduler and
-//! `predicted_accept_rates` consume.
+//! Output logits are `head @ x * output_multiplier` with optional soft-capping (the reference's `compute_logits`), `argmax` picks with ties to the lowest id and full-softmax confidence — the same [`crate::draft::DraftToken`] semantics the DSpark scheduler and `predicted_accept_rates` consume.
 //!
 //! Fidelity notes (documented divergences from the reference):
 //! * **Stateless per round.** The reference keeps the drafter's own KV
@@ -82,8 +58,7 @@ use deepinfer_core::{ensure, Error, Result};
 use crate::draft::DraftToken;
 use crate::weights::matvec;
 
-/// RMSNorm epsilon of the DFlash drafter block (Qwen3 `rms_norm_eps`;
-/// the house MTP module's `1e-4` is the DeepSeek-V4.1 value).
+/// RMSNorm epsilon of the DFlash drafter block (Qwen3 `rms_norm_eps`; the house MTP module's `1e-4` is the DeepSeek-V4.1 value).
 pub const BLOCK_RMS_EPS: f32 = 1e-6;
 /// Maximum draft tokens per block accepted by [`BlockDrafter::draft_block`].
 pub const MAX_BLOCK_LEN: usize = 256;
@@ -91,20 +66,16 @@ pub const MAX_BLOCK_LEN: usize = 256;
 pub const MAX_CONTEXT_ROWS: usize = 256;
 /// Maximum drafter layers accepted by [`BlockDrafterConfig::validate`].
 pub const MAX_DRAFT_LAYERS: usize = 8;
-/// Maximum context layers (the `fc` input width in hidden widths)
-/// accepted by [`BlockDrafterConfig::validate`].
+/// Maximum context layers (the `fc` input width in hidden widths) accepted by [`BlockDrafterConfig::validate`].
 pub const MAX_CONTEXT_LAYERS: usize = 8;
 /// Hard bound on `hidden` accepted by the random initializer.
 pub const MAX_INIT_HIDDEN: usize = 1024;
 /// Hard bound on `vocab` accepted by the random initializer.
 pub const MAX_INIT_VOCAB: usize = 1 << 21;
-/// Hard bound on the number of floats of any single randomly
-/// initialized matrix.
+/// Hard bound on the number of floats of any single randomly initialized matrix.
 pub const MAX_INIT_MATRIX_FLOATS: usize = 1 << 22;
 
-/// Python's `round` (round-half-to-even) — the rounding of the reference
-/// `build_target_layer_ids`, pinned by the golden table below
-/// (`(7, 3) -> [1, 2, 4]`: `1 + 3/2 = 2.5` rounds to 2, not 3).
+/// Python's `round` (round-half-to-even) — the rounding of the reference `build_target_layer_ids`, pinned by the golden table below (`(7, 3) -> [1, 2, 4]`: `1 + 3/2 = 2.5` rounds to 2, not 3).
 fn round_half_even(x: f64) -> f64 {
     let floor = x.floor();
     let frac = x - floor;
@@ -115,11 +86,7 @@ fn round_half_even(x: f64) -> f64 {
     }
 }
 
-/// The reference's target-layer selection (`z-lab/dflash`
-/// `build_target_layer_ids`): which target layers' hidden states form
-/// the drafter's context feature. One draft layer conditions on the
-/// middle target layer; several draft layers spread evenly over the
-/// interior `[1, num_target_layers - 3]` (Python-round, half-to-even).
+/// The reference's target-layer selection (`z-lab/dflash` `build_target_layer_ids`): which target layers' hidden states form the drafter's context feature. One draft layer conditions on the middle target layer; several draft layers spread evenly over the interior `[1, num_target_layers - 3]` (Python-round, half-to-even).
 pub fn build_target_layer_ids(num_target_layers: usize, num_draft_layers: usize) -> Vec<usize> {
     if num_draft_layers == 1 {
         return vec![num_target_layers / 2];
@@ -134,30 +101,22 @@ pub fn build_target_layer_ids(num_target_layers: usize, num_draft_layers: usize)
     let end = (num_target_layers - 3) as f64;
     let span = end - start;
     (0..num_draft_layers)
-        .map(|i| {
-            round_half_even(start + (i as f64 * span) / (num_draft_layers - 1) as f64) as usize
-        })
+        .map(|i| round_half_even(start + (i as f64 * span) / (num_draft_layers - 1) as f64) as usize)
         .collect()
 }
 
-/// Drafter-side runtime knobs (`dflash_config` in the reference
-/// checkpoint; the defaults are exact no-ops).
+/// Drafter-side runtime knobs (`dflash_config` in the reference checkpoint; the defaults are exact no-ops).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockKnobs {
-    /// Scale on the noise token embeddings (reference
-    /// `input_embedding_scale`, default 1.0).
+    /// Scale on the noise token embeddings (reference `input_embedding_scale`, default 1.0).
     pub input_embedding_scale: f32,
-    /// Multiplier on the output logits (reference `output_multiplier`,
-    /// default 1.0).
+    /// Multiplier on the output logits (reference `output_multiplier`, default 1.0).
     pub output_multiplier: f32,
-    /// Optional logit soft-cap `tanh(logits / t) * t` (reference
-    /// `final_logit_softcapping`, default none).
+    /// Optional logit soft-cap `tanh(logits / t) * t` (reference `final_logit_softcapping`, default none).
     pub softcap: Option<f32>,
-    /// The mask token id whose embedding row is the noise input of every
-    /// non-anchor draft position (reference `mask_token_id`).
+    /// The mask token id whose embedding row is the noise input of every non-anchor draft position (reference `mask_token_id`).
     pub mask_token: u32,
-    /// Rotary base of the drafter (reference `rope_theta`, default
-    /// 10 000).
+    /// Rotary base of the drafter (reference `rope_theta`, default 10 000).
     pub rope_base: f64,
 }
 
@@ -173,19 +132,16 @@ impl Default for BlockKnobs {
     }
 }
 
-/// Configuration of the block-diffusion drafter (the checkpoint-side
-/// shape; the draft length is a serve-time argument).
+/// Configuration of the block-diffusion drafter (the checkpoint-side shape; the draft length is a serve-time argument).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockDrafterConfig {
-    /// Drafter hidden width (must be even: rope spans the full
-    /// single-head width).
+    /// Drafter hidden width (must be even: rope spans the full single-head width).
     pub hidden: usize,
     /// Vocabulary size (the shared embedding table's row count).
     pub vocab: usize,
     /// Number of drafter layers.
     pub draft_layers: usize,
-    /// Number of target layers whose features form one context row
-    /// (the `fc` input width, in hidden widths).
+    /// Number of target layers whose features form one context row (the `fc` input width, in hidden widths).
     pub context_layers: usize,
 }
 
@@ -228,17 +184,14 @@ impl BlockDrafterConfig {
     }
 }
 
-/// One drafter layer: dual-source bidirectional attention + SwiGLU MLP
-/// (see the module docs). Row-major weights, every matrix multiplies a
-/// column vector (`out = W @ x`).
+/// One drafter layer: dual-source bidirectional attention + SwiGLU MLP (see the module docs). Row-major weights, every matrix multiplies a column vector (`out = W @ x`).
 #[derive(Debug, Clone)]
 pub struct BlockLayerWeights {
     /// Pre-attention RMSNorm gain `[hidden]`.
     pub attn_norm: Vec<f32>,
     /// Query-row RMSNorm gain `[hidden]` (Qwen3 `q_norm`).
     pub q_norm: Vec<f32>,
-    /// Key-row RMSNorm gain `[hidden]` (Qwen3 `k_norm`, applied to the
-    /// concatenated context+noise keys).
+    /// Key-row RMSNorm gain `[hidden]` (Qwen3 `k_norm`, applied to the concatenated context+noise keys).
     pub k_norm: Vec<f32>,
     /// Query projection `[hidden, hidden]`.
     pub wq: Vec<f32>,
@@ -257,8 +210,7 @@ pub struct BlockLayerWeights {
 }
 
 impl BlockLayerWeights {
-    /// Random initialization for tests/reference runs (entries uniform
-    /// in `[-0.02, 0.02]`, unit norm gains).
+    /// Random initialization for tests/reference runs (entries uniform in `[-0.02, 0.02]`, unit norm gains).
     pub fn random(hidden: usize, rng: &mut Philox) -> BlockLayerWeights {
         BlockLayerWeights {
             attn_norm: vec![1.0; hidden],
@@ -274,8 +226,7 @@ impl BlockLayerWeights {
         }
     }
 
-    /// Validates the field shapes against hidden width `h`, returning
-    /// the SwiGLU intermediate width implied by `w_down`.
+    /// Validates the field shapes against hidden width `h`, returning the SwiGLU intermediate width implied by `w_down`.
     ///
     /// # Errors
     /// [`Error::DimensionMismatch`] on any wrong shape.
@@ -286,19 +237,9 @@ impl BlockLayerWeights {
             ("k_norm", &self.k_norm),
             ("mlp_norm", &self.mlp_norm),
         ] {
-            ensure!(
-                v.len() == h,
-                DimensionMismatch,
-                "block layer: {name} length {} != hidden {h}",
-                v.len()
-            );
+            ensure!(v.len() == h, DimensionMismatch, "block layer: {name} length {} != hidden {h}", v.len());
         }
-        for (name, m) in [
-            ("wq", &self.wq),
-            ("wk", &self.wk),
-            ("wv", &self.wv),
-            ("wo", &self.wo),
-        ] {
+        for (name, m) in [("wq", &self.wq), ("wk", &self.wk), ("wv", &self.wv), ("wo", &self.wo)] {
             ensure!(
                 m.len() == h * h,
                 DimensionMismatch,
@@ -323,11 +264,7 @@ impl BlockLayerWeights {
         Ok(gi)
     }
 
-    /// One layer forward: `x` is the `[block_len, hidden]` noise state
-    /// (updated in place), `ctx` the `[ctx_len, hidden]` projected
-    /// context feature, `rope` the drafter's rotary tables with the
-    /// context occupying positions `[0, ctx_len)` and the block
-    /// `[ctx_len, ctx_len + block_len)`.
+    /// One layer forward: `x` is the `[block_len, hidden]` noise state (updated in place), `ctx` the `[ctx_len, hidden]` projected context feature, `rope` the drafter's rotary tables with the context occupying positions `[0, ctx_len)` and the block `[ctx_len, ctx_len + block_len)`.
     ///
     /// # Errors
     /// Shape mismatches; non-finite accumulation.
@@ -353,11 +290,7 @@ impl BlockLayerWeights {
         s.normed.clear();
         s.normed.extend_from_slice(x);
         for i in 0..b {
-            rmsnorm(
-                &mut s.normed[i * h..(i + 1) * h],
-                &self.attn_norm,
-                BLOCK_RMS_EPS,
-            );
+            rmsnorm(&mut s.normed[i * h..(i + 1) * h], &self.attn_norm, BLOCK_RMS_EPS);
         }
 
         // Queries from the noise rows (then q_norm, Qwen3 `q_norm`).
@@ -406,8 +339,7 @@ impl BlockLayerWeights {
             let qi = &s.q[i * h..(i + 1) * h];
             s.scores.clear();
             for j in 0..nk {
-                s.scores
-                    .push(dot_rows(qi, &s.k[j * h..(j + 1) * h]) * scale);
+                s.scores.push(dot_rows(qi, &s.k[j * h..(j + 1) * h]) * scale);
             }
             softmax_inplace(&mut s.scores);
             let out = &mut s.attn[i * h..(i + 1) * h];
@@ -430,21 +362,11 @@ impl BlockLayerWeights {
         s.mnormed.clear();
         s.mnormed.extend_from_slice(x);
         for i in 0..b {
-            rmsnorm(
-                &mut s.mnormed[i * h..(i + 1) * h],
-                &self.mlp_norm,
-                BLOCK_RMS_EPS,
-            );
+            rmsnorm(&mut s.mnormed[i * h..(i + 1) * h], &self.mlp_norm, BLOCK_RMS_EPS);
         }
         for i in 0..b {
             s.gu.clear();
-            matvec_into(
-                &self.w_gate_up,
-                &s.mnormed[i * h..(i + 1) * h],
-                2 * gi,
-                h,
-                &mut s.gu,
-            )?;
+            matvec_into(&self.w_gate_up, &s.mnormed[i * h..(i + 1) * h], 2 * gi, h, &mut s.gu)?;
             s.mlp.clear();
             s.mlp.resize(gi, 0.0);
             for g in 0..gi {
@@ -457,19 +379,13 @@ impl BlockLayerWeights {
             }
         }
         for &val in x.iter() {
-            ensure!(
-                val.is_finite(),
-                Numerical,
-                "block layer forward produced a non-finite activation"
-            );
+            ensure!(val.is_finite(), Numerical, "block layer forward produced a non-finite activation");
         }
         Ok(())
     }
 }
 
-/// Reusable scratch buffers of the block-drafter forward — one warm set
-/// per drafter, zero allocations per layer call after the first round
-/// (the profiling lane of `examples/block_bench` pins the win).
+/// Reusable scratch buffers of the block-drafter forward — one warm set per drafter, zero allocations per layer call after the first round (the profiling lane of `examples/block_bench` pins the win).
 #[derive(Default)]
 pub struct BlockScratch {
     /// Pre-attention normed noise rows.
@@ -505,16 +421,8 @@ pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-/// Row-major matrix–vector product appending into `out` — the same
-/// sequential per-row accumulation as [`matvec`] (bit-identical
-/// results), with zero allocation once `out` is warm.
-pub(crate) fn matvec_rows(
-    w: &[f32],
-    x: &[f32],
-    rows: usize,
-    cols: usize,
-    out: &mut Vec<f32>,
-) -> Result<()> {
+/// Row-major matrix–vector product appending into `out` — the same sequential per-row accumulation as [`matvec`] (bit-identical results), with zero allocation once `out` is warm.
+pub(crate) fn matvec_rows(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
     ensure!(
         w.len() == rows * cols,
         DimensionMismatch,
@@ -535,22 +443,12 @@ pub(crate) fn matvec_rows(
 }
 
 /// [`matvec_rows`] overwriting `out` (the single-row projections).
-pub(crate) fn matvec_into(
-    w: &[f32],
-    x: &[f32],
-    rows: usize,
-    cols: usize,
-    out: &mut Vec<f32>,
-) -> Result<()> {
+pub(crate) fn matvec_into(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut Vec<f32>) -> Result<()> {
     out.clear();
     matvec_rows(w, x, rows, cols, out)
 }
 
-/// `(argmax, softmax mass of the argmax)` in one pass — bit-identical
-/// to `softmax_inplace(logits)[argmax(logits)]` (the max entry is
-/// `exp(0) = 1`, so its mass is exactly `1 / Σ exp(l - m)` accumulated
-/// in the same ascending order), without materializing the full
-/// probability row.
+/// `(argmax, softmax mass of the argmax)` in one pass — bit-identical to `softmax_inplace(logits)[argmax(logits)]` (the max entry is `exp(0) = 1`, so its mass is exactly `1 / Σ exp(l - m)` accumulated in the same ascending order), without materializing the full probability row.
 fn argmax_confidence(logits: &[f32]) -> Option<(usize, f32)> {
     let idx = argmax(logits)?;
     let m = logits[idx];
@@ -564,8 +462,7 @@ fn argmax_confidence(logits: &[f32]) -> Option<(usize, f32)> {
     Some((idx, if z > 0.0 { 1.0 / z } else { 0.0 }))
 }
 
-/// Sequential-f32 dot product of two equal-length rows (fixed order ⇒
-/// deterministic), matching [`deepinfer_core::math`] conventions.
+/// Sequential-f32 dot product of two equal-length rows (fixed order ⇒ deterministic), matching [`deepinfer_core::math`] conventions.
 pub(crate) fn dot_rows(a: &[f32], b: &[f32]) -> f32 {
     let mut s = 0.0f32;
     for (x, y) in a.iter().zip(b.iter()) {
@@ -574,12 +471,10 @@ pub(crate) fn dot_rows(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-/// Weights of the whole drafter: `fc` (context projection), the drafter
-/// layers, the final norm and the output head.
+/// Weights of the whole drafter: `fc` (context projection), the drafter layers, the final norm and the output head.
 #[derive(Debug, Clone)]
 pub struct BlockDrafterWeights {
-    /// Context projection `[hidden, context_layers * hidden]` (the
-    /// reference `fc`, input = the concatenated target-layer features).
+    /// Context projection `[hidden, context_layers * hidden]` (the reference `fc`, input = the concatenated target-layer features).
     pub fc: Vec<f32>,
     /// Post-`fc` RMSNorm gain `[hidden]` (reference `hidden_norm`).
     pub hidden_norm: Vec<f32>,
@@ -587,18 +482,15 @@ pub struct BlockDrafterWeights {
     pub layers: Vec<BlockLayerWeights>,
     /// Final RMSNorm gain `[hidden]` (reference `norm`).
     pub norm: Vec<f32>,
-    /// Output head `[vocab, hidden]` — the target's `lm_head` when the
-    /// checkpoint ties it (the reference always uses the target's).
+    /// Output head `[vocab, hidden]` — the target's `lm_head` when the checkpoint ties it (the reference always uses the target's).
     pub head: Vec<f32>,
 }
 
 impl BlockDrafterWeights {
-    /// Validates the shapes against `hidden` / `vocab`, returning the
-    /// context-layer count implied by `fc`.
+    /// Validates the shapes against `hidden` / `vocab`, returning the context-layer count implied by `fc`.
     ///
     /// # Errors
-    /// [`Error::DimensionMismatch`] / [`Error::InvalidArgument`] on bad
-    /// shapes.
+    /// [`Error::DimensionMismatch`] / [`Error::InvalidArgument`] on bad shapes.
     pub fn validate_shapes(&self, hidden: usize, vocab: usize) -> Result<usize> {
         ensure!(hidden >= 2, InvalidArgument, "drafter: hidden must be >= 2");
         ensure!(
@@ -615,22 +507,11 @@ impl BlockDrafterWeights {
             "drafter: fc implies {context_layers} context layers, max {MAX_CONTEXT_LAYERS}"
         );
         for (name, v) in [("hidden_norm", &self.hidden_norm), ("norm", &self.norm)] {
-            ensure!(
-                v.len() == hidden,
-                DimensionMismatch,
-                "drafter: {name} length {} != hidden {hidden}",
-                v.len()
-            );
+            ensure!(v.len() == hidden, DimensionMismatch, "drafter: {name} length {} != hidden {hidden}", v.len());
         }
-        ensure!(
-            !self.layers.is_empty(),
-            InvalidArgument,
-            "drafter: at least one layer is required"
-        );
+        ensure!(!self.layers.is_empty(), InvalidArgument, "drafter: at least one layer is required");
         for (l, layer) in self.layers.iter().enumerate() {
-            layer
-                .validate_shapes(hidden)
-                .map_err(|e| Error::DimensionMismatch(format!("drafter layer {l}: {e}")))?;
+            layer.validate_shapes(hidden).map_err(|e| Error::DimensionMismatch(format!("drafter layer {l}: {e}")))?;
         }
         ensure!(
             self.head.len() == vocab * hidden,
@@ -647,9 +528,7 @@ impl BlockDrafterWeights {
         BlockDrafterWeights {
             fc: random_matrix(rng, cfg.hidden, cfg.context_layers * cfg.hidden, 0.02),
             hidden_norm: vec![1.0; cfg.hidden],
-            layers: (0..cfg.draft_layers)
-                .map(|_| BlockLayerWeights::random(cfg.hidden, rng))
-                .collect(),
+            layers: (0..cfg.draft_layers).map(|_| BlockLayerWeights::random(cfg.hidden, rng)).collect(),
             norm: vec![1.0; cfg.hidden],
             head: random_matrix(rng, cfg.vocab, cfg.hidden, 0.02),
         }
@@ -668,39 +547,20 @@ pub struct BlockDrafter {
 }
 
 impl BlockDrafter {
-    /// Random initialization for tests/reference runs. Dimensions are
-    /// validated first (`hidden` must be even — rope spans the full
-    /// single-head width).
+    /// Random initialization for tests/reference runs. Dimensions are validated first (`hidden` must be even — rope spans the full single-head width).
     ///
     /// # Errors
     /// Invalid shapes ([`BlockDrafterConfig::validate`]).
-    pub fn from_config(
-        cfg: &BlockDrafterConfig,
-        knobs: BlockKnobs,
-        rng: &mut Philox,
-    ) -> Result<BlockDrafter> {
+    pub fn from_config(cfg: &BlockDrafterConfig, knobs: BlockKnobs, rng: &mut Philox) -> Result<BlockDrafter> {
         cfg.validate()?;
-        let rope = Rope::new(
-            cfg.hidden,
-            RopeStyle::HalfSplit,
-            knobs.rope_base,
-            None,
-            4096,
-        )?;
-        Ok(BlockDrafter {
-            weights: BlockDrafterWeights::random(cfg, rng),
-            knobs,
-            config: *cfg,
-            rope,
-        })
+        let rope = Rope::new(cfg.hidden, RopeStyle::HalfSplit, knobs.rope_base, None, 4096)?;
+        Ok(BlockDrafter { weights: BlockDrafterWeights::random(cfg, rng), knobs, config: *cfg, rope })
     }
 
-    /// Builds a drafter from loaded weights and knobs, validating the
-    /// shapes against `hidden`/`vocab`.
+    /// Builds a drafter from loaded weights and knobs, validating the shapes against `hidden`/`vocab`.
     ///
     /// # Errors
-    /// [`Error::DimensionMismatch`] / [`Error::InvalidArgument`] /
-    /// [`Error::OutOfRange`] on bad shapes or knob values.
+    /// [`Error::DimensionMismatch`] / [`Error::InvalidArgument`] / [`Error::OutOfRange`] on bad shapes or knob values.
     pub fn from_weights(
         weights: BlockDrafterWeights,
         knobs: BlockKnobs,
@@ -736,15 +596,12 @@ impl BlockDrafter {
         })
     }
 
-    /// The drafter's configuration (draft_layers is the constructor
-    /// argument for random init; loaded drafters report 0 and carry the
-    /// layers in their weights).
+    /// The drafter's configuration (draft_layers is the constructor argument for random init; loaded drafters report 0 and carry the layers in their weights).
     pub fn config(&self) -> &BlockDrafterConfig {
         &self.config
     }
 
-    /// The context feature row of one position: the selected target
-    /// layers' hidden states concatenated (`extract_context_feature`).
+    /// The context feature row of one position: the selected target layers' hidden states concatenated (`extract_context_feature`).
     pub fn context_feature(layers: &[&[f32]]) -> Vec<f32> {
         let mut out = Vec::new();
         for l in layers {
@@ -753,8 +610,7 @@ impl BlockDrafter {
         out
     }
 
-    /// Drafts a block of `k` tokens in **one forward pass** — the DFlash
-    /// parallel drafting primitive.
+    /// Drafts a block of `k` tokens in **one forward pass** — the DFlash parallel drafting primitive.
     ///
     /// * `embedding` — the target's shared embedding table
     ///   (`[vocab, hidden]`, row-major).
@@ -769,9 +625,7 @@ impl BlockDrafter {
     /// * `k` — the number of draft tokens (the block is `k + 1`
     ///   positions: anchor + `k` mask positions).
     ///
-    /// Returns `k` [`DraftToken`]s — argmax picks with full-softmax
-    /// confidence, the same semantics as the DSpark chain drafter, so
-    /// the existing verification path consumes them unchanged.
+    /// Returns `k` [`DraftToken`]s — argmax picks with full-softmax confidence, the same semantics as the DSpark chain drafter, so the existing verification path consumes them unchanged.
     ///
     /// # Errors
     /// Shape/parameter violations; non-finite logits.
@@ -877,11 +731,7 @@ impl BlockDrafter {
             let Some((idx, conf)) = argmax_confidence(&logits) else {
                 return Err(Error::Internal("draft_block: empty logits".into()));
             };
-            out.push(DraftToken {
-                token: idx as u32,
-                confidence: conf,
-                logits,
-            });
+            out.push(DraftToken { token: idx as u32, confidence: conf, logits });
         }
         Ok(out)
     }
@@ -891,10 +741,7 @@ impl BlockDrafter {
 mod tests {
     use super::*;
 
-    /// Golden table generated from the reference formula
-    /// (`z-lab/dflash` `build_target_layer_ids`, Python `round` =
-    /// half-to-even): the `(7, 3)` and `(27, 5)` rows pin the
-    /// half-to-even cases (2.5 -> 2, 7.5 -> 8... 12.5 -> 12).
+    /// Golden table generated from the reference formula (`z-lab/dflash` `build_target_layer_ids`, Python `round` = half-to-even): the `(7, 3)` and `(27, 5)` rows pin the half-to-even cases (2.5 -> 2, 7.5 -> 8... 12.5 -> 12).
     #[test]
     fn target_layer_ids_match_reference() {
         let cases: &[(usize, usize, &[usize])] = &[
@@ -907,20 +754,12 @@ mod tests {
             (7, 3, &[1, 2, 4]),
             (9, 3, &[1, 4, 6]),
             (16, 2, &[1, 13]),
-            (
-                64,
-                16,
-                &[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61],
-            ),
+            (64, 16, &[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61]),
             (29, 3, &[1, 14, 26]),
             (27, 5, &[1, 7, 12, 18, 24]),
         ];
         for &(nt, nd, want) in cases {
-            assert_eq!(
-                build_target_layer_ids(nt, nd),
-                want,
-                "build_target_layer_ids({nt}, {nd})"
-            );
+            assert_eq!(build_target_layer_ids(nt, nd), want, "build_target_layer_ids({nt}, {nd})");
         }
     }
 
@@ -935,12 +774,7 @@ mod tests {
     }
 
     fn tiny() -> BlockDrafter {
-        let cfg = BlockDrafterConfig {
-            hidden: 8,
-            vocab: 32,
-            draft_layers: 2,
-            context_layers: 1,
-        };
+        let cfg = BlockDrafterConfig { hidden: 8, vocab: 32, draft_layers: 2, context_layers: 1 };
         let mut rng = Philox::new(0xDF1A5, 1);
         BlockDrafter::from_config(&cfg, BlockKnobs::default(), &mut rng).unwrap()
     }
@@ -973,12 +807,8 @@ mod tests {
 
         // Parameter violations.
         assert!(d.draft_block(&embedding, 3, &ctx_rows, 0).is_err());
-        assert!(d
-            .draft_block(&embedding, 3, &ctx_rows, MAX_BLOCK_LEN + 1)
-            .is_err());
-        assert!(d
-            .draft_block(&embedding, vocab as u32, &ctx_rows, 4)
-            .is_err());
+        assert!(d.draft_block(&embedding, 3, &ctx_rows, MAX_BLOCK_LEN + 1).is_err());
+        assert!(d.draft_block(&embedding, vocab as u32, &ctx_rows, 4).is_err());
         assert!(d.draft_block(&embedding, 3, &[], 4).is_err());
         let bad = [vec![0.0f32; h + 1]];
         let bad_rows: Vec<&[f32]> = bad.iter().map(|r| r.as_slice()).collect();
@@ -987,16 +817,8 @@ mod tests {
 
     #[test]
     fn mask_token_validation() {
-        let knobs = BlockKnobs {
-            mask_token: 999,
-            ..Default::default()
-        };
-        let cfg = BlockDrafterConfig {
-            hidden: 8,
-            vocab: 32,
-            draft_layers: 1,
-            context_layers: 1,
-        };
+        let knobs = BlockKnobs { mask_token: 999, ..Default::default() };
+        let cfg = BlockDrafterConfig { hidden: 8, vocab: 32, draft_layers: 1, context_layers: 1 };
         let mut rng = Philox::new(1, 1);
         let d = BlockDrafter::from_config(&cfg, knobs, &mut rng).unwrap();
         let embedding = random_matrix(&mut Philox::new(2, 1), 32, 8, 0.05);
@@ -1005,13 +827,7 @@ mod tests {
         assert!(d.draft_block(&embedding, 3, &ctx_rows, 4).is_err());
     }
 
-    /// Dual-source attention, hand-computed on a 2-wide hidden with the
-    /// independent scalar math of the reference: identity projections,
-    /// unit norms, zero MLP, one context row, block = anchor + 1 mask.
-    /// With rope base 1e4 and dim 2 the single inverse frequency is
-    /// `base^0 = 1`, so position `p` rotates the pair by `p` radians —
-    /// recomputed here with `std::f64` trig, independently of the
-    /// rope table.
+    /// Dual-source attention, hand-computed on a 2-wide hidden with the independent scalar math of the reference: identity projections, unit norms, zero MLP, one context row, block = anchor + 1 mask. With rope base 1e4 and dim 2 the single inverse frequency is `base^0 = 1`, so position `p` rotates the pair by `p` radians — recomputed here with `std::f64` trig, independently of the rope table.
     #[test]
     fn dual_source_attention_hand_computed() {
         let h = 2usize;
@@ -1069,8 +885,7 @@ mod tests {
             let dot2 = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
             let scale = 1.0f64 / 2.0f64.sqrt();
             for (i, q) in [q_a, q_m].iter().enumerate() {
-                let mut scores: Vec<f32> =
-                    keys.iter().map(|k| (dot2(*q, *k) * scale) as f32).collect();
+                let mut scores: Vec<f32> = keys.iter().map(|k| (dot2(*q, *k) * scale) as f32).collect();
                 softmax_inplace(&mut scores);
                 let mut out = (0.0f32, 0.0f32);
                 for (j, w) in scores.iter().enumerate() {
@@ -1085,18 +900,11 @@ mod tests {
         let mut scratch = BlockScratch::default();
         layer.forward(&mut x, &ctx, &rope, &mut scratch).unwrap();
         for (got, want) in x.iter().zip(expected.iter()) {
-            assert!(
-                (got - want).abs() < 1e-5,
-                "attention mismatch: got {got}, want {want}"
-            );
+            assert!((got - want).abs() < 1e-5, "attention mismatch: got {got}, want {want}");
         }
     }
 
-    /// The DFlash acceptance rule is the existing verify path: the
-    /// reference's
-    /// `(block[1:] == argmax(rows[:-1])).cumprod(1).sum()` acceptance
-    /// with bonus `argmax(rows[accepted])` equals
-    /// [`crate::verify::verify_greedy`] over `[anchor row, rows..]`.
+    /// The DFlash acceptance rule is the existing verify path: the reference's `(block[1:] == argmax(rows[:-1])).cumprod(1).sum()` acceptance with bonus `argmax(rows[accepted])` equals [`crate::verify::verify_greedy`] over `[anchor row, rows..]`.
     #[test]
     fn block_verification_matches_reference_rule() {
         use crate::verify::verify_greedy;
@@ -1118,11 +926,7 @@ mod tests {
         let all_rows: Vec<Vec<f32>> = want.iter().map(|&t| spike(t)).collect();
         let drafts = block
             .iter()
-            .map(|&t| crate::draft::DraftToken {
-                token: t,
-                confidence: 0.5,
-                logits: spike(t),
-            })
+            .map(|&t| crate::draft::DraftToken { token: t, confidence: 0.5, logits: spike(t) })
             .collect::<Vec<_>>();
         let out = verify_greedy(&drafts, &all_rows).unwrap();
         assert_eq!(out.accepted, 5);
@@ -1162,15 +966,12 @@ mod tests {
         m
     }
 
-    /// RMS magnitude of a 2-vector, eps included (independent
-    /// re-computation of the house `rmsnorm`).
+    /// RMS magnitude of a 2-vector, eps included (independent re-computation of the house `rmsnorm`).
     fn rms2(a: f64, b: f64) -> f64 {
         ((a * a + b * b) / 2.0 + BLOCK_RMS_EPS as f64).sqrt()
     }
 
-    /// The full module round trip: draft a block, verify against a
-    /// synthetic all-accepting target, confirm the committed length and
-    /// the rollback math (the reference loop's `produced` accounting).
+    /// The full module round trip: draft a block, verify against a synthetic all-accepting target, confirm the committed length and the rollback math (the reference loop's `produced` accounting).
     #[test]
     fn block_round_trip_all_accepting() {
         use crate::verify::{backtrack_steps, verify_greedy};

@@ -1,5 +1,4 @@
-//! Grouped FP8 NT GEMMs for MoE layers (DeepGEMM m-grouped layouts) plus
-//! the contiguous-layout alignment helpers.
+//! Grouped FP8 NT GEMMs for MoE layers (DeepGEMM m-grouped layouts) plus the contiguous-layout alignment helpers.
 //!
 //! * **Contiguous** ([`m_grouped_fp8_gemm_nt_contiguous`]) — MoE prefill:
 //!   tokens of each expert are stacked along M; `m_indices[i]` names the
@@ -16,18 +15,14 @@ use deepinfer_core::format::e8m0_to_f32;
 use deepinfer_core::{ensure, Result};
 use std::sync::Arc;
 
-/// The M/K alignment required for the contiguous grouped layout
-/// (DeepGEMM: 128). Each group's row count in
-/// [`m_grouped_fp8_gemm_nt_contiguous`] must be a multiple of this value.
+/// The M/K alignment required for the contiguous grouped layout (DeepGEMM: 128). Each group's row count in [`m_grouped_fp8_gemm_nt_contiguous`] must be a multiple of this value.
 pub fn get_mk_alignment_for_contiguous_layout() -> usize {
     128
 }
 
-/// Pads a token count up to the contiguous-layout alignment:
-/// `ceil(tokens / alignment) * alignment` (saturating on overflow).
+/// Pads a token count up to the contiguous-layout alignment: `ceil(tokens / alignment) * alignment` (saturating on overflow).
 ///
-/// `alignment <= 1` is a no-op (returns `tokens` unchanged); this keeps the
-/// function total and panic-free for degenerate alignments.
+/// `alignment <= 1` is a no-op (returns `tokens` unchanged); this keeps the function total and panic-free for degenerate alignments.
 pub fn pad_to_alignment(tokens: usize, alignment: usize) -> usize {
     if alignment <= 1 {
         tokens
@@ -38,17 +33,9 @@ pub fn pad_to_alignment(tokens: usize, alignment: usize) -> usize {
 
 /// Grouped-contiguous FP8 NT GEMM (MoE prefill, DeepGEMM layout).
 ///
-/// `a`: `[m, k]` e4m3 with `a_sf`: `[m, k/128]` e8m0;
-/// `m_indices[i]`: group (expert) of row `i` (`m_indices.len() == m`);
-/// `b`: `[num_groups, n, k]` e4m3 with
-/// `b_sf`: `[num_groups, ceil(n/128), k/128]` e8m0.
-/// Row `i` is multiplied against `b[m_indices[i]]` with the same
-/// fine-grained scaling as [`crate::fp8_gemm_nt`]. Returns `[m, n]` f32.
+/// `a`: `[m, k]` e4m3 with `a_sf`: `[m, k/128]` e8m0; `m_indices[i]`: group (expert) of row `i` (`m_indices.len() == m`); `b`: `[num_groups, n, k]` e4m3 with `b_sf`: `[num_groups, ceil(n/128), k/128]` e8m0. Row `i` is multiplied against `b[m_indices[i]]` with the same fine-grained scaling as [`crate::fp8_gemm_nt`]. Returns `[m, n]` f32.
 ///
-/// Group rows must be **contiguous** along M and each group's row count
-/// must be a **multiple of** [`get_mk_alignment_for_contiguous_layout`]
-/// (128) — DeepGEMM's contiguous-layout contract. Groups may appear in any
-/// order along M and may be empty.
+/// Group rows must be **contiguous** along M and each group's row count must be a **multiple of** [`get_mk_alignment_for_contiguous_layout`] (128) — DeepGEMM's contiguous-layout contract. Groups may appear in any order along M and may be empty.
 ///
 /// # Errors
 ///
@@ -73,41 +60,17 @@ pub fn m_grouped_fp8_gemm_nt_contiguous(
     let out_len = prod(m, n, "m*n")?;
     let nb = n.div_ceil(SF_GROUP_K);
     let b_len = prod(prod(num_groups, n, "num_groups*n")?, k, "num_groups*n*k")?;
-    let bsf_len = prod(
-        prod(num_groups, nb, "num_groups*n_blocks")?,
-        kb,
-        "group scale count",
-    )?;
-    ensure!(
-        a.len() == mk,
-        DimensionMismatch,
-        "a has {} bytes, expected m*k = {mk}",
-        a.len()
-    );
-    ensure!(
-        a_sf.len() == asf_len,
-        DimensionMismatch,
-        "a_sf has {} scales, expected m*(k/128) = {asf_len}",
-        a_sf.len()
-    );
-    ensure!(
-        b.len() == b_len,
-        DimensionMismatch,
-        "b has {} bytes, expected num_groups*n*k = {b_len}",
-        b.len()
-    );
+    let bsf_len = prod(prod(num_groups, nb, "num_groups*n_blocks")?, kb, "group scale count")?;
+    ensure!(a.len() == mk, DimensionMismatch, "a has {} bytes, expected m*k = {mk}", a.len());
+    ensure!(a_sf.len() == asf_len, DimensionMismatch, "a_sf has {} scales, expected m*(k/128) = {asf_len}", a_sf.len());
+    ensure!(b.len() == b_len, DimensionMismatch, "b has {} bytes, expected num_groups*n*k = {b_len}", b.len());
     ensure!(
         b_sf.len() == bsf_len,
         DimensionMismatch,
         "b_sf has {} scales, expected num_groups*ceil(n/128)*(k/128) = {bsf_len}",
         b_sf.len()
     );
-    ensure!(
-        m_indices.len() == m,
-        DimensionMismatch,
-        "m_indices has {} entries, expected m = {m}",
-        m_indices.len()
-    );
+    ensure!(m_indices.len() == m, DimensionMismatch, "m_indices has {} entries, expected m = {m}", m_indices.len());
 
     // Range, contiguity and alignment validation per group.
     let mut first = vec![usize::MAX; num_groups];
@@ -115,11 +78,7 @@ pub fn m_grouped_fp8_gemm_nt_contiguous(
     let mut counts = vec![0usize; num_groups];
     for (i, &g) in m_indices.iter().enumerate() {
         let g = g as usize;
-        ensure!(
-            g < num_groups,
-            OutOfRange,
-            "m_indices[{i}] = {g} is out of range (num_groups = {num_groups})"
-        );
+        ensure!(g < num_groups, OutOfRange, "m_indices[{i}] = {g} is out of range (num_groups = {num_groups})");
         counts[g] += 1;
         if first[g] == usize::MAX {
             first[g] = i;
@@ -173,17 +132,9 @@ pub fn m_grouped_fp8_gemm_nt_contiguous(
     Ok(out)
 }
 
-/// Grouped-masked FP8 NT GEMM (MoE decode / CUDA-graph style, DeepGEMM
-/// layout).
+/// Grouped-masked FP8 NT GEMM (MoE decode / CUDA-graph style, DeepGEMM layout).
 ///
-/// `a`: `[num_groups, m_max, k]` e4m3 with
-/// `a_sf`: `[num_groups, m_max, k/128]` e8m0;
-/// `b`: `[num_groups, n, k]` e4m3 with
-/// `b_sf`: `[num_groups, ceil(n/128), k/128]` e8m0;
-/// `masked_m[g] <= m_max` valid rows per group. Only rows `[0, masked_m[g])`
-/// of each group are computed (invalid rows are ignored); the output is
-/// `[num_groups, m_max, n]` f32 with rows `>= masked_m[g]` set to zero.
-/// Scaling semantics match [`crate::fp8_gemm_nt`].
+/// `a`: `[num_groups, m_max, k]` e4m3 with `a_sf`: `[num_groups, m_max, k/128]` e8m0; `b`: `[num_groups, n, k]` e4m3 with `b_sf`: `[num_groups, ceil(n/128), k/128]` e8m0; `masked_m[g] <= m_max` valid rows per group. Only rows `[0, masked_m[g])` of each group are computed (invalid rows are ignored); the output is `[num_groups, m_max, n]` f32 with rows `>= masked_m[g]` set to zero. Scaling semantics match [`crate::fp8_gemm_nt`].
 ///
 /// # Errors
 ///
@@ -215,30 +166,16 @@ pub fn m_grouped_fp8_gemm_nt_masked(
         masked_m.len()
     );
     for (g, &mm) in masked_m.iter().enumerate() {
-        ensure!(
-            mm <= m_max,
-            OutOfRange,
-            "masked_m[{g}] = {mm} exceeds m_max = {m_max}"
-        );
+        ensure!(mm <= m_max, OutOfRange, "masked_m[{g}] = {mm} exceeds m_max = {m_max}");
     }
-    ensure!(
-        a.len() == a_len,
-        DimensionMismatch,
-        "a has {} bytes, expected num_groups*m_max*k = {a_len}",
-        a.len()
-    );
+    ensure!(a.len() == a_len, DimensionMismatch, "a has {} bytes, expected num_groups*m_max*k = {a_len}", a.len());
     ensure!(
         a_sf.len() == asf_len,
         DimensionMismatch,
         "a_sf has {} scales, expected num_groups*m_max*(k/128) = {asf_len}",
         a_sf.len()
     );
-    ensure!(
-        b.len() == b_len,
-        DimensionMismatch,
-        "b has {} bytes, expected num_groups*n*k = {b_len}",
-        b.len()
-    );
+    ensure!(b.len() == b_len, DimensionMismatch, "b has {} bytes, expected num_groups*n*k = {b_len}", b.len());
     ensure!(
         b_sf.len() == bsf_len,
         DimensionMismatch,
@@ -301,21 +238,9 @@ mod tests {
         assert_eq!(pad_to_alignment(usize::MAX, 128), usize::MAX); // saturates, no panic
     }
 
-    /// Builds grouped-contiguous inputs: `layout` gives the group id of each
-    /// 128-row block along M; group ids must be distinct (contiguity
-    /// contract), but may leave some groups empty.
-    fn run_contiguous(
-        rng: &mut Philox,
-        layout: &[u32],
-        n: usize,
-        k: usize,
-    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
-        let num_groups = layout
-            .iter()
-            .copied()
-            .max()
-            .map(|g| g as usize + 1)
-            .unwrap_or(0);
+    /// Builds grouped-contiguous inputs: `layout` gives the group id of each 128-row block along M; group ids must be distinct (contiguity contract), but may leave some groups empty.
+    fn run_contiguous(rng: &mut Philox, layout: &[u32], n: usize, k: usize) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        let num_groups = layout.iter().copied().max().map(|g| g as usize + 1).unwrap_or(0);
         let m = layout.len() * 128;
         let a = random_matrix(rng, m, k, 1.0);
         let mut bq_all = Vec::new();
@@ -331,9 +256,7 @@ mod tests {
         for &g in layout {
             m_indices.extend(std::iter::repeat_n(g, 128));
         }
-        let out = m_grouped_fp8_gemm_nt_contiguous(
-            &aq, &asf, &bq_all, &bsf_all, &m_indices, m, n, k, num_groups,
-        )?;
+        let out = m_grouped_fp8_gemm_nt_contiguous(&aq, &asf, &bq_all, &bsf_all, &m_indices, m, n, k, num_groups)?;
         // Expected: per-group dense GEMMs on the group's row slice.
         let mut expected = Vec::new();
         for (bi, &g) in layout.iter().enumerate() {
@@ -395,41 +318,13 @@ mod tests {
         for &g in &[0u32, 1, 0, 1] {
             mi.extend(std::iter::repeat_n(g, 128));
         }
-        assert!(
-            m_grouped_fp8_gemm_nt_contiguous(&aq, &asf, &bq, &bsf, &mi, 256, n, k, num_groups)
-                .is_err()
-        );
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq, &asf, &bq, &bsf, &mi, 256, n, k, num_groups).is_err());
         // k not a multiple of 128.
         let mi4 = vec![0u32; 256];
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq, &asf, &bq, &bsf, &mi4, 256, n, 127, num_groups
-        )
-        .is_err());
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq, &asf, &bq, &bsf, &mi4, 256, n, 127, num_groups).is_err());
         // Buffer length mismatches.
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq[..mk - 1],
-            &asf,
-            &bq,
-            &bsf,
-            &mi4,
-            256,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq,
-            &asf[..255],
-            &bq,
-            &bsf,
-            &mi4,
-            256,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq[..mk - 1], &asf, &bq, &bsf, &mi4, 256, n, k, num_groups).is_err());
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq, &asf[..255], &bq, &bsf, &mi4, 256, n, k, num_groups).is_err());
         assert!(m_grouped_fp8_gemm_nt_contiguous(
             &aq,
             &asf,
@@ -442,46 +337,21 @@ mod tests {
             num_groups
         )
         .is_err());
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq,
-            &asf,
-            &bq,
-            &bsf[..bsf.len() - 1],
-            &mi4,
-            256,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq, &asf, &bq, &bsf[..bsf.len() - 1], &mi4, 256, n, k, num_groups)
+            .is_err());
         // Unaligned group row count: 100 rows of group 0 (m = 100).
         let a100 = random_matrix(&mut rng, 100, k, 1.0);
         let (aq100, asf100) = quantize_per_token_group(&a100, k, 128)?;
         let mi100 = vec![0u32; 100];
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq100, &asf100, &bq, &bsf, &mi100, 100, n, k, num_groups
-        )
-        .is_err());
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq100, &asf100, &bq, &bsf, &mi100, 100, n, k, num_groups).is_err());
         // Index out of range and m_indices length mismatch (m = 128).
         let a128 = random_matrix(&mut rng, 128, k, 1.0);
         let (aq128, asf128) = quantize_per_token_group(&a128, k, 128)?;
         let mi3 = vec![5u32; 128];
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq128, &asf128, &bq, &bsf, &mi3, 128, n, k, num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_contiguous(
-            &aq128,
-            &asf128,
-            &bq,
-            &bsf,
-            &mi3[..127],
-            128,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
+        assert!(m_grouped_fp8_gemm_nt_contiguous(&aq128, &asf128, &bq, &bsf, &mi3, 128, n, k, num_groups).is_err());
+        assert!(
+            m_grouped_fp8_gemm_nt_contiguous(&aq128, &asf128, &bq, &bsf, &mi3[..127], 128, n, k, num_groups).is_err()
+        );
         Ok(())
     }
 
@@ -500,9 +370,7 @@ mod tests {
             bq_all.extend_from_slice(&bq);
             bsf_all.extend_from_slice(&bsf);
         }
-        let out = m_grouped_fp8_gemm_nt_masked(
-            &aq, &asf, &bq_all, &bsf_all, &masked_m, m_max, n, k, num_groups,
-        )?;
+        let out = m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq_all, &bsf_all, &masked_m, m_max, n, k, num_groups)?;
         assert_eq!(out.len(), num_groups * m_max * n);
         let nb = n.div_ceil(128);
         for g in 0..num_groups {
@@ -513,8 +381,7 @@ mod tests {
                 } else {
                     // Dense reference on the same valid rows.
                     let a_row = &aq[(g * m_max + i) * k..(g * m_max + i + 1) * k];
-                    let asf_row =
-                        &asf[(g * m_max + i) * (k / 128)..(g * m_max + i + 1) * (k / 128)];
+                    let asf_row = &asf[(g * m_max + i) * (k / 128)..(g * m_max + i + 1) * (k / 128)];
                     let b_g = &bq_all[g * n * k..(g + 1) * n * k];
                     let bsf_g = &bsf_all[g * nb * (k / 128)..(g + 1) * nb * (k / 128)];
                     let dense = fp8_gemm_nt(a_row, asf_row, b_g, bsf_g, 1, n, k, None)?;
@@ -523,9 +390,7 @@ mod tests {
             }
         }
         // Determinism.
-        let out2 = m_grouped_fp8_gemm_nt_masked(
-            &aq, &asf, &bq_all, &bsf_all, &masked_m, m_max, n, k, num_groups,
-        )?;
+        let out2 = m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq_all, &bsf_all, &masked_m, m_max, n, k, num_groups)?;
         assert_eq!(out, out2);
         Ok(())
     }
@@ -546,73 +411,17 @@ mod tests {
             bsf.extend_from_slice(&bsf_g);
         }
         let masked = [2usize, 4];
-        let ok =
-            m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq, &bsf, &masked, m_max, n, k, num_groups);
+        let ok = m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq, &bsf, &masked, m_max, n, k, num_groups);
         assert!(ok.is_ok());
-        assert!(m_grouped_fp8_gemm_nt_masked(
-            &aq,
-            &asf,
-            &bq,
-            &bsf,
-            &masked[..1],
-            m_max,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_masked(
-            &aq,
-            &asf,
-            &bq,
-            &bsf,
-            &[5, 1],
-            m_max,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_masked(
-            &aq, &asf, &bq, &bsf, &masked, m_max, n, 127, num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_masked(
-            &aq[..aq.len() - 1],
-            &asf,
-            &bq,
-            &bsf,
-            &masked,
-            m_max,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_masked(
-            &aq,
-            &asf[..asf.len() - 1],
-            &bq,
-            &bsf,
-            &masked,
-            m_max,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
-        assert!(m_grouped_fp8_gemm_nt_masked(
-            &aq,
-            &asf,
-            &bq,
-            &bsf[..bsf.len() - 1],
-            &masked,
-            m_max,
-            n,
-            k,
-            num_groups
-        )
-        .is_err());
+        assert!(m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq, &bsf, &masked[..1], m_max, n, k, num_groups).is_err());
+        assert!(m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq, &bsf, &[5, 1], m_max, n, k, num_groups).is_err());
+        assert!(m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq, &bsf, &masked, m_max, n, 127, num_groups).is_err());
+        assert!(m_grouped_fp8_gemm_nt_masked(&aq[..aq.len() - 1], &asf, &bq, &bsf, &masked, m_max, n, k, num_groups)
+            .is_err());
+        assert!(m_grouped_fp8_gemm_nt_masked(&aq, &asf[..asf.len() - 1], &bq, &bsf, &masked, m_max, n, k, num_groups)
+            .is_err());
+        assert!(m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq, &bsf[..bsf.len() - 1], &masked, m_max, n, k, num_groups)
+            .is_err());
         Ok(())
     }
 
@@ -644,9 +453,7 @@ mod tests {
             let m_max = rng.uniform_usize(1, 6);
             let n = rng.uniform_usize(2, 7);
             let k = 128 * rng.uniform_usize(1, 2);
-            let masked_m: Vec<usize> = (0..num_groups)
-                .map(|_| rng.uniform_usize(0, m_max + 1))
-                .collect();
+            let masked_m: Vec<usize> = (0..num_groups).map(|_| rng.uniform_usize(0, m_max + 1)).collect();
             let a = random_matrix(rng, num_groups * m_max, k, 1.0);
             let (aq, asf) = quantize_per_token_group(&a, k, 128)?;
             let mut bq_all = Vec::new();
@@ -657,23 +464,16 @@ mod tests {
                 bq_all.extend_from_slice(&bq);
                 bsf_all.extend_from_slice(&bsf);
             }
-            let out = m_grouped_fp8_gemm_nt_masked(
-                &aq, &asf, &bq_all, &bsf_all, &masked_m, m_max, n, k, num_groups,
-            )?;
+            let out = m_grouped_fp8_gemm_nt_masked(&aq, &asf, &bq_all, &bsf_all, &masked_m, m_max, n, k, num_groups)?;
             let nb = n.div_ceil(128);
             for g in 0..num_groups {
                 for i in 0..m_max {
                     let row = &out[(g * m_max + i) * n..(g * m_max + i + 1) * n];
                     if i >= masked_m[g] {
-                        ensure!(
-                            row.iter().all(|&v| v == 0.0),
-                            Internal,
-                            "row ({g},{i}) not zero"
-                        );
+                        ensure!(row.iter().all(|&v| v == 0.0), Internal, "row ({g},{i}) not zero");
                     } else {
                         let a_row = &aq[(g * m_max + i) * k..(g * m_max + i + 1) * k];
-                        let asf_row =
-                            &asf[(g * m_max + i) * (k / 128)..(g * m_max + i + 1) * (k / 128)];
+                        let asf_row = &asf[(g * m_max + i) * (k / 128)..(g * m_max + i + 1) * (k / 128)];
                         let b_g = &bq_all[g * n * k..(g + 1) * n * k];
                         let bsf_g = &bsf_all[g * nb * (k / 128)..(g + 1) * nb * (k / 128)];
                         let dense = fp8_gemm_nt(a_row, asf_row, b_g, bsf_g, 1, n, k, None)?;

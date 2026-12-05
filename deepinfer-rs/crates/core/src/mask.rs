@@ -1,6 +1,4 @@
-//! Vocabulary-sized boolean masks for structured-output-constrained
-//! decoding (produced by `deepinfer-grammar`, consumed by
-//! `deepinfer-sampler` and the runtime).
+//! Vocabulary-sized boolean masks for structured-output-constrained decoding (produced by `deepinfer-grammar`, consumed by `deepinfer-sampler` and the runtime).
 
 /// A compact bitset over token ids `[0, vocab)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,20 +17,12 @@ impl TokenMask {
             let last = words - 1;
             bits[last] &= (1u64 << (vocab % 64)) - 1;
         }
-        TokenMask {
-            bits,
-            vocab,
-            any_set: vocab > 0,
-        }
+        TokenMask { bits, vocab, any_set: vocab > 0 }
     }
 
     /// No tokens allowed.
     pub fn zeros(vocab: usize) -> TokenMask {
-        TokenMask {
-            bits: vec![0; vocab.div_ceil(64)],
-            vocab,
-            any_set: false,
-        }
+        TokenMask { bits: vec![0; vocab.div_ceil(64)], vocab, any_set: false }
     }
 
     /// Vocabulary size.
@@ -43,11 +33,7 @@ impl TokenMask {
     /// Allows token `id`.
     pub fn set(&mut self, id: u32) {
         let id = id as usize;
-        assert!(
-            id < self.vocab,
-            "token id {id} out of vocab {vocab}",
-            vocab = self.vocab
-        );
+        assert!(id < self.vocab, "token id {id} out of vocab {vocab}", vocab = self.vocab);
         self.bits[id / 64] |= 1u64 << (id % 64);
         self.any_set = true;
     }
@@ -93,13 +79,7 @@ impl TokenMask {
             .iter()
             .enumerate()
             .flat_map(|(wi, &word)| {
-                (0..64).filter_map(move |b| {
-                    if (word >> b) & 1 == 1 {
-                        Some((wi * 64 + b) as u32)
-                    } else {
-                        None
-                    }
-                })
+                (0..64).filter_map(move |b| if (word >> b) & 1 == 1 { Some((wi * 64 + b) as u32) } else { None })
             })
             .take_while(|id| (*id as usize) < self.vocab)
     }

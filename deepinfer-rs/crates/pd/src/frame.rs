@@ -1,25 +1,18 @@
 //! Length-prefixed frame codec for the P/D byte streams.
 //!
-//! Wire form: `u32 little-endian payload length` + payload. The reader
-//! enforces a caller-configurable maximum frame size and never
-//! allocates beyond the bytes actually received, so a hostile peer
-//! cannot wedge the reader thread with an oversized length declaration
-//! (the same denial-of-service posture as the HTTP parser).
+//! Wire form: `u32 little-endian payload length` + payload. The reader enforces a caller-configurable maximum frame size and never allocates beyond the bytes actually received, so a hostile peer cannot wedge the reader thread with an oversized length declaration (the same denial-of-service posture as the HTTP parser).
 
 use std::io::{Read, Write};
 
 use deepinfer_core::{ensure, Error, Result};
 
-/// Default maximum frame payload (a paged block of the production
-/// engine's pools with FP8 KV is a few MiB; 256 MiB leaves room for
-/// whole-prompt snapshot units of very long contexts).
+/// Default maximum frame payload (a paged block of the production engine's pools with FP8 KV is a few MiB; 256 MiB leaves room for whole-prompt snapshot units of very long contexts).
 pub const DEFAULT_MAX_FRAME: usize = 256 << 20;
 
 /// Writes one frame.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::Io`] on stream failure or a payload over
-/// `u32::MAX`.
+/// [`deepinfer_core::Error::Io`] on stream failure or a payload over `u32::MAX`.
 pub fn write_frame<W: Write + ?Sized>(w: &mut W, payload: &[u8]) -> Result<()> {
     ensure!(
         payload.len() <= u32::MAX as usize,
@@ -28,37 +21,25 @@ pub fn write_frame<W: Write + ?Sized>(w: &mut W, payload: &[u8]) -> Result<()> {
         payload.len()
     );
     let hdr = (payload.len() as u32).to_le_bytes();
-    w.write_all(&hdr)
-        .and_then(|_| w.write_all(payload))
-        .map_err(|e| Error::Io(format!("pd frame write: {e}")))?;
-    w.flush()
-        .map_err(|e| Error::Io(format!("pd frame flush: {e}")))
+    w.write_all(&hdr).and_then(|_| w.write_all(payload)).map_err(|e| Error::Io(format!("pd frame write: {e}")))?;
+    w.flush().map_err(|e| Error::Io(format!("pd frame flush: {e}")))
 }
 
 /// Reads one frame, enforcing `max` as the payload cap.
 ///
-/// A declared length beyond `max` fails immediately without reading
-/// the body. A clean EOF before the first header byte returns `Ok(None)`
-/// (an orderly peer shutdown); EOF mid-header or mid-payload is an
-/// error (a truncated transfer).
+/// A declared length beyond `max` fails immediately without reading the body. A clean EOF before the first header byte returns `Ok(None)` (an orderly peer shutdown); EOF mid-header or mid-payload is an error (a truncated transfer).
 ///
 /// # Errors
-/// [`deepinfer_core::Error::Io`] on stream failure or truncation;
-/// [`deepinfer_core::Error::CapacityExceeded`] past the frame cap.
+/// [`deepinfer_core::Error::Io`] on stream failure or truncation; [`deepinfer_core::Error::CapacityExceeded`] past the frame cap.
 pub fn read_frame<R: Read + ?Sized>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>> {
     let mut hdr = [0u8; 4];
     if !read_exact_or_eof(r, &mut hdr)? {
         return Ok(None);
     }
     let len = u32::from_le_bytes(hdr) as usize;
-    ensure!(
-        len <= max,
-        CapacityExceeded,
-        "pd frame declares {len} bytes, cap is {max}"
-    );
+    ensure!(len <= max, CapacityExceeded, "pd frame declares {len} bytes, cap is {max}");
     let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .map_err(|e| Error::Io(format!("pd frame body truncated ({e})")))?;
+    r.read_exact(&mut buf).map_err(|e| Error::Io(format!("pd frame body truncated ({e})")))?;
     Ok(Some(buf))
 }
 
@@ -108,10 +89,7 @@ mod tests {
         let mut cur = std::io::Cursor::new(buf);
         assert_eq!(read_frame(&mut cur, 1024).unwrap().unwrap(), b"hello");
         assert_eq!(read_frame(&mut cur, 1024).unwrap().unwrap(), b"");
-        assert_eq!(
-            read_frame(&mut cur, 1024).unwrap().unwrap(),
-            vec![0xffu8; 1000]
-        );
+        assert_eq!(read_frame(&mut cur, 1024).unwrap().unwrap(), vec![0xffu8; 1000]);
         assert!(read_frame(&mut cur, 1024).unwrap().is_none(), "clean EOF");
     }
 

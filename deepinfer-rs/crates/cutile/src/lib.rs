@@ -1,16 +1,8 @@
-//! Pure-Rust GPU kernels for DeepInfer-rs, built on [CUDA Rust] /
-//! [cuTile Rust] (`cutile`).
+//! Pure-Rust GPU kernels for DeepInfer-rs, built on [CUDA Rust] / [cuTile Rust] (`cutile`).
 //!
 //! # Why cuTile
 //!
-//! Every kernel in this crate is authored in Rust and compiled by the cuTile
-//! proc-macro into CUDA Tile IR, which NVIDIA's `tileiras` assembler lowers to
-//! GPU code for the target architecture at first launch (JIT). There is no
-//! C/C++ source, no NVRTC, no `nvcc`: the *entire* inference kernel stack —
-//! tensor-core GEMMs, attention, quantization, routing — is Rust that type
-//! checks on the host and JITs on the device. This supersedes the
-//! NVRTC/hipRTC-based `deepinfer-kernels` crate for NVIDIA targets, which
-//! remains available as the AMD MI335X (HIP) fallback.
+//! Every kernel in this crate is authored in Rust and compiled by the cuTile proc-macro into CUDA Tile IR, which NVIDIA's `tileiras` assembler lowers to GPU code for the target architecture at first launch (JIT). There is no C/C++ source, no NVRTC, no `nvcc`: the *entire* inference kernel stack — tensor-core GEMMs, attention, quantization, routing — is Rust that type checks on the host and JITs on the device. This supersedes the NVRTC/hipRTC-based `deepinfer-kernels` crate for NVIDIA targets, which remains available as the AMD MI335X (HIP) fallback.
 //!
 //! # Operator inventory (DeepSeek V4.1-Flash)
 //!
@@ -38,13 +30,7 @@
 //!
 //! # Safety model
 //!
-//! Hot kernels use the Tile-IR `unchecked_accesses` waiver (generated as
-//! `unsafe fn`); every host entry point in [`ops`] re-validates shapes,
-//! strides and divisibility before launching, mirroring the CPU crates'
-//! validate-then-compute structure. The crate-level lint is
-//! `unsafe_code = "deny"` with per-module `#[allow(unsafe_code)]` and SAFETY
-//! proofs, identical to [`deepinfer_gpu`]'s audited-boundary policy. All
-//! public APIs are safe to call.
+//! Hot kernels use the Tile-IR `unchecked_accesses` waiver (generated as `unsafe fn`); every host entry point in [`ops`] re-validates shapes, strides and divisibility before launching, mirroring the CPU crates' validate-then-compute structure. The crate-level lint is `unsafe_code = "deny"` with per-module `#[allow(unsafe_code)]` and SAFETY proofs, identical to [`deepinfer_gpu`]'s audited-boundary policy. All public APIs are safe to call.
 //!
 //! # Build / run
 //!
@@ -53,8 +39,7 @@
 //! * Run: NVIDIA GPU with CUDA 13.3+ driver; sm_80 … sm_121 supported,
 //!   tuned for sm_100 (GB200 NVL72) and sm_103 (GB300 / B300 NVL72).
 //!
-//! [CUDA Rust]: https://github.com/NVIDIA/cuda-rust
-//! [cuTile Rust]: https://nvidia.github.io/cuda-rust/cutile/
+//! [CUDA Rust]: https://github.com/NVIDIA/cuda-rust [cuTile Rust]: https://nvidia.github.io/cuda-rust/cutile/
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

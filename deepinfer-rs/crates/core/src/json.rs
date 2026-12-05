@@ -1,9 +1,6 @@
 //! Minimal, allocation-bounded JSON parser and serializer.
 //!
-//! Used for checkpoint `config.json`, safetensors headers, tokenizer
-//! configs and structured-output `so_args`. Hardened against
-//! denial-of-service: recursion depth and nesting are bounded, all
-//! indexing is checked, and the parser never panics.
+//! Used for checkpoint `config.json`, safetensors headers, tokenizer configs and structured-output `so_args`. Hardened against denial-of-service: recursion depth and nesting are bounded, all indexing is checked, and the parser never panics.
 use crate::ensure;
 
 use crate::error::{Error, Result};
@@ -36,19 +33,11 @@ pub enum Json {
 impl Json {
     /// Parses `text` (whole input must be valid JSON).
     pub fn parse(text: &str) -> Result<Json> {
-        let mut p = Parser {
-            bytes: text.as_bytes(),
-            pos: 0,
-        };
+        let mut p = Parser { bytes: text.as_bytes(), pos: 0 };
         p.skip_ws();
         let v = p.value(0)?;
         p.skip_ws();
-        ensure!(
-            p.pos == p.bytes.len(),
-            Checkpoint,
-            "trailing characters at offset {}",
-            p.pos
-        );
+        ensure!(p.pos == p.bytes.len(), Checkpoint, "trailing characters at offset {}", p.pos);
         Ok(v)
     }
 
@@ -99,9 +88,7 @@ impl Json {
         match self {
             Json::U64(v) => Some(*v),
             Json::I64(v) if *v >= 0 => Some(*v as u64),
-            Json::F64(v) if *v >= 0.0 && v.fract() == 0.0 && *v <= u64::MAX as f64 => {
-                Some(*v as u64)
-            }
+            Json::F64(v) if *v >= 0.0 && v.fract() == 0.0 && *v <= u64::MAX as f64 => Some(*v as u64),
             _ => None,
         }
     }
@@ -220,9 +207,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
             self.pos += 1;
         }
     }
@@ -232,23 +217,13 @@ impl Parser<'_> {
     }
 
     fn expect(&mut self, b: u8) -> Result<()> {
-        ensure!(
-            self.peek() == Some(b),
-            Checkpoint,
-            "expected '{}' at offset {}",
-            b as char,
-            self.pos
-        );
+        ensure!(self.peek() == Some(b), Checkpoint, "expected '{}' at offset {}", b as char, self.pos);
         self.pos += 1;
         Ok(())
     }
 
     fn value(&mut self, depth: usize) -> Result<Json> {
-        ensure!(
-            depth <= MAX_DEPTH,
-            CapacityExceeded,
-            "json nesting exceeds {MAX_DEPTH}"
-        );
+        ensure!(depth <= MAX_DEPTH, CapacityExceeded, "json nesting exceeds {MAX_DEPTH}");
         match self.peek() {
             Some(b'{') => self.object(depth),
             Some(b'[') => self.array(depth),
@@ -257,18 +232,14 @@ impl Parser<'_> {
             Some(b'f') => self.literal(b"false", Json::Bool(false)),
             Some(b'n') => self.literal(b"null", Json::Null),
             Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
-            Some(c) => Err(Error::Checkpoint(format!(
-                "unexpected byte '{}' at offset {}",
-                c as char, self.pos
-            ))),
+            Some(c) => Err(Error::Checkpoint(format!("unexpected byte '{}' at offset {}", c as char, self.pos))),
             None => Err(Error::Checkpoint("unexpected end of json".into())),
         }
     }
 
     fn literal(&mut self, lit: &[u8], v: Json) -> Result<Json> {
         ensure!(
-            self.bytes.len() - self.pos >= lit.len()
-                && &self.bytes[self.pos..self.pos + lit.len()] == lit,
+            self.bytes.len() - self.pos >= lit.len() && &self.bytes[self.pos..self.pos + lit.len()] == lit,
             Checkpoint,
             "invalid literal at offset {}",
             self.pos
@@ -302,12 +273,7 @@ impl Parser<'_> {
                     self.pos += 1;
                     return Ok(Json::Obj(pairs));
                 }
-                _ => {
-                    return Err(Error::Checkpoint(format!(
-                        "expected ',' or '}}' at offset {}",
-                        self.pos
-                    )))
-                }
+                _ => return Err(Error::Checkpoint(format!("expected ',' or '}}' at offset {}", self.pos))),
             }
         }
     }
@@ -332,12 +298,7 @@ impl Parser<'_> {
                     self.pos += 1;
                     return Ok(Json::Arr(items));
                 }
-                _ => {
-                    return Err(Error::Checkpoint(format!(
-                        "expected ',' or ']' at offset {}",
-                        self.pos
-                    )))
-                }
+                _ => return Err(Error::Checkpoint(format!("expected ',' or ']' at offset {}", self.pos))),
             }
         }
     }
@@ -346,16 +307,12 @@ impl Parser<'_> {
         self.expect(b'"')?;
         let mut out = String::new();
         loop {
-            let b = self
-                .peek()
-                .ok_or_else(|| Error::Checkpoint("unterminated string".into()))?;
+            let b = self.peek().ok_or_else(|| Error::Checkpoint("unterminated string".into()))?;
             self.pos += 1;
             match b {
                 b'"' => return Ok(out),
                 b'\\' => {
-                    let e = self
-                        .peek()
-                        .ok_or_else(|| Error::Checkpoint("unterminated escape".into()))?;
+                    let e = self.peek().ok_or_else(|| Error::Checkpoint("unterminated escape".into()))?;
                     self.pos += 1;
                     match e {
                         b'"' => out.push('"'),
@@ -377,36 +334,23 @@ impl Parser<'_> {
                                     self.pos
                                 );
                                 self.pos += 1;
-                                ensure!(
-                                    self.peek() == Some(b'u'),
-                                    Checkpoint,
-                                    "expected low surrogate"
-                                );
+                                ensure!(self.peek() == Some(b'u'), Checkpoint, "expected low surrogate");
                                 self.pos += 1;
                                 let lo = self.hex4()?;
-                                ensure!(
-                                    (0xDC00..0xE000).contains(&lo),
-                                    Checkpoint,
-                                    "invalid low surrogate"
-                                );
+                                ensure!((0xDC00..0xE000).contains(&lo), Checkpoint, "invalid low surrogate");
                                 let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                                out.push(char::from_u32(c).ok_or_else(|| {
-                                    Error::Checkpoint("invalid codepoint".into())
-                                })?);
+                                out.push(
+                                    char::from_u32(c).ok_or_else(|| Error::Checkpoint("invalid codepoint".into()))?,
+                                );
                             } else if (0xDC00..0xE000).contains(&cp) {
                                 return Err(Error::Checkpoint("lone low surrogate".into()));
                             } else {
-                                out.push(char::from_u32(cp).ok_or_else(|| {
-                                    Error::Checkpoint("invalid codepoint".into())
-                                })?);
+                                out.push(
+                                    char::from_u32(cp).ok_or_else(|| Error::Checkpoint("invalid codepoint".into()))?,
+                                );
                             }
                         }
-                        other => {
-                            return Err(Error::Checkpoint(format!(
-                                "invalid escape '\\{}'",
-                                other as char
-                            )))
-                        }
+                        other => return Err(Error::Checkpoint(format!("invalid escape '\\{}'", other as char))),
                     }
                 }
                 _ => {
@@ -421,11 +365,7 @@ impl Parser<'_> {
                         } else {
                             2
                         };
-                        ensure!(
-                            self.pos + len - 1 <= self.bytes.len(),
-                            Checkpoint,
-                            "truncated utf-8 in string"
-                        );
+                        ensure!(self.pos + len - 1 <= self.bytes.len(), Checkpoint, "truncated utf-8 in string");
                         let s = std::str::from_utf8(&self.bytes[self.pos - 1..self.pos + len - 1])
                             .map_err(|_| Error::Checkpoint("invalid utf-8 in string".into()))?;
                         out.push_str(s);
@@ -437,17 +377,13 @@ impl Parser<'_> {
     }
 
     fn hex4(&mut self) -> Result<u32> {
-        ensure!(
-            self.pos + 4 <= self.bytes.len(),
-            Checkpoint,
-            "truncated \\u escape"
-        );
+        ensure!(self.pos + 4 <= self.bytes.len(), Checkpoint, "truncated \\u escape");
         let mut v = 0u32;
         for i in 0..4 {
             let c = self.bytes[self.pos + i];
-            let d = (c as char).to_digit(16).ok_or_else(|| {
-                Error::Checkpoint(format!("invalid hex digit '{}' in \\u escape", c as char))
-            })?;
+            let d = (c as char)
+                .to_digit(16)
+                .ok_or_else(|| Error::Checkpoint(format!("invalid hex digit '{}' in \\u escape", c as char)))?;
             v = (v << 4) | d;
         }
         self.pos += 4;
@@ -490,9 +426,7 @@ impl Parser<'_> {
                 return Ok(Json::I64(v));
             }
         }
-        text.parse::<f64>()
-            .map(Json::F64)
-            .map_err(|_| Error::Checkpoint(format!("invalid number '{text}'")))
+        text.parse::<f64>().map(Json::F64).map_err(|_| Error::Checkpoint(format!("invalid number '{text}'")))
     }
 }
 

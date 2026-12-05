@@ -1,11 +1,4 @@
-//! A mock `tessera-serve` for the sidecar tests: the same CLI shape
-//! (`--model`, `--host`, `--port`) and the same OpenAI-shaped HTTP
-//! surface (`/health`, `/v1/chat/completions`, `/v1/completions`,
-//! SSE streaming included) as the real frontend
-//! (`tessera-src/frontend/serve`), with canned answers — no model, no
-//! kernels. It exists so [`deepinfer_tessera::sidecar`] and the
-//! server's proxy route are exercised end-to-end (spawn, readiness,
-//! chat, stream, kill) without a tessera checkout.
+//! A mock `tessera-serve` for the sidecar tests: the same CLI shape (`--model`, `--host`, `--port`) and the same OpenAI-shaped HTTP surface (`/health`, `/v1/chat/completions`, `/v1/completions`, SSE streaming included) as the real frontend (`tessera-src/frontend/serve`), with canned answers — no model, no kernels. It exists so [`deepinfer_tessera::sidecar`] and the server's proxy route are exercised end-to-end (spawn, readiness, chat, stream, kill) without a tessera checkout.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -81,12 +74,7 @@ fn serve(mut stream: TcpStream, model: &str) -> std::io::Result<()> {
                 respond(&mut stream, 200, "application/json", &canned(model))
             }
         }
-        _ => respond(
-            &mut stream,
-            404,
-            "application/json",
-            "{\"error\":{\"message\":\"no such route\"}}",
-        ),
+        _ => respond(&mut stream, 404, "application/json", "{\"error\":{\"message\":\"no such route\"}}"),
     }
 }
 
@@ -98,12 +86,7 @@ fn canned(model: &str) -> String {
     )
 }
 
-fn respond(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &str,
-) -> std::io::Result<()> {
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",

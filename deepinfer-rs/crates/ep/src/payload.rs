@@ -1,22 +1,15 @@
-//! Dispatch payloads: the token-row buffers "sent" between ranks
-//! (raw FP32 rows or per-token-group E4M3 + UE8M0 FP8 rows).
+//! Dispatch payloads: the token-row buffers "sent" between ranks (raw FP32 rows or per-token-group E4M3 + UE8M0 FP8 rows).
 
 use crate::config::EpConfig;
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_fp8::{dequantize_per_token_group, quantize_per_token_group};
 
-/// FP8 activation quantization granularity along the hidden axis:
-/// per-token-group E4M3 values with one UE8M0 scale per `128` elements —
-/// the DeepGEMM/DeepEP "act scaling 1x128" recipe used by DeepEP's FP8
-/// dispatch. FP8 payloads therefore require `hidden % FP8_QUANT_GROUP == 0`.
+/// FP8 activation quantization granularity along the hidden axis: per-token-group E4M3 values with one UE8M0 scale per `128` elements — the DeepGEMM/DeepEP "act scaling 1x128" recipe used by DeepEP's FP8 dispatch. FP8 payloads therefore require `hidden % FP8_QUANT_GROUP == 0`.
 pub const FP8_QUANT_GROUP: usize = 128;
 
 /// The token-row buffer produced by [`dispatch`](crate::dispatch).
 ///
-/// The payload carries the **whole sender batch** in row-major
-/// `[tokens, hidden]` layout; which rows a receiver keeps is dictated by
-/// the paired [`DispatchHandle`](crate::DispatchHandle)'s `topk_idx` (each
-/// slot names the expert, hence the owner rank, of one token row).
+/// The payload carries the **whole sender batch** in row-major `[tokens, hidden]` layout; which rows a receiver keeps is dictated by the paired [`DispatchHandle`](crate::DispatchHandle)'s `topk_idx` (each slot names the expert, hence the owner rank, of one token row).
 ///
 /// * [`DispatchPayload::F32`] — raw `f32` rows (DeepEP's BF16/FP32 path is
 ///   represented exactly by FP32 on this CPU reference).
@@ -38,9 +31,7 @@ pub enum DispatchPayload {
     },
 }
 
-/// Decodes a whole payload back into `f32` rows (`[rows, hidden]`,
-/// row-major). F32 payloads are passed through; FP8 payloads are
-/// dequantized with `deepinfer_fp8::dequantize_per_token_group`.
+/// Decodes a whole payload back into `f32` rows (`[rows, hidden]`, row-major). F32 payloads are passed through; FP8 payloads are dequantized with `deepinfer_fp8::dequantize_per_token_group`.
 ///
 /// # Errors
 ///
@@ -62,11 +53,7 @@ pub(crate) fn decode_payload(payload: &DispatchPayload, cfg: &EpConfig) -> Resul
             Ok(v.clone())
         }
         DispatchPayload::Fp8 { data, sf, group } => {
-            ensure!(
-                *group >= 1,
-                InvalidArgument,
-                "Fp8 payload group must be >= 1, got {group}"
-            );
+            ensure!(*group >= 1, InvalidArgument, "Fp8 payload group must be >= 1, got {group}");
             ensure!(
                 hidden % group == 0,
                 InvalidArgument,
@@ -79,9 +66,9 @@ pub(crate) fn decode_payload(payload: &DispatchPayload, cfg: &EpConfig) -> Resul
                 data.len()
             );
             let rows = data.len() / hidden;
-            let sf_needed = rows.checked_mul(hidden / group).ok_or_else(|| {
-                Error::CapacityExceeded("Fp8 payload scale count overflows".into())
-            })?;
+            let sf_needed = rows
+                .checked_mul(hidden / group)
+                .ok_or_else(|| Error::CapacityExceeded("Fp8 payload scale count overflows".into()))?;
             ensure!(
                 sf.len() == sf_needed,
                 DimensionMismatch,
@@ -96,11 +83,7 @@ pub(crate) fn decode_payload(payload: &DispatchPayload, cfg: &EpConfig) -> Resul
 /// Builds the FP8 payload for a sender batch (whole-batch quantization).
 pub(crate) fn quantize_payload(x: &[f32], cfg: &EpConfig) -> Result<DispatchPayload> {
     let (data, sf) = quantize_per_token_group(x, cfg.hidden, FP8_QUANT_GROUP)?;
-    Ok(DispatchPayload::Fp8 {
-        data,
-        sf,
-        group: FP8_QUANT_GROUP,
-    })
+    Ok(DispatchPayload::Fp8 { data, sf, group: FP8_QUANT_GROUP })
 }
 
 #[cfg(test)]
@@ -108,13 +91,7 @@ mod tests {
     use super::*;
 
     fn cfg(hidden: usize) -> EpConfig {
-        EpConfig {
-            world_size: 1,
-            num_experts: 2,
-            num_max_tokens_per_rank: 8,
-            hidden,
-            expert_alignment: 1,
-        }
+        EpConfig { world_size: 1, num_experts: 2, num_max_tokens_per_rank: 8, hidden, expert_alignment: 1 }
     }
 
     #[test]
@@ -129,9 +106,7 @@ mod tests {
     #[test]
     fn fp8_payload_roundtrip_and_validation() {
         let c = cfg(FP8_QUANT_GROUP);
-        let x: Vec<f32> = (0..2 * FP8_QUANT_GROUP)
-            .map(|i| ((i as f32 * 0.37) % 2.0) - 1.0)
-            .collect();
+        let x: Vec<f32> = (0..2 * FP8_QUANT_GROUP).map(|i| ((i as f32 * 0.37) % 2.0) - 1.0).collect();
         let p = quantize_payload(&x, &c).unwrap();
         match &p {
             DispatchPayload::Fp8 { data, sf, group } => {
@@ -143,11 +118,7 @@ mod tests {
         }
         let decoded = decode_payload(&p, &c).unwrap();
         assert_eq!(decoded.len(), x.len());
-        let err2: f64 = decoded
-            .iter()
-            .zip(x.iter())
-            .map(|(&a, &b)| ((a - b) as f64) * ((a - b) as f64))
-            .sum();
+        let err2: f64 = decoded.iter().zip(x.iter()).map(|(&a, &b)| ((a - b) as f64) * ((a - b) as f64)).sum();
         let norm2: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
         assert!(err2.sqrt() / norm2.sqrt() <= 0.15, "rel err too large");
 
@@ -157,17 +128,9 @@ mod tests {
             sf.clear();
         }
         assert!(decode_payload(&bad, &c).is_err());
-        let bad = DispatchPayload::Fp8 {
-            data: vec![0u8; 3],
-            sf: vec![],
-            group: FP8_QUANT_GROUP,
-        };
+        let bad = DispatchPayload::Fp8 { data: vec![0u8; 3], sf: vec![], group: FP8_QUANT_GROUP };
         assert!(decode_payload(&bad, &c).is_err());
-        let bad = DispatchPayload::Fp8 {
-            data: vec![0u8; FP8_QUANT_GROUP],
-            sf: vec![0u8; 1],
-            group: 0,
-        };
+        let bad = DispatchPayload::Fp8 { data: vec![0u8; FP8_QUANT_GROUP], sf: vec![0u8; 1], group: 0 };
         assert!(decode_payload(&bad, &c).is_err());
         // hidden not divisible by the group.
         let small = cfg(100);

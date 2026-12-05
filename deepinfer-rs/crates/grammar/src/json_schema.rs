@@ -1,20 +1,8 @@
-//! JSON Schema → NFA compiler (XGrammar's `json_schema_to_ebnf` path,
-//! implemented as a direct NFA construction).
+//! JSON Schema → NFA compiler (XGrammar's `json_schema_to_ebnf` path, implemented as a direct NFA construction).
 //!
-//! Supported subset (anything else is a clear `Error::Grammar`, keeping
-//! the compiler *sound* — a compiled grammar never accepts a document the
-//! schema rejects): `type` (with type arrays), `properties` /
-//! `required` / `additionalProperties` (bool or schema), `items` /
-//! `prefixItems`, `minItems` / `maxItems`, `minLength` / `maxLength`,
-//! `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum`,
-//! `enum` / `const`, `anyOf` / `oneOf`, `allOf` (DFA intersection),
-//! `$ref` to `#/$defs/...` / `#/definitions/...` (cycle-free only),
-//! boolean schemas (`true` = any, `false` = nothing).
+//! Supported subset (anything else is a clear `Error::Grammar`, keeping the compiler *sound* — a compiled grammar never accepts a document the schema rejects): `type` (with type arrays), `properties` / `required` / `additionalProperties` (bool or schema), `items` / `prefixItems`, `minItems` / `maxItems`, `minLength` / `maxLength`, `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum`, `enum` / `const`, `anyOf` / `oneOf`, `allOf` (DFA intersection), `$ref` to `#/$defs/...` / `#/definitions/...` (cycle-free only), boolean schemas (`true` = any, `false` = nothing).
 //!
-//! Unsupported keywords (sound rejection): `pattern`,
-//! `patternProperties`, `format`, `not`, `if`/`then`/`else`,
-//! `dependentSchemas` / `dependencies`, `propertyNames`, `contains`,
-//! `uniqueItems`, `multipleOf`.
+//! Unsupported keywords (sound rejection): `pattern`, `patternProperties`, `format`, `not`, `if`/`then`/`else`, `dependentSchemas` / `dependencies`, `propertyNames`, `contains`, `uniqueItems`, `multipleOf`.
 //!
 //! Documented, soundness-preserving approximations:
 //! * `minLength` / `maxLength` count **bytes**, not code points.
@@ -34,16 +22,10 @@ use deepinfer_core::json::Json;
 use deepinfer_core::{ensure, Error, Result};
 use std::collections::HashMap;
 
-/// Maximum number of named properties in the any-order object product
-/// construction (2^n mask states; beyond this the schema is rejected as
-/// too complex — a capacity guard, not a semantic limit).
+/// Maximum number of named properties in the any-order object product construction (2^n mask states; beyond this the schema is rejected as too complex — a capacity guard, not a semantic limit).
 const MAX_NAMED_PROPERTIES: usize = 10;
 
-/// Depth cap for the permissive "any JSON value" fallback (`items: true`,
-/// `additionalProperties: true`, boolean `true` schemas). Each level
-/// instantiates two fresh sub-automata (array element / object value), so
-/// the cap bounds the expansion at 2^d instances; deeper values are
-/// rejected (conservative but sound).
+/// Depth cap for the permissive "any JSON value" fallback (`items: true`, `additionalProperties: true`, boolean `true` schemas). Each level instantiates two fresh sub-automata (array element / object value), so the cap bounds the expansion at 2^d instances; deeper values are rejected (conservative but sound).
 const MAX_ANY_DEPTH: u32 = 6;
 
 /// Cap for one-sided integer bounds (~19 digits).
@@ -100,11 +82,7 @@ fn alt(parts: Vec<Ast>) -> Ast {
 }
 
 fn repeat(min: u32, max: Option<u32>, inner: Ast) -> Ast {
-    Ast::Repeat {
-        min,
-        max,
-        inner: Box::new(inner),
-    }
+    Ast::Repeat { min, max, inner: Box::new(inner) }
 }
 
 fn opt(inner: Ast) -> Ast {
@@ -123,8 +101,7 @@ fn plus(inner: Ast) -> Ast {
 // JSON string grammar (strict-ish UTF-8 + escapes)
 // ---------------------------------------------------------------------------
 
-/// A single non-escape string byte: printable ASCII or a valid UTF-8
-/// multi-byte sequence (surrogate encodings excluded).
+/// A single non-escape string byte: printable ASCII or a valid UTF-8 multi-byte sequence (surrogate encodings excluded).
 fn string_char_ast() -> Ast {
     let plain = class(cls_plain_string_byte());
     let mut cont = ClassSet::empty();
@@ -214,11 +191,7 @@ fn string_body_ast() -> Ast {
 /// Full JSON string (quoted); length bounds count bytes.
 fn string_ast(min_len: u64, max_len: Option<u64>) -> Ast {
     let max = max_len.map(|m| m.min(4096) as u32);
-    seq(vec![
-        lit("\""),
-        repeat(min_len.min(4096) as u32, max, string_body_ast()),
-        lit("\""),
-    ])
+    seq(vec![lit("\""), repeat(min_len.min(4096) as u32, max, string_body_ast()), lit("\"")])
 }
 
 // ---------------------------------------------------------------------------
@@ -228,10 +201,7 @@ fn string_ast(min_len: u64, max_len: Option<u64>) -> Ast {
 fn integer_body_ast() -> Ast {
     let mut c19 = ClassSet::empty();
     c19.add_range(b'1', b'9');
-    alt(vec![
-        lit("0"),
-        seq(vec![class(c19), star(class(cls_digit()))]),
-    ])
+    alt(vec![lit("0"), seq(vec![class(c19), star(class(cls_digit()))])])
 }
 
 fn number_body_ast() -> Ast {
@@ -245,11 +215,7 @@ fn number_body_ast() -> Ast {
         opt(lit("-")),
         integer_body_ast(),
         opt(seq(vec![lit("."), plus(class(cls_digit()))])),
-        opt(seq(vec![
-            class(ce),
-            opt(class(csign)),
-            plus(class(cls_digit())),
-        ])),
+        opt(seq(vec![class(ce), opt(class(csign)), plus(class(cls_digit()))])),
     ])
 }
 
@@ -279,10 +245,7 @@ fn pos_range_ast(lo: u64, hi: u64) -> Ast {
     first.add_range(b'1', b'9');
     let dig = class(cls_digit());
     for l in (lo_s.len() + 1)..hi_s.len() {
-        branches.push(seq(vec![
-            class(first),
-            repeat((l - 1) as u32, Some((l - 1) as u32), dig.clone()),
-        ]));
+        branches.push(seq(vec![class(first), repeat((l - 1) as u32, Some((l - 1) as u32), dig.clone())]));
     }
     // Highest length: [10^(H-1), hi].
     let hi_bottom = 10u64.checked_pow((hi_s.len() - 1) as u32).unwrap_or(1);
@@ -290,8 +253,7 @@ fn pos_range_ast(lo: u64, hi: u64) -> Ast {
     alt(branches)
 }
 
-/// Same-length digit ranges `[lo, hi]` (both length-L digit strings,
-/// lexicographic == numeric at equal length). Recursive prefix splitting.
+/// Same-length digit ranges `[lo, hi]` (both length-L digit strings, lexicographic == numeric at equal length). Recursive prefix splitting.
 fn same_len_range(lo: &[u8], hi: &[u8]) -> Ast {
     debug_assert_eq!(lo.len(), hi.len());
     let l = lo.len();
@@ -424,11 +386,7 @@ pub struct SchemaCtx<'a> {
 
 /// Compiles a JSON Schema into an NFA.
 pub fn compile_json_schema_nfa(schema: &Json, limits: &GrammarLimits) -> Result<Nfa> {
-    let ctx = SchemaCtx {
-        root: schema,
-        limits,
-        ref_stack: Vec::new(),
-    };
+    let ctx = SchemaCtx { root: schema, limits, ref_stack: Vec::new() };
     let mut builder = NfaBuilder::new(limits.max_nfa_nodes);
     let frag = schema_fragment(&mut builder, &ctx, schema)?;
     builder.finish(frag)
@@ -442,30 +400,16 @@ fn ws_frag(b: &mut NfaBuilder, limits: &GrammarLimits) -> Result<Option<Fragment
     lower_ast_no_rules(b, &star(class(cls_ws())), limits)
 }
 
-/// Like [`ws_frag`] but guaranteed present (whitespace star can never be
-/// the empty language); used where the wiring needs a concrete node.
+/// Like [`ws_frag`] but guaranteed present (whitespace star can never be the empty language); used where the wiring needs a concrete node.
 fn ws_node(b: &mut NfaBuilder, limits: &GrammarLimits) -> Result<Fragment> {
-    ws_frag(b, limits)?
-        .ok_or_else(|| Error::Internal("whitespace fragment unexpectedly dead".into()))
+    ws_frag(b, limits)?.ok_or_else(|| Error::Internal("whitespace fragment unexpectedly dead".into()))
 }
 
-fn schema_fragment(
-    b: &mut NfaBuilder,
-    ctx: &SchemaCtx<'_>,
-    schema: &Json,
-) -> Result<Option<Fragment>> {
+fn schema_fragment(b: &mut NfaBuilder, ctx: &SchemaCtx<'_>, schema: &Json) -> Result<Option<Fragment>> {
     if let Some(v) = schema.as_bool() {
-        return if v {
-            any_json_fragment(b, ctx.limits, MAX_ANY_DEPTH)
-        } else {
-            Ok(None)
-        };
+        return if v { any_json_fragment(b, ctx.limits, MAX_ANY_DEPTH) } else { Ok(None) };
     }
-    let obj: HashMap<String, &Json> = schema
-        .entries()
-        .iter()
-        .map(|(k, v)| (k.clone(), v))
-        .collect();
+    let obj: HashMap<String, &Json> = schema.entries().iter().map(|(k, v)| (k.clone(), v)).collect();
     for key in [
         "pattern",
         "patternProperties",
@@ -486,25 +430,11 @@ fn schema_fragment(
         }
     }
     if let Some(r) = obj.get("$ref").and_then(|v| v.as_str()) {
-        let sibling_free = obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "$ref" | "$defs" | "definitions"));
-        ensure!(
-            sibling_free,
-            Grammar,
-            "$ref must stand alone (siblings besides $defs are unsupported): {r:?}"
-        );
+        let sibling_free = obj.keys().all(|k| matches!(k.as_str(), "$ref" | "$defs" | "definitions"));
+        ensure!(sibling_free, Grammar, "$ref must stand alone (siblings besides $defs are unsupported): {r:?}");
         let target = resolve_ref(ctx, r)?;
-        ensure!(
-            !ctx.ref_stack.iter().any(|s| s == r),
-            Grammar,
-            "cyclic $ref {r:?} cannot terminate"
-        );
-        let mut sub_ctx = SchemaCtx {
-            root: ctx.root,
-            limits: ctx.limits,
-            ref_stack: ctx.ref_stack.clone(),
-        };
+        ensure!(!ctx.ref_stack.iter().any(|s| s == r), Grammar, "cyclic $ref {r:?} cannot terminate");
+        let mut sub_ctx = SchemaCtx { root: ctx.root, limits: ctx.limits, ref_stack: ctx.ref_stack.clone() };
         sub_ctx.ref_stack.push(r.to_string());
         return schema_fragment(b, &sub_ctx, target);
     }
@@ -513,11 +443,7 @@ fn schema_fragment(
         let mut dfas = Vec::with_capacity(all_of.len());
         for sub in all_of {
             let nfa = {
-                let sub_ctx = SchemaCtx {
-                    root: ctx.root,
-                    limits: ctx.limits,
-                    ref_stack: ctx.ref_stack.clone(),
-                };
+                let sub_ctx = SchemaCtx { root: ctx.root, limits: ctx.limits, ref_stack: ctx.ref_stack.clone() };
                 let mut sb = NfaBuilder::new(ctx.limits.max_nfa_nodes);
                 let frag = schema_fragment(&mut sb, &sub_ctx, sub)?;
                 sb.finish(frag)?
@@ -569,9 +495,7 @@ fn schema_fragment(
             }
             "integer" => {
                 let ast = match (minimum, maximum) {
-                    (Some(lo), Some(hi)) => {
-                        int_range_ast(bound_i64(lo, true), bound_i64(hi, false))
-                    }
+                    (Some(lo), Some(hi)) => int_range_ast(bound_i64(lo, true), bound_i64(hi, false)),
                     (Some(lo), None) => int_or_above(bound_i64(lo, true)),
                     (None, Some(hi)) => int_or_below(bound_i64(hi, false)),
                     (None, None) => seq(vec![opt(lit("-")), integer_body_ast()]),
@@ -618,21 +542,13 @@ fn collect_types(obj: &HashMap<String, &Json>) -> Vec<String> {
             return vec![s.to_string()];
         }
         if let Some(arr) = t.as_arr() {
-            return arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
+            return arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
         }
     }
     Vec::new()
 }
 
-fn numeric_bound(
-    obj: &HashMap<String, &Json>,
-    plain: &str,
-    exclusive: &str,
-    upper: bool,
-) -> Option<f64> {
+fn numeric_bound(obj: &HashMap<String, &Json>, plain: &str, exclusive: &str, upper: bool) -> Option<f64> {
     let e = obj.get(exclusive).and_then(|v| v.as_f64());
     let p = obj.get(plain).and_then(|v| v.as_f64());
     match (p, e) {
@@ -651,9 +567,7 @@ fn bound_i64(v: f64, lower: bool) -> i64 {
     }
 }
 
-/// Bounded number: exact integers in range, plus plain fractional values
-/// whose integer part provably keeps the value inside the bounds. No
-/// exponents (documented sound subset).
+/// Bounded number: exact integers in range, plus plain fractional values whose integer part provably keeps the value inside the bounds. No exponents (documented sound subset).
 fn bounded_number_ast(lo: f64, hi: f64) -> Ast {
     let lo_i = bound_i64(lo, true);
     let hi_i = bound_i64(hi, false);
@@ -666,11 +580,7 @@ fn bounded_number_ast(lo: f64, hi: f64) -> Ast {
     let p_lo = lo.ceil() as i64;
     let p_hi = (hi - 1.0).floor() as i64;
     if p_lo >= 0 && p_hi >= p_lo {
-        branches.push(seq(vec![
-            pos_or_range(p_lo as u64, p_hi as u64),
-            lit("."),
-            plus(class(cls_digit())),
-        ]));
+        branches.push(seq(vec![pos_or_range(p_lo as u64, p_hi as u64), lit("."), plus(class(cls_digit()))]));
     }
     // Negative fractional: value = -(p + f). Valid iff -(p+f) >= lo and
     // -(p+f) <= hi  =>  p + f <= -lo and p + f >= -hi.
@@ -710,20 +620,11 @@ fn number_with_min(lo: f64) -> Ast {
             plus(class(cls_digit())),
         ]));
     } else {
-        branches.push(seq(vec![
-            integer_body_ast(),
-            lit("."),
-            plus(class(cls_digit())),
-        ]));
+        branches.push(seq(vec![integer_body_ast(), lit("."), plus(class(cls_digit()))]));
         // Negative fractional: -(p+f) >= lo => p <= ceil(-lo) - 1.
         let neg_hi = (-(lo)).ceil() as i64 - 1;
         if neg_hi >= 0 {
-            branches.push(seq(vec![
-                lit("-"),
-                pos_or_range(0, neg_hi as u64),
-                lit("."),
-                plus(class(cls_digit())),
-            ]));
+            branches.push(seq(vec![lit("-"), pos_or_range(0, neg_hi as u64), lit("."), plus(class(cls_digit()))]));
         }
     }
     alt(branches)
@@ -735,20 +636,11 @@ fn number_with_max(hi: f64) -> Ast {
     // Positive fractional: p + f <= hi => p <= ceil(hi) - 1.
     let p_hi = hi.ceil() as i64 - 1;
     if p_hi >= 0 {
-        branches.push(seq(vec![
-            pos_or_range(0, p_hi as u64),
-            lit("."),
-            plus(class(cls_digit())),
-        ]));
+        branches.push(seq(vec![pos_or_range(0, p_hi as u64), lit("."), plus(class(cls_digit()))]));
     }
     // Negative fractional: -(p+f) <= hi. When hi >= 0 always true.
     if hi >= 0.0 {
-        branches.push(seq(vec![
-            lit("-"),
-            integer_body_ast(),
-            lit("."),
-            plus(class(cls_digit())),
-        ]));
+        branches.push(seq(vec![lit("-"), integer_body_ast(), lit("."), plus(class(cls_digit()))]));
     }
     alt(branches)
 }
@@ -757,16 +649,9 @@ fn number_with_max(hi: f64) -> Ast {
 // Arrays
 // ---------------------------------------------------------------------------
 
-fn array_fragment(
-    b: &mut NfaBuilder,
-    ctx: &SchemaCtx<'_>,
-    obj: &HashMap<String, &Json>,
-) -> Result<Option<Fragment>> {
+fn array_fragment(b: &mut NfaBuilder, ctx: &SchemaCtx<'_>, obj: &HashMap<String, &Json>) -> Result<Option<Fragment>> {
     let min_items = obj.get("minItems").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let max_items = obj
-        .get("maxItems")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
+    let max_items = obj.get("maxItems").and_then(|v| v.as_u64()).map(|v| v as u32);
     let prefix = obj.get("prefixItems").and_then(|v| v.as_arr());
     let n_prefix = prefix.map(|p| p.len()).unwrap_or(0) as u32;
     let items = obj.get("items");
@@ -813,11 +698,7 @@ fn array_fragment(
             if i > 0 {
                 parts.push(sep);
             }
-            let f = if i < n_prefix {
-                schema_fragment(b, ctx, &prefix.unwrap()[i as usize])?
-            } else {
-                tail_item
-            };
+            let f = if i < n_prefix { schema_fragment(b, ctx, &prefix.unwrap()[i as usize])? } else { tail_item };
             let Some(f) = f else { return Ok(None) };
             parts.push(Some(f));
         }
@@ -850,23 +731,13 @@ fn array_fragment(
 // Objects
 // ---------------------------------------------------------------------------
 
-fn object_fragment(
-    b: &mut NfaBuilder,
-    ctx: &SchemaCtx<'_>,
-    obj: &HashMap<String, &Json>,
-) -> Result<Option<Fragment>> {
-    let props: Vec<(String, &Json)> = obj
-        .get("properties")
-        .map(|p| p.entries().iter().map(|(k, v)| (k.clone(), v)).collect())
-        .unwrap_or_default();
+fn object_fragment(b: &mut NfaBuilder, ctx: &SchemaCtx<'_>, obj: &HashMap<String, &Json>) -> Result<Option<Fragment>> {
+    let props: Vec<(String, &Json)> =
+        obj.get("properties").map(|p| p.entries().iter().map(|(k, v)| (k.clone(), v)).collect()).unwrap_or_default();
     let required: Vec<String> = obj
         .get("required")
         .and_then(|v| v.as_arr())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
     let additional = obj.get("additionalProperties");
 
@@ -878,18 +749,10 @@ fn object_fragment(
     );
     // Every required property must exist in `properties`.
     for r in &required {
-        ensure!(
-            props.iter().any(|(k, _)| k == r),
-            Grammar,
-            "required property {r:?} has no schema under 'properties'"
-        );
+        ensure!(props.iter().any(|(k, _)| k == r), Grammar, "required property {r:?} has no schema under 'properties'");
     }
-    let required_mask: u32 = props
-        .iter()
-        .enumerate()
-        .filter(|(_, (k, _))| required.contains(k))
-        .map(|(i, _)| 1u32 << i)
-        .sum();
+    let required_mask: u32 =
+        props.iter().enumerate().filter(|(_, (k, _))| required.contains(k)).map(|(i, _)| 1u32 << i).sum();
 
     let entry = b.frag_literal(b"{")?;
     let end = b.node()?;
@@ -927,14 +790,8 @@ fn object_fragment(
         }
     };
 
-    /// Builds one `key : value` pair fragment (fresh wiring per call so
-    /// each use site owns its continuation).
-    fn build_pair(
-        b: &mut NfaBuilder,
-        ctx: &SchemaCtx<'_>,
-        key_lit: &str,
-        sub: &Json,
-    ) -> Result<Option<Fragment>> {
+    /// Builds one `key : value` pair fragment (fresh wiring per call so each use site owns its continuation).
+    fn build_pair(b: &mut NfaBuilder, ctx: &SchemaCtx<'_>, key_lit: &str, sub: &Json) -> Result<Option<Fragment>> {
         let parts: Vec<Option<Fragment>> = vec![
             b.frag_literal(key_lit.as_bytes()).map(Some)?,
             ws_frag(b, ctx.limits)?,
@@ -957,12 +814,7 @@ fn object_fragment(
     let mut queue: Vec<(Kind, u32)> = vec![(Kind::Init, 0)];
     let mut seen: Vec<(Kind, u32)> = vec![(Kind::Init, 0)];
 
-    while let Some(idx) = queue
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, &st)| st)
-        .map(|(i, _)| i)
-    {
+    while let Some(idx) = queue.iter().enumerate().min_by_key(|(_, &st)| st).map(|(i, _)| i) {
         let (kind, m) = queue.swap_remove(idx);
         let node = match kind {
             Kind::Init => init,
@@ -991,9 +843,7 @@ fn object_fragment(
             }
             if !matches!(additional, Some(Json::Bool(false))) {
                 let generic_value: Option<Fragment> = match additional {
-                    Some(Json::Bool(true)) | None => {
-                        any_json_fragment(b, ctx.limits, MAX_ANY_DEPTH)?
-                    }
+                    Some(Json::Bool(true)) | None => any_json_fragment(b, ctx.limits, MAX_ANY_DEPTH)?,
                     Some(sub) => schema_fragment(b, ctx, sub)?,
                 };
                 if let Some(value_frag) = generic_value {
@@ -1051,18 +901,10 @@ fn object_fragment(
 
     b.edge_eps(entry.end, ws_open.start);
     b.edge_eps(ws_open.start, init);
-    Ok(Some(Fragment {
-        start: entry.start,
-        end,
-    }))
+    Ok(Some(Fragment { start: entry.start, end }))
 }
 
-/// A JSON string (quoted) whose content is NOT byte-equal to any of
-/// `keys` (ASCII keys only; non-ASCII keys make the exclusion
-/// inexact-but-sound by rejecting that length class of lookalikes is NOT
-/// attempted — instead non-ASCII keys disable the generic path via an
-/// error at a higher level is avoided by accepting all strings of other
-/// shapes; see docs). Lengths beyond the longest key are always allowed.
+/// A JSON string (quoted) whose content is NOT byte-equal to any of `keys` (ASCII keys only; non-ASCII keys make the exclusion inexact-but-sound by rejecting that length class of lookalikes is NOT attempted — instead non-ASCII keys disable the generic path via an error at a higher level is avoided by accepting all strings of other shapes; see docs). Lengths beyond the longest key are always allowed.
 fn exclude_keys_ast(keys: &[String]) -> Ast {
     let body = string_body_ast();
     let max_len = keys.iter().map(|k| k.len()).max().unwrap_or(0);
@@ -1114,10 +956,7 @@ fn exclude_keys_ast(keys: &[String]) -> Ast {
         }
     }
     // Longer than every key: always fine.
-    branches.push(seq(vec![
-        repeat(0, Some(max_len as u32), body.clone()),
-        plus(body),
-    ]));
+    branches.push(seq(vec![repeat(0, Some(max_len as u32), body.clone()), plus(body)]));
     seq(vec![lit("\""), alt(branches), lit("\"")])
 }
 
@@ -1146,32 +985,18 @@ fn canonical_json(v: &Json) -> Result<Vec<u8>> {
         Json::U64(n) => Ok(n.to_string().into_bytes()),
         Json::I64(n) => Ok(n.to_string().into_bytes()),
         Json::F64(n) => {
-            ensure!(
-                n.fract() == 0.0 && n.abs() < 9e15,
-                Grammar,
-                "enum/const numbers must be integers (got {n})"
-            );
+            ensure!(n.fract() == 0.0 && n.abs() < 9e15, Grammar, "enum/const numbers must be integers (got {n})");
             Ok(format!("{}", *n as i64).into_bytes())
         }
         Json::Str(s) => Ok(format!("\"{}\"", escape_json_string(s)).into_bytes()),
-        other => Err(Error::Grammar(format!(
-            "enum/const values must be scalars, got {other:?}"
-        ))),
+        other => Err(Error::Grammar(format!("enum/const values must be scalars, got {other:?}"))),
     }
 }
 
 /// Depth-capped "any JSON value" (scalars + nested arrays/objects).
 ///
-/// Each nesting level instantiates fresh sub-automata for the array
-/// element and the object value contexts (sharing a fragment across
-/// contexts would be unsound), so the depth cap bounds the node count at
-/// `O(2^depth)`; `MAX_ANY_DEPTH = 6` keeps that well inside the node
-/// budget.
-fn any_json_fragment(
-    b: &mut NfaBuilder,
-    limits: &GrammarLimits,
-    depth: u32,
-) -> Result<Option<Fragment>> {
+/// Each nesting level instantiates fresh sub-automata for the array element and the object value contexts (sharing a fragment across contexts would be unsound), so the depth cap bounds the node count at `O(2^depth)`; `MAX_ANY_DEPTH = 6` keeps that well inside the node budget.
+fn any_json_fragment(b: &mut NfaBuilder, limits: &GrammarLimits, depth: u32) -> Result<Option<Fragment>> {
     if depth == 0 {
         let scalars: Vec<Option<Fragment>> = vec![
             b.frag_literal(b"null").map(Some)?,
@@ -1229,9 +1054,7 @@ fn any_json_fragment(
     b.alt(all)
 }
 
-/// A `(item (',' item)*)?` loop re-using ONE instance of `item`:
-/// `loop -> item.start`, `item.end -> comma`, `comma.end -> loop`, and the
-/// fragment's start==end==loop node (so sequencing wires the exit).
+/// A `(item (',' item)*)?` loop re-using ONE instance of `item`: `loop -> item.start`, `item.end -> comma`, `comma.end -> loop`, and the fragment's start==end==loop node (so sequencing wires the exit).
 fn comma_loop(b: &mut NfaBuilder, item: Fragment) -> Result<Fragment> {
     let comma = b.frag_literal(b",")?;
     let l = b.node()?;
@@ -1247,9 +1070,7 @@ fn resolve_ref<'a>(ctx: &SchemaCtx<'a>, r: &str) -> Result<&'a Json> {
         .map(|n| ("$defs", n))
         .or_else(|| r.strip_prefix("#/definitions/").map(|n| ("definitions", n)))
         .ok_or_else(|| {
-            Error::Grammar(format!(
-                "only local refs '#/$defs/...' and '#/definitions/...' are supported, got {r:?}"
-            ))
+            Error::Grammar(format!("only local refs '#/$defs/...' and '#/definitions/...' are supported, got {r:?}"))
         })?;
     ctx.root
         .get(container_key)

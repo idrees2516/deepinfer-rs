@@ -1,8 +1,6 @@
-//! The DeepSeek-V4.1-Flash runtime model: the YOCO-layered decoder stack,
-//! paged KV caches, prefill/decode entry points and MTP rollback.
+//! The DeepSeek-V4.1-Flash runtime model: the YOCO-layered decoder stack, paged KV caches, prefill/decode entry points and MTP rollback.
 //!
-//! Architecture (DeepInfer upstream README + FlashMLA README + YOCO paper,
-//! Sun et al., arXiv:2405.05254):
+//! Architecture (DeepInfer upstream README + FlashMLA README + YOCO paper, Sun et al., arXiv:2405.05254):
 //!
 //! * The first [`ModelConfig::n_self_layers`] layers form the
 //!   **self-decoder**: MLA attention (absorbed 512-wide latent+rope rows,
@@ -43,67 +41,46 @@ use deepinfer_core::tokenizer::Tokenizer;
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_dsa::{mscale, LayerMode};
 use deepinfer_mla::{
-    flash_mla_decode, flash_mla_dense_prefill, flash_mla_sparse_prefill, o_rope_conjugate,
-    MlaPagedCache,
+    flash_mla_decode, flash_mla_dense_prefill, flash_mla_sparse_prefill, o_rope_conjugate, MlaPagedCache,
 };
 use deepinfer_swa::{swa_attention, SwaRingCache};
 
 use crate::config::{ModelConfig, PAGE_SIZE};
 use crate::generate::draft_token;
 use crate::loader;
-use crate::weights::{
-    matvec, matvec_into, zeros, CrossLayerWeights, ModelWeights, SelfLayerWeights,
-};
+use crate::weights::{matvec, zeros, CrossLayerWeights, ModelWeights, SelfLayerWeights};
 
-/// Maximum number of tokens one `forward` call may process (CPU reference
-/// chunk bound; longer prompts must be chunked by the caller — the
-/// scheduler crate implements chunked prefill for service deployments).
+/// Maximum number of tokens one `forward` call may process (CPU reference chunk bound; longer prompts must be chunked by the caller — the scheduler crate implements chunked prefill for service deployments).
 pub const MAX_PREFILL_TOKENS: usize = 8192;
 
-/// One forward result for the speculative-decoding surface: the
-/// next-token logits at a position together with the residual (pre-norm)
-/// hidden state of that position — the two signals a DSpark draft step
-/// consumes.
+/// One forward result for the speculative-decoding surface: the next-token logits at a position together with the residual (pre-norm) hidden state of that position — the two signals a DSpark draft step consumes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForwardOut {
     /// Next-token logits `[vocab]` at the forwarded position.
     pub logits: Vec<f32>,
-    /// Residual hidden state `[hidden]` at the forwarded position (the
-    /// MTP draft module's input).
+    /// Residual hidden state `[hidden]` at the forwarded position (the MTP draft module's input).
     pub hidden: Vec<f32>,
 }
 
-/// A reusable snapshot of one sequence's first `len` tokens — the
-/// prefix-cache materialization (see [`DeepSeekModel::snapshot_prefix`]
-/// / [`DeepSeekModel::restore_prefix`]). Plain data: cheap to `Arc`
-/// and share across the serving threads.
+/// A reusable snapshot of one sequence's first `len` tokens — the prefix-cache materialization (see [`DeepSeekModel::snapshot_prefix`] / [`DeepSeekModel::restore_prefix`]). Plain data: cheap to `Arc` and share across the serving threads.
 #[derive(Debug, Clone)]
 pub struct PrefixState {
     /// Snapshot length in tokens.
     pub len: usize,
     /// `[n_self][len * head_dim]` — exact f32 KV shadow rows.
     pub kv_shadow: Vec<Vec<f32>>,
-    /// `[n_self]` — DSA indexer key states (the per-layer incremental
-    /// forms: raw projected rows, per-head norm, quantized complete
-    /// blocks, conv features).
+    /// `[n_self]` — DSA indexer key states (the per-layer incremental forms: raw projected rows, per-head norm, quantized complete blocks, conv features).
     pub indexer_k: Vec<deepinfer_dsa::IndexerKeyParts>,
     /// `[n_cross]` — SWA rings rolled back to `len`.
     pub rings: Vec<deepinfer_swa::SwaRingCache>,
 }
 
-/// Per-sequence runtime state: the logical length, per-self-layer caches
-/// (exact f32 KV shadow rows for rollback + residual rows feeding the DSA
-/// indexer) and per-cross-layer SWA rings.
+/// Per-sequence runtime state: the logical length, per-self-layer caches (exact f32 KV shadow rows for rollback + residual rows feeding the DSA indexer) and per-cross-layer SWA rings.
 struct SeqState {
     len: usize,
-    /// `[n_self][len * head_dim]` — exact f32 KV rows as appended (the
-    /// pre-quantization source of truth for cache rebuilds).
+    /// `[n_self][len * head_dim]` — exact f32 KV rows as appended (the pre-quantization source of truth for cache rebuilds).
     kv_shadow: Vec<Vec<f32>>,
-    /// `[n_self]` — DSA indexer key states: every per-row form the
-    /// score stage consumes, materialized once at append time (raw
-    /// projected rows, per-head norm, quantized complete blocks, conv
-    /// features) — the decode path pays an O(index_dim) append per token
-    /// instead of re-deriving the whole history per step.
+    /// `[n_self]` — DSA indexer key states: every per-row form the score stage consumes, materialized once at append time (raw projected rows, per-head norm, quantized complete blocks, conv features) — the decode path pays an O(index_dim) append per token instead of re-deriving the whole history per step.
     indexer_k: Vec<deepinfer_dsa::IndexerKeyState>,
     /// `[n_cross]` — SWA rings over the normed hidden rows.
     rings: Vec<SwaRingCache>,
@@ -118,40 +95,29 @@ impl SeqState {
             // its own KV plane — exactly the unrolled reference's state.
             kv_shadow: vec![Vec::new(); cfg.loop_spec.n_virtual(cfg.n_self_layers)],
             indexer_k: indexer_states(cfg),
-            rings: (0..cfg.n_cross_layers)
-                .map(|_| SwaRingCache::new(cfg.swa_window, cfg.hidden_size))
-                .collect(),
+            rings: (0..cfg.n_cross_layers).map(|_| SwaRingCache::new(cfg.swa_window, cfg.hidden_size)).collect(),
         }
     }
 }
 
-/// One empty incremental indexer key state per virtual self layer (the
-/// geometry comes from the config; the weights enter at append time).
+/// One empty incremental indexer key state per virtual self layer (the geometry comes from the config; the weights enter at append time).
 fn indexer_states(cfg: &ModelConfig) -> Vec<deepinfer_dsa::IndexerKeyState> {
     let max_kernel = cfg.dsa.conv_kernels.iter().copied().max().unwrap_or(1);
     (0..cfg.loop_spec.n_virtual(cfg.n_self_layers))
         .map(|_| {
-            deepinfer_dsa::IndexerKeyState::new(
-                cfg.dsa.num_heads,
-                cfg.dsa.head_dim,
-                cfg.dsa.quant_block,
-                max_kernel,
-            )
-            .expect("indexer geometry is validated at construction")
+            deepinfer_dsa::IndexerKeyState::new(cfg.dsa.num_heads, cfg.dsa.head_dim, cfg.dsa.quant_block, max_kernel)
+                .expect("indexer geometry is validated at construction")
         })
         .collect()
 }
 
-/// The DeepSeek-V4.1-Flash model: weights, per-layer caches and
-/// per-sequence state. Tokenizer-independent — structured-output vocab
-/// bytes can be attached separately via [`DeepSeekModel::set_vocab_bytes`].
+/// The DeepSeek-V4.1-Flash model: weights, per-layer caches and per-sequence state. Tokenizer-independent — structured-output vocab bytes can be attached separately via [`DeepSeekModel::set_vocab_bytes`].
 pub struct DeepSeekModel {
     /// Model configuration.
     config: ModelConfig,
     /// Full weight set.
     pub(crate) weights: ModelWeights,
-    /// One paged KV cache per self-decoder layer (each layer owns its own
-    /// page pool; sequences allocate pages from their layer's pool).
+    /// One paged KV cache per self-decoder layer (each layer owns its own page pool; sequences allocate pages from their layer's pool).
     self_caches: Vec<MlaPagedCache>,
     /// Per-sequence state, keyed by sequence id (deterministic order).
     seqs: BTreeMap<u32, SeqState>,
@@ -160,20 +126,16 @@ pub struct DeepSeekModel {
 }
 
 impl DeepSeekModel {
-    /// Loads a model from a checkpoint directory (safetensors shards +
-    /// optional `config.json` cross-check). See [`loader`] for the
-    /// accepted tensor-name mapping.
+    /// Loads a model from a checkpoint directory (safetensors shards + optional `config.json` cross-check). See [`loader`] for the accepted tensor-name mapping.
     ///
     /// # Errors
-    /// [`Error::Checkpoint`] when the directory or tensors are missing or
-    /// shaped inconsistently with `cfg`.
+    /// [`Error::Checkpoint`] when the directory or tensors are missing or shaped inconsistently with `cfg`.
     pub fn load_checkpoint(dir: &Path, cfg: &ModelConfig) -> Result<Self> {
         cfg.validate()?;
         let config_path = dir.join("config.json");
         if config_path.is_file() {
-            let text = std::fs::read_to_string(&config_path).map_err(|e| {
-                Error::Checkpoint(format!("reading {}: {e}", config_path.display()))
-            })?;
+            let text = std::fs::read_to_string(&config_path)
+                .map_err(|e| Error::Checkpoint(format!("reading {}: {e}", config_path.display())))?;
             let json = deepinfer_core::json::Json::parse(&text)?;
             let disk = ModelConfig::from_json(&json)?;
             ensure!(
@@ -203,14 +165,10 @@ impl DeepSeekModel {
         Self::from_parts(cfg.clone(), weights)
     }
 
-    /// Deterministic random initialization (self-test path; see
-    /// [`crate::weights`]). `cfg` is validated and the total parameter
-    /// count is bounded before any allocation.
+    /// Deterministic random initialization (self-test path; see [`crate::weights`]). `cfg` is validated and the total parameter count is bounded before any allocation.
     ///
     /// # Errors
-    /// [`Error::CapacityExceeded`] when the configuration is too large
-    /// for a random init; validation errors from
-    /// [`ModelConfig::validate`].
+    /// [`Error::CapacityExceeded`] when the configuration is too large for a random init; validation errors from [`ModelConfig::validate`].
     pub fn random_init(cfg: &ModelConfig, seed: u64) -> Result<Self> {
         cfg.validate()?;
         let weights = crate::weights::random_init(cfg, seed)?;
@@ -230,13 +188,7 @@ impl DeepSeekModel {
         let self_caches = (0..config.loop_spec.n_virtual(config.n_self_layers))
             .map(|_| MlaPagedCache::new(config.cache, PAGE_SIZE, config.max_pages()))
             .collect();
-        Ok(DeepSeekModel {
-            config,
-            weights,
-            self_caches,
-            seqs: BTreeMap::new(),
-            vocab_bytes: None,
-        })
+        Ok(DeepSeekModel { config, weights, self_caches, seqs: BTreeMap::new(), vocab_bytes: None })
     }
 
     /// The model configuration.
@@ -249,13 +201,9 @@ impl DeepSeekModel {
         self.seqs.get(&seq).map(|s| s.len).unwrap_or(0)
     }
 
-    /// Total tokens in the first self-decoder layer's paged cache (all
-    /// layers stay in lockstep; 0 when there is no self layer).
+    /// Total tokens in the first self-decoder layer's paged cache (all layers stay in lockstep; 0 when there is no self layer).
     pub fn total_cached_tokens(&self) -> usize {
-        self.self_caches
-            .first()
-            .map(|c| c.total_tokens())
-            .unwrap_or(0)
+        self.self_caches.first().map(|c| c.total_tokens()).unwrap_or(0)
     }
 
     /// Whether the model carries MTP (NEXTN) draft weights.
@@ -263,23 +211,17 @@ impl DeepSeekModel {
         self.weights.mtp.is_some()
     }
 
-    /// Whether the model carries the DFlash block-diffusion drafter
-    /// (loaded checkpoints only — see [`DeepSeekModel::set_block_drafter`]).
+    /// Whether the model carries the DFlash block-diffusion drafter (loaded checkpoints only — see [`DeepSeekModel::set_block_drafter`]).
     pub fn has_block_drafter(&self) -> bool {
         self.weights.block_drafter.is_some()
     }
 
-    /// Attaches or replaces the DFlash block-diffusion drafter. Loaded
-    /// checkpoints get theirs from [`crate::load_checkpoint`]; this is
-    /// the test/example attach path.
+    /// Attaches or replaces the DFlash block-diffusion drafter. Loaded checkpoints get theirs from [`crate::load_checkpoint`]; this is the test/example attach path.
     pub fn set_block_drafter(&mut self, drafter: deepinfer_mtp::BlockDrafter) {
         self.weights.block_drafter = Some(drafter);
     }
 
-    /// Attaches a vocabulary byte table (`token id -> bytes`) used for
-    /// structured-output masking. The EOS token should have empty bytes
-    /// (see [`DeepSeekModel::vocab_bytes_from_tokenizer`], which arranges
-    /// this).
+    /// Attaches a vocabulary byte table (`token id -> bytes`) used for structured-output masking. The EOS token should have empty bytes (see [`DeepSeekModel::vocab_bytes_from_tokenizer`], which arranges this).
     pub fn set_vocab_bytes(&mut self, vocab_bytes: Vec<Vec<u8>>) {
         self.vocab_bytes = Some(vocab_bytes);
     }
@@ -289,27 +231,20 @@ impl DeepSeekModel {
         self.vocab_bytes.as_deref()
     }
 
-    /// Derives a vocabulary byte table from a tokenizer using
-    /// [`Tokenizer::decode_token_bytes`] (exact bytes, never lossy):
+    /// Derives a vocabulary byte table from a tokenizer using [`Tokenizer::decode_token_bytes`] (exact bytes, never lossy):
     /// * `vocab == 256` with no specials — the byte-level table
     ///   (`id t` ↔ byte `t`), matching a plain
     ///   [`deepinfer_core::tokenizer::ByteTokenizer`];
     /// * otherwise — the exact decoded bytes of each single-token id
     ///   (byte-level BPE or a byte tokenizer with special pieces).
     ///
-    /// The EOS token's bytes are emptied so the grammar mask can gate EOS
-    /// on accepting states only.
+    /// The EOS token's bytes are emptied so the grammar mask can gate EOS on accepting states only.
     ///
     /// # Errors
-    /// [`Error::OutOfRange`] on a bad `eos_id`; tokenizer decode errors
-    /// are wrapped as [`Error::Checkpoint`].
+    /// [`Error::OutOfRange`] on a bad `eos_id`; tokenizer decode errors are wrapped as [`Error::Checkpoint`].
     pub fn vocab_bytes_from_tokenizer(tok: &dyn Tokenizer, eos_id: u32) -> Result<Vec<Vec<u8>>> {
         let vocab = tok.vocab_size();
-        ensure!(
-            vocab >= 1 && (eos_id as usize) < vocab,
-            OutOfRange,
-            "eos_id {eos_id} outside vocab [0, {vocab})"
-        );
+        ensure!(vocab >= 1 && (eos_id as usize) < vocab, OutOfRange, "eos_id {eos_id} outside vocab [0, {vocab})");
         let mut out = Vec::with_capacity(vocab);
         if vocab == 256 {
             for t in 0..256u32 {
@@ -317,9 +252,9 @@ impl DeepSeekModel {
             }
         } else {
             for t in 0..vocab as u32 {
-                let bytes = tok.decode_token_bytes(t).map_err(|e| {
-                    Error::Checkpoint(format!("decoding token {t} for vocab bytes: {e}"))
-                })?;
+                let bytes = tok
+                    .decode_token_bytes(t)
+                    .map_err(|e| Error::Checkpoint(format!("decoding token {t} for vocab bytes: {e}")))?;
                 out.push(bytes);
             }
         }
@@ -327,8 +262,7 @@ impl DeepSeekModel {
         Ok(out)
     }
 
-    /// Clears all sequence state: per-sequence caches, SWA rings and the
-    /// paged KV caches. Weights and the vocab byte table are kept.
+    /// Clears all sequence state: per-sequence caches, SWA rings and the paged KV caches. Weights and the vocab byte table are kept.
     pub fn reset(&mut self) {
         self.seqs.clear();
         let (format, pages) = (self.config.cache, self.config.max_pages());
@@ -337,54 +271,36 @@ impl DeepSeekModel {
         }
     }
 
-    /// Prefills `tokens` for `seq` (appending to any existing state) and
-    /// returns the next-token logits `[vocab]` for the final position.
+    /// Prefills `tokens` for `seq` (appending to any existing state) and returns the next-token logits `[vocab]` for the final position.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on an empty token slice;
-    /// [`Error::OutOfRange`] on tokens outside the vocabulary;
-    /// [`Error::CapacityExceeded`] when the position or chunk bound would
-    /// be exceeded.
+    /// [`Error::InvalidArgument`] on an empty token slice; [`Error::OutOfRange`] on tokens outside the vocabulary; [`Error::CapacityExceeded`] when the position or chunk bound would be exceeded.
     pub fn prefill(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(
-            !tokens.is_empty(),
-            InvalidArgument,
-            "prefill requires at least one prompt token"
-        );
+        ensure!(!tokens.is_empty(), InvalidArgument, "prefill requires at least one prompt token");
         let (logits, _) = self.forward_tokens(seq, tokens)?;
         Ok(logits)
     }
 
-    /// Decodes one `token` for `seq` (appends to the caches) and returns
-    /// the next-token logits `[vocab]`.
+    /// Decodes one `token` for `seq` (appends to the caches) and returns the next-token logits `[vocab]`.
     ///
     /// # Errors
-    /// [`Error::OutOfRange`] when `token` is outside the vocabulary;
-    /// [`Error::CapacityExceeded`] when the position bound would be
-    /// exceeded.
+    /// [`Error::OutOfRange`] when `token` is outside the vocabulary; [`Error::CapacityExceeded`] when the position bound would be exceeded.
     pub fn decode_step(&mut self, seq: u32, token: u32) -> Result<Vec<f32>> {
         let (logits, _) = self.forward_tokens(seq, &[token])?;
         Ok(logits)
     }
 
-    /// Prefill variant returning the full speculative-decoding anchor:
-    /// the next-token logits **and** the residual hidden state of the
-    /// final position (see [`ForwardOut`]).
+    /// Prefill variant returning the full speculative-decoding anchor: the next-token logits **and** the residual hidden state of the final position (see [`ForwardOut`]).
     ///
     /// # Errors
     /// Same as [`DeepSeekModel::prefill`].
     pub fn prefill_out(&mut self, seq: u32, tokens: &[u32]) -> Result<ForwardOut> {
-        ensure!(
-            !tokens.is_empty(),
-            InvalidArgument,
-            "prefill requires at least one prompt token"
-        );
+        ensure!(!tokens.is_empty(), InvalidArgument, "prefill requires at least one prompt token");
         let (logits, hidden) = self.forward_tokens(seq, tokens)?;
         Ok(ForwardOut { logits, hidden })
     }
 
-    /// Decode variant returning the full speculative-decoding anchor
-    /// (logits + residual hidden, see [`ForwardOut`]).
+    /// Decode variant returning the full speculative-decoding anchor (logits + residual hidden, see [`ForwardOut`]).
     ///
     /// # Errors
     /// Same as [`DeepSeekModel::decode_step`].
@@ -393,33 +309,17 @@ impl DeepSeekModel {
         Ok(ForwardOut { logits, hidden })
     }
 
-    /// Speculative-verification forward: processes the draft chain
-    /// `tokens` and returns the per-position logit rows. Row `j` is the
-    /// distribution over the token after `tokens[j]` — the verification
-    /// contract `deepinfer_mtp::verify_greedy` / `verify_stochastic`
-    /// expect when prefixed with the anchor row.
+    /// Speculative-verification forward: processes the draft chain `tokens` and returns the per-position logit rows. Row `j` is the distribution over the token after `tokens[j]` — the verification contract `deepinfer_mtp::verify_greedy` / `verify_stochastic` expect when prefixed with the anchor row.
     ///
     /// **Golden-path semantics**: each position is forwarded with the
-    /// same single-token kernel the plain autoregressive decode path
-    /// uses, so the rows are *bit-identical* to sequential
-    /// [`DeepSeekModel::decode_step`] calls — the property the DSpark
-    /// greedy-parity contract (spec output == plain output) is pinned
-    /// against. The GPU serve path (`DeviceModel::serve_verify`) makes
-    /// the same contract one chunked multi-row forward instead; on the
-    /// CPU the multi-token prefill kernel accumulates in a different
-    /// order than the decode kernel and is not bit-comparable.
+    /// same single-token kernel the plain autoregressive decode path uses, so the rows are *bit-identical* to sequential [`DeepSeekModel::decode_step`] calls — the property the DSpark greedy-parity contract (spec output == plain output) is pinned against. The GPU serve path (`DeviceModel::serve_verify`) makes the same contract one chunked multi-row forward instead; on the CPU the multi-token prefill kernel accumulates in a different order than the decode kernel and is not bit-comparable.
     ///
-    /// The sequence advances by `tokens.len()` positions; rejected
-    /// tails are rolled back with [`DeepSeekModel::rollback_seq`].
+    /// The sequence advances by `tokens.len()` positions; rejected tails are rolled back with [`DeepSeekModel::rollback_seq`].
     ///
     /// # Errors
     /// Same as [`DeepSeekModel::prefill`].
     pub fn verify_tokens(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-        ensure!(
-            !tokens.is_empty(),
-            InvalidArgument,
-            "verify_tokens requires at least one draft token"
-        );
+        ensure!(!tokens.is_empty(), InvalidArgument, "verify_tokens requires at least one draft token");
         let mut rows = Vec::with_capacity(tokens.len());
         for &t in tokens {
             let (logits, _) = self.forward_tokens(seq, &[t])?;
@@ -428,54 +328,22 @@ impl DeepSeekModel {
         Ok(rows)
     }
 
-    /// One MTP draft step: proposes the token following
-    /// `(last_token, hidden)` with the checkpoint's MTP (NEXTN) module —
-    /// the exact semantics of `deepinfer_mtp::NextNetDraft::draft_step`
-    /// over the model's shared embedding table. Greedy argmax with
-    /// softmax confidence (ties resolve to the lowest id).
+    /// One MTP draft step: proposes the token following `(last_token, hidden)` with the checkpoint's MTP (NEXTN) module — the exact semantics of `deepinfer_mtp::NextNetDraft::draft_step` over the model's shared embedding table. Greedy argmax with softmax confidence (ties resolve to the lowest id).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the model has no MTP weights;
-    /// [`Error::OutOfRange`] on an out-of-vocabulary anchor token;
-    /// shape/numerical errors from the MTP forward.
-    pub fn draft_step(
-        &mut self,
-        last_token: u32,
-        hidden: &[f32],
-    ) -> Result<deepinfer_mtp::DraftToken> {
+    /// [`Error::InvalidArgument`] when the model has no MTP weights; [`Error::OutOfRange`] on an out-of-vocabulary anchor token; shape/numerical errors from the MTP forward.
+    pub fn draft_step(&mut self, last_token: u32, hidden: &[f32]) -> Result<deepinfer_mtp::DraftToken> {
         let vocab = self.config.vocab_size;
-        let mtp = self
-            .weights
-            .mtp
-            .as_ref()
-            .ok_or_else(|| Error::invalid("draft_step: the model has no MTP weights"))?;
-        draft_token(
-            mtp,
-            &self.weights.embed,
-            vocab,
-            self.config.hidden_size,
-            last_token,
-            hidden,
-        )
+        let mtp =
+            self.weights.mtp.as_ref().ok_or_else(|| Error::invalid("draft_step: the model has no MTP weights"))?;
+        draft_token(mtp, &self.weights.embed, vocab, self.config.hidden_size, last_token, hidden)
     }
 
-    /// DFlash parallel draft block: proposes `k` tokens after
-    /// `(last_token, hidden)` in **one forward pass** of the
-    /// block-diffusion drafter (the noise input is the anchor embedding
-    /// followed by `k` mask embeddings, conditioned on the anchor's
-    /// target hidden state — see `deepinfer_mtp::block`). The returned
-    /// [`deepinfer_mtp::DraftToken`]s verify through exactly the same
-    /// path as the MTP chain.
+    /// DFlash parallel draft block: proposes `k` tokens after `(last_token, hidden)` in **one forward pass** of the block-diffusion drafter (the noise input is the anchor embedding followed by `k` mask embeddings, conditioned on the anchor's target hidden state — see `deepinfer_mtp::block`). The returned [`deepinfer_mtp::DraftToken`]s verify through exactly the same path as the MTP chain.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the model has no drafter;
-    /// parameter/shape violations from the drafter forward.
-    pub fn draft_block(
-        &mut self,
-        anchor: u32,
-        hidden: &[f32],
-        k: usize,
-    ) -> Result<Vec<deepinfer_mtp::DraftToken>> {
+    /// [`Error::InvalidArgument`] when the model has no drafter; parameter/shape violations from the drafter forward.
+    pub fn draft_block(&mut self, anchor: u32, hidden: &[f32], k: usize) -> Result<Vec<deepinfer_mtp::DraftToken>> {
         let drafter = self
             .weights
             .block_drafter
@@ -495,62 +363,32 @@ impl DeepSeekModel {
         self.weights.parallel_drafter.is_some()
     }
 
-    /// P-EAGLE-class parallel drafting (A4): proposes `k` tokens after
-    /// `(anchor, hidden)` in **one** forward pass of the shared-state
-    /// draft head ([`deepinfer_mtp::ParallelDraftHead::propose_k`]) — the
-    /// same [`deepinfer_mtp::DraftToken`] shape the chain and block
-    /// drafters produce, verified through exactly the same path.
-    /// Parallel drafts are *less conditioned* per position (acceptance
-    /// typically drops; the win is fewer sequential drafter passes);
-    /// greedy parity holds per draft source, never cross-drafter.
+    /// P-EAGLE-class parallel drafting (A4): proposes `k` tokens after `(anchor, hidden)` in **one** forward pass of the shared-state draft head ([`deepinfer_mtp::ParallelDraftHead::propose_k`]) — the same [`deepinfer_mtp::DraftToken`] shape the chain and block drafters produce, verified through exactly the same path. Parallel drafts are *less conditioned* per position (acceptance typically drops; the win is fewer sequential drafter passes); greedy parity holds per draft source, never cross-drafter.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when the model has no parallel draft
-    /// head; the drafter's shape/numerical errors otherwise.
-    pub fn draft_parallel(
-        &mut self,
-        anchor: u32,
-        hidden: &[f32],
-        k: usize,
-    ) -> Result<Vec<deepinfer_mtp::DraftToken>> {
-        ensure!(
-            k >= 1,
-            InvalidArgument,
-            "draft_parallel: k must be >= 1 (got {k})"
-        );
-        let drafter = self.weights.parallel_drafter.as_ref().ok_or_else(|| {
-            Error::invalid("draft_parallel: the model has no parallel draft head")
-        })?;
+    /// [`Error::InvalidArgument`] when the model has no parallel draft head; the drafter's shape/numerical errors otherwise.
+    pub fn draft_parallel(&mut self, anchor: u32, hidden: &[f32], k: usize) -> Result<Vec<deepinfer_mtp::DraftToken>> {
+        ensure!(k >= 1, InvalidArgument, "draft_parallel: k must be >= 1 (got {k})");
+        let drafter = self
+            .weights
+            .parallel_drafter
+            .as_ref()
+            .ok_or_else(|| Error::invalid("draft_parallel: the model has no parallel draft head"))?;
         ensure!(
             k <= drafter.heads.len(),
             InvalidArgument,
             "draft_parallel: k ({k}) exceeds the parallel head count ({})",
             drafter.heads.len()
         );
-        Ok(drafter
-            .propose_k(anchor, hidden)?
-            .into_iter()
-            .take(k)
-            .collect())
+        Ok(drafter.propose_k(anchor, hidden)?.into_iter().take(k).collect())
     }
 
-    /// Shared forward path: embeds `tokens`, runs the layer stack and the
-    /// final norm + LM head. Returns `(next-token logits, final residual
-    /// hidden state of the last position)` — the hidden state feeds the
-    /// MTP draft module.
-    pub(crate) fn forward_tokens(
-        &mut self,
-        seq: u32,
-        tokens: &[u32],
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
+    /// Shared forward path: embeds `tokens`, runs the layer stack and the final norm + LM head. Returns `(next-token logits, final residual hidden state of the last position)` — the hidden state feeds the MTP draft module.
+    pub(crate) fn forward_tokens(&mut self, seq: u32, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let s = tokens.len();
-        ensure!(
-            s >= 1,
-            InvalidArgument,
-            "forward_tokens requires at least one token"
-        );
+        ensure!(s >= 1, InvalidArgument, "forward_tokens requires at least one token");
         ensure!(
             s <= MAX_PREFILL_TOKENS,
             CapacityExceeded,
@@ -571,9 +409,7 @@ impl DeepSeekModel {
             .get(&seq)
             .map(|st| st.len)
             .ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
-        let end = pos0
-            .checked_add(s)
-            .ok_or_else(|| Error::CapacityExceeded("position overflow".into()))?;
+        let end = pos0.checked_add(s).ok_or_else(|| Error::CapacityExceeded("position overflow".into()))?;
         ensure!(
             end <= cfg.max_position_embeddings,
             CapacityExceeded,
@@ -582,26 +418,21 @@ impl DeepSeekModel {
         );
 
         // Embedding lookup.
-        let h_len = s
-            .checked_mul(hidden)
-            .ok_or_else(|| Error::CapacityExceeded("s*hidden overflows".into()))?;
+        let h_len = s.checked_mul(hidden).ok_or_else(|| Error::CapacityExceeded("s*hidden overflows".into()))?;
         let mut h = zeros(h_len)?;
         {
             let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "embedding");
             for (i, &t) in tokens.iter().enumerate() {
                 let src = t as usize * hidden;
-                h[i * hidden..(i + 1) * hidden]
-                    .copy_from_slice(&self.weights.embed[src..src + hidden]);
+                h[i * hidden..(i + 1) * hidden].copy_from_slice(&self.weights.embed[src..src + hidden]);
             }
         }
 
         // Self-decoder layers (weights / caches / sequence state are
         // disjoint fields, so the split borrows below are legal).
         {
-            let st = self
-                .seqs
-                .get_mut(&seq)
-                .ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
+            let st =
+                self.seqs.get_mut(&seq).ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
             // L1: the looped stack executes the virtual sequence
             // pre + K x core + post over shared weight views; each
             // virtual slot keeps its own cache plane (the unrolled
@@ -610,14 +441,9 @@ impl DeepSeekModel {
             let ls = cfg.loop_spec;
             let n_virtual = ls.n_virtual(cfg.n_self_layers);
             let loop_input: Option<Vec<f32>> =
-                if ls.input_injection && ls.loop_core > 0 && ls.loop_k > 1 {
-                    Some(h.clone())
-                } else {
-                    None
-                };
+                if ls.input_injection && ls.loop_core > 0 && ls.loop_k > 1 { Some(h.clone()) } else { None };
             for l in 0..n_virtual {
-                let _prof =
-                    deepinfer_prof::span(deepinfer_prof::Category::CpuOp, format!("self_layer{l}"));
+                let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, format!("self_layer{l}"));
                 let w = &self.weights.self_layers[ls.stored_layer(l)];
                 let cache = &mut self.self_caches[l];
                 let k_rows = &mut st.indexer_k[l];
@@ -638,29 +464,14 @@ impl DeepSeekModel {
             // L1: the cross stack attends to the last VIRTUAL self
             // layer's cache plane (the final pass's).
             let last = cfg.loop_spec.n_virtual(cfg.n_self_layers) - 1;
-            let st = self
-                .seqs
-                .get_mut(&seq)
-                .ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
+            let st =
+                self.seqs.get_mut(&seq).ok_or_else(|| Error::internal("sequence state missing after insertion"))?;
             for l in 0..cfg.n_cross_layers {
-                let _prof = deepinfer_prof::span(
-                    deepinfer_prof::Category::CpuOp,
-                    format!("cross_layer{l}"),
-                );
+                let _prof = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, format!("cross_layer{l}"));
                 let w = &self.weights.cross_layers[l];
                 let rope = &self.weights.rope;
                 let ring = &mut st.rings[l];
-                h = cross_layer_forward(
-                    cfg,
-                    w,
-                    rope,
-                    &self.self_caches[last],
-                    ring,
-                    seq,
-                    &h,
-                    s,
-                    pos0,
-                )?;
+                h = cross_layer_forward(cfg, w, rope, &self.self_caches[last], ring, seq, &h, s, pos0)?;
             }
         }
 
@@ -674,17 +485,11 @@ impl DeepSeekModel {
             let residual = h[(s - 1) * hidden..s * hidden].to_vec();
             (logits, residual)
         };
-        self.seqs
-            .get_mut(&seq)
-            .ok_or_else(|| Error::internal("sequence state missing after forward"))?
-            .len += s;
+        self.seqs.get_mut(&seq).ok_or_else(|| Error::internal("sequence state missing after forward"))?.len += s;
         Ok((logits, residual))
     }
 
-    /// Frees every cached row of `seq`, leaving the sequence id reusable
-    /// as if freshly created (the serving engine's slot-recycling call).
-    /// The per-layer paged caches are truncated in place with page
-    /// recycling, so a re-prefill writes the rows a cold start would.
+    /// Frees every cached row of `seq`, leaving the sequence id reusable as if freshly created (the serving engine's slot-recycling call). The per-layer paged caches are truncated in place with page recycling, so a re-prefill writes the rows a cold start would.
     ///
     /// # Errors
     /// Cache-truncation errors. No-op for an unknown sequence.
@@ -698,29 +503,15 @@ impl DeepSeekModel {
         Ok(())
     }
 
-    /// Rolls back the newest `n` tokens of `seq` (MTP rejection): drops
-    /// shadow/indexer rows, rolls back the SWA rings and truncates the
-    /// per-layer paged caches in place (freed pages return to their
-    /// layer's free list), so the model is bit-identical to the state
-    /// before the rejected tokens — the invariant the offline DSpark
-    /// loop and the batched serving spec path both rely on.
+    /// Rolls back the newest `n` tokens of `seq` (MTP rejection): drops shadow/indexer rows, rolls back the SWA rings and truncates the per-layer paged caches in place (freed pages return to their layer's free list), so the model is bit-identical to the state before the rejected tokens — the invariant the offline DSpark loop and the batched serving spec path both rely on.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on an unknown sequence or when `n`
-    /// exceeds the stored length; cache-truncation errors.
+    /// [`Error::InvalidArgument`] on an unknown sequence or when `n` exceeds the stored length; cache-truncation errors.
     pub fn rollback_seq(&mut self, seq: u32, n: usize) -> Result<()> {
         let cfg = &self.config;
         let hd = cfg.head_dim;
-        let st = self
-            .seqs
-            .get_mut(&seq)
-            .ok_or_else(|| Error::invalid("rollback on unknown sequence {seq}"))?;
-        ensure!(
-            n <= st.len,
-            InvalidArgument,
-            "cannot roll back {n} tokens: sequence {seq} only holds {}",
-            st.len
-        );
+        let st = self.seqs.get_mut(&seq).ok_or_else(|| Error::invalid("rollback on unknown sequence {seq}"))?;
+        ensure!(n <= st.len, InvalidArgument, "cannot roll back {n} tokens: sequence {seq} only holds {}", st.len);
         st.len -= n;
         for l in 0..cfg.loop_spec.n_virtual(cfg.n_self_layers) {
             st.kv_shadow[l].truncate(st.len * hd);
@@ -740,38 +531,17 @@ impl DeepSeekModel {
         self.weights.mtp.as_ref()
     }
 
-    /// Snapshots the first `n` tokens of `seq` as a reusable prefix
-    /// state — the serving layer's **prefix cache** materialization
-    /// (SGLang RadixAttention / vLLM automatic prefix caching, at
-    /// state-copy granularity): the exact f32 KV shadow rows, the DSA
-    /// indexer key rows and the SWA rings of positions `[0, n)`.
+    /// Snapshots the first `n` tokens of `seq` as a reusable prefix state — the serving layer's **prefix cache** materialization (SGLang RadixAttention / vLLM automatic prefix caching, at state-copy granularity): the exact f32 KV shadow rows, the DSA indexer key rows and the SWA rings of positions `[0, n)`.
     ///
-    /// A later [`DeepSeekModel::restore_prefix`] on a fresh sequence
-    /// id rebuilds that state bit-identically (rows re-quantize the
-    /// same on re-append), so a prompt sharing the prefix prefills
-    /// only its suffix — a memory-bound copy instead of a full
-    /// compute-bound forward.
+    /// A later [`DeepSeekModel::restore_prefix`] on a fresh sequence id rebuilds that state bit-identically (rows re-quantize the same on re-append), so a prompt sharing the prefix prefills only its suffix — a memory-bound copy instead of a full compute-bound forward.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on an unknown sequence or `n` beyond
-    /// the stored length.
+    /// [`Error::InvalidArgument`] on an unknown sequence or `n` beyond the stored length.
     pub fn snapshot_prefix(&self, seq: u32, n: usize) -> Result<PrefixState> {
-        let st = self
-            .seqs
-            .get(&seq)
-            .ok_or_else(|| Error::invalid("snapshot_prefix on unknown sequence {seq}"))?;
-        ensure!(
-            n <= st.len,
-            InvalidArgument,
-            "cannot snapshot {n} tokens: sequence {seq} only holds {}",
-            st.len
-        );
+        let st = self.seqs.get(&seq).ok_or_else(|| Error::invalid("snapshot_prefix on unknown sequence {seq}"))?;
+        ensure!(n <= st.len, InvalidArgument, "cannot snapshot {n} tokens: sequence {seq} only holds {}", st.len);
         let hd = self.config.head_dim;
-        let kv_shadow = st
-            .kv_shadow
-            .iter()
-            .map(|rows| rows[..n * hd].to_vec())
-            .collect();
+        let kv_shadow = st.kv_shadow.iter().map(|rows| rows[..n * hd].to_vec()).collect();
         let indexer_k = st.indexer_k.iter().map(|s| s.parts()).collect();
         // The SWA rings hold the *newest* rows, so a prefix shorter than
         // the live sequence must roll the rings back to length `n` (the
@@ -782,24 +552,13 @@ impl DeepSeekModel {
                 r.rollback(st.len - n)?;
             }
         }
-        Ok(PrefixState {
-            len: n,
-            kv_shadow,
-            indexer_k,
-            rings,
-        })
+        Ok(PrefixState { len: n, kv_shadow, indexer_k, rings })
     }
 
-    /// Restores a snapshotted prefix into `seq` (which must hold no
-    /// tokens): rebuilds the per-layer paged cache rows by re-appending
-    /// the shadow rows (deterministic re-quantization — the restored
-    /// cache is bit-identical to a cold prefill of the same tokens),
-    /// then installs the indexer rows, the SWA rings and the length.
+    /// Restores a snapshotted prefix into `seq` (which must hold no tokens): rebuilds the per-layer paged cache rows by re-appending the shadow rows (deterministic re-quantization — the restored cache is bit-identical to a cold prefill of the same tokens), then installs the indexer rows, the SWA rings and the length.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when `seq` is not empty or the
-    /// snapshot's geometry disagrees with the model configuration;
-    /// cache-capacity errors on append.
+    /// [`Error::InvalidArgument`] when `seq` is not empty or the snapshot's geometry disagrees with the model configuration; cache-capacity errors on append.
     pub fn restore_prefix(&mut self, seq: u32, snap: &PrefixState) -> Result<()> {
         let cfg = &self.config;
         let n = snap.len;
@@ -844,9 +603,7 @@ impl DeepSeekModel {
                 cfg.dsa.conv_kernels.iter().copied().max().unwrap_or(1),
             )
             .map_err(|e| {
-                Error::invalid(format!(
-                    "layer {l}: prefix snapshot indexer state disagrees with the config: {e}"
-                ))
+                Error::invalid(format!("layer {l}: prefix snapshot indexer state disagrees with the config: {e}"))
             })?;
         }
         st.rings = snap.rings.clone();
@@ -855,9 +612,7 @@ impl DeepSeekModel {
         Ok(())
     }
 
-    /// Resolves the vocabulary byte table for structured outputs: the
-    /// attached table, or the byte-level fallback for 256-entry
-    /// vocabularies.
+    /// Resolves the vocabulary byte table for structured outputs: the attached table, or the byte-level fallback for 256-entry vocabularies.
     pub(crate) fn resolve_vocab_bytes(&self, eos_id: u32) -> Result<Vec<Vec<u8>>> {
         if let Some(vb) = &self.vocab_bytes {
             ensure!(
@@ -881,8 +636,7 @@ impl DeepSeekModel {
     }
 }
 
-/// One self-decoder layer forward (MLA + DSA + MoE) over `s` tokens
-/// starting at absolute position `pos0`.
+/// One self-decoder layer forward (MLA + DSA + MoE) over `s` tokens starting at absolute position `pos0`.
 fn self_layer_forward(
     cfg: &ModelConfig,
     mode: &LayerMode,
@@ -901,16 +655,15 @@ fn self_layer_forward(
     let rope = &w.mla.rope;
 
     // 1. Pre-attention RMSNorm.
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_attn_norm");
     let mut x = h_in.to_vec();
     for i in 0..s {
-        rmsnorm(
-            &mut x[i * hidden..(i + 1) * hidden],
-            &w.attn_norm,
-            cfg.rms_eps,
-        );
+        rmsnorm(&mut x[i * hidden..(i + 1) * hidden], &w.attn_norm, cfg.rms_eps);
     }
+    drop(_sp);
 
     // 2. KV projection (latent slice normed inside), rope, cache append.
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_project_kv");
     let mut kv = zeros(s * hd)?;
     w.mla.project_kv(&x, s, &mut kv)?;
     let kv_positions: Vec<u32> = (pos0..pos0 + s).map(|p| p as u32).collect();
@@ -920,6 +673,7 @@ fn self_layer_forward(
         cache.append(seq, &row)?;
         kv_shadow.extend_from_slice(&row);
     }
+    drop(_sp);
     // DSA indexer key side — the A2-incremental path: only the selection
     // modes accumulate indexer state (Full/Swa layers skip both the
     // indexer cost and the per-layer key-side memory). Each new token's
@@ -929,26 +683,24 @@ fn self_layer_forward(
     // per call, at O(index_dim) per token instead of
     // O(total x index_dim x hidden) per step.
     if mode.is_indexed() {
+        let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_indexer");
         let index_dim = cfg.dsa.num_heads * cfg.dsa.head_dim;
         let mut rows = Vec::with_capacity(s * index_dim);
         deepinfer_dsa::project_k_rows_append(&w.indexer.wk, h_in, s, hidden, index_dim, &mut rows)?;
         let gain = deepinfer_dsa::conv_norm_gain_from_wk(&w.indexer.wk, index_dim, hidden);
         for i in 0..s {
-            k_rows.append(
-                &rows[i * index_dim..(i + 1) * index_dim],
-                &w.indexer.conv_weights,
-                &gain,
-            )?;
+            k_rows.append(&rows[i * index_dim..(i + 1) * index_dim], &w.indexer.conv_weights, &gain)?;
         }
+        drop(_sp);
     }
 
     // 3. Q projection + rope on each head's rope slice.
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_project_q");
     let mut q = zeros(s * cfg.n_heads * hd)?;
     w.mla.project_q(&x, s, &mut q)?;
-    let q_positions: Vec<u32> = (0..s * cfg.n_heads)
-        .map(|r| (pos0 + r / cfg.n_heads) as u32)
-        .collect();
+    let q_positions: Vec<u32> = (0..s * cfg.n_heads).map(|r| (pos0 + r / cfg.n_heads) as u32).collect();
     rope.apply_at(&q_positions, &mut q, hd, latent)?;
+    drop(_sp);
 
     // 4. CSA2 layer-mode selection (A1). Full/Swa skip the indexer
     //    entirely; the selection modes go through the A2 TopKIndexer
@@ -959,33 +711,19 @@ fn self_layer_forward(
     //    Full/Swa use the raw `sm_scale` — never a global mscale across
     //    mixed modes.
     let total = pos0 + s;
-    let mix_exponent = if matches!(mode, LayerMode::Cascade { .. }) {
-        deepinfer_dsa::CASCADE_MIX_EXPONENT
-    } else {
-        1.0
-    };
+    let mix_exponent =
+        if matches!(mode, LayerMode::Cascade { .. }) { deepinfer_dsa::CASCADE_MIX_EXPONENT } else { 1.0 };
     let sel = match mode {
-        LayerMode::Full | LayerMode::Swa { .. } => {
-            deepinfer_dsa::mode_select(mode, &[], s, total, &cfg.dsa)?
-        }
+        LayerMode::Full | LayerMode::Swa { .. } => deepinfer_dsa::mode_select(mode, &[], s, total, &cfg.dsa)?,
         LayerMode::Dsa { .. } | LayerMode::Cascade { .. } | LayerMode::Moba { .. } => {
-            let scores = deepinfer_dsa::TopKIndexer::scores_ex_prepared(
-                &w.indexer,
-                &cfg.dsa,
-                h_in,
-                k_rows,
-                s,
-                mix_exponent,
-            )?;
+            let scores =
+                deepinfer_dsa::TopKIndexer::scores_ex_prepared(&w.indexer, &cfg.dsa, h_in, k_rows, s, mix_exponent)?;
             deepinfer_dsa::mode_select(mode, &scores, s, total, &cfg.dsa)?
         }
     };
     let topk = sel.len() / s;
-    ensure!(
-        topk >= 1,
-        Internal,
-        "layer-mode selection produced an empty index set"
-    );
+    ensure!(topk >= 1, Internal, "layer-mode selection produced an empty index set");
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_attention");
 
     // 5. Sparse attention (mscale folded into the softmax scale, DSA V3.2).
     let mut attn = zeros(s * cfg.n_heads * hd)?;
@@ -1001,50 +739,19 @@ fn self_layer_forward(
             }
         }
         let mut lse = zeros(cfg.n_heads)?;
-        flash_mla_decode(
-            &q,
-            cache,
-            &phys,
-            1,
-            1,
-            topk,
-            sm_eff,
-            w.mla.attn_sink.as_deref(),
-            &mut attn,
-            &mut lse,
-        )?;
-    } else if matches!(mode, LayerMode::Full)
-        || matches!(mode, LayerMode::Swa { window } if *window >= total)
-    {
+        flash_mla_decode(&q, cache, &phys, 1, 1, topk, sm_eff, w.mla.attn_sink.as_deref(), &mut attn, &mut lse)?;
+    } else if matches!(mode, LayerMode::Full) || matches!(mode, LayerMode::Swa { window } if *window >= total) {
         // A1: the Full prefill arm — the mla crate's dense causal kernel
         // (no selection gather; plain sm_scale, no mscale). A Swa layer
         // whose window covers the whole sequence reads the same causal
         // rows, so it takes the same dense arm: bit-identical to Full
         // (and cheaper than the gather-driven sparse prefill).
         let mut kv_all = zeros(total * hd)?;
-        for p in 0..total {
-            let phys = cache.physical_index(seq, p)?;
-            let row = cache.row_f32(phys)?;
-            kv_all[p * hd..(p + 1) * hd].copy_from_slice(&row);
-        }
-        flash_mla_dense_prefill(
-            &q,
-            &kv_all,
-            s,
-            cfg.n_heads,
-            hd,
-            total,
-            pos0,
-            sm_eff,
-            &mut attn,
-        )?;
+        cache.rows_window_f32(seq, 0, total, &mut kv_all)?;
+        flash_mla_dense_prefill(&q, &kv_all, s, cfg.n_heads, hd, total, pos0, sm_eff, &mut attn)?;
     } else {
         let mut kv_all = zeros(total * hd)?;
-        for p in 0..total {
-            let phys = cache.physical_index(seq, p)?;
-            let row = cache.row_f32(phys)?;
-            kv_all[p * hd..(p + 1) * hd].copy_from_slice(&row);
-        }
+        cache.rows_window_f32(seq, 0, total, &mut kv_all)?;
         let (out, _max_logits, _lse) = flash_mla_sparse_prefill(
             &q,
             &kv_all,
@@ -1060,8 +767,10 @@ fn self_layer_forward(
         )?;
         attn.copy_from_slice(&out);
     }
+    drop(_sp);
 
     // 6. O-RoPE conjugate + output projection + residual.
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_o_proj");
     o_rope_conjugate(rope, &q_positions, &mut attn, s * cfg.n_heads, hd)?;
     let mut proj = zeros(s * hidden)?;
     w.mla.project_o(&attn, s, &mut proj)?;
@@ -1069,27 +778,24 @@ fn self_layer_forward(
     for (o, p) in h_out.iter_mut().zip(proj.iter()) {
         *o += p;
     }
+    drop(_sp);
 
     // 7. Pre-FFN norm + local MoE (no expert parallelism on the CPU path)
     //    + residual.
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_moe");
     let mut x2 = h_out.clone();
     for i in 0..s {
-        rmsnorm(
-            &mut x2[i * hidden..(i + 1) * hidden],
-            &w.ffn_norm,
-            cfg.rms_eps,
-        );
+        rmsnorm(&mut x2[i * hidden..(i + 1) * hidden], &w.ffn_norm, cfg.rms_eps);
     }
     let moe_out = deepinfer_moe::moe_forward(&w.moe, &cfg.moe, &x2, s)?;
     for (o, m) in h_out.iter_mut().zip(moe_out.iter()) {
         *o += m;
     }
+    drop(_sp);
     Ok(h_out)
 }
 
-/// One cross-decoder layer forward: SWA local self-attention + dense
-/// cross-attention into the last self-decoder layer's KV cache, summed,
-/// then the MoE FFN.
+/// One cross-decoder layer forward: SWA local self-attention + dense cross-attention into the last self-decoder layer's KV cache, summed, then the MoE FFN.
 fn cross_layer_forward(
     cfg: &ModelConfig,
     w: &CrossLayerWeights,
@@ -1107,16 +813,15 @@ fn cross_layer_forward(
     let total = pos0 + s;
 
     // 1. Pre-attention RMSNorm (the ring stores the normed rows).
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_attn_norm");
     let mut x = h_in.to_vec();
     for i in 0..s {
-        rmsnorm(
-            &mut x[i * hidden..(i + 1) * hidden],
-            &w.attn_norm,
-            cfg.rms_eps,
-        );
+        rmsnorm(&mut x[i * hidden..(i + 1) * hidden], &w.attn_norm, cfg.rms_eps);
     }
 
     // 2. SWA local self-attention over the ring.
+    drop(_sp);
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_swa_attn");
     for i in 0..s {
         ring.push(&x[i * hidden..(i + 1) * hidden])?;
     }
@@ -1125,70 +830,44 @@ fn cross_layer_forward(
     let start = ring.start_position(total - 1);
     let kv_positions: Vec<usize> = (start..start + n).collect();
     let kv_flat: Vec<f32> = rows.concat();
-    let swa_out = swa_attention(
-        &x,
-        &kv_flat,
-        &kv_positions,
-        pos0,
-        s,
-        1,
-        hidden,
-        cfg.swa_window,
-        1.0 / (hidden as f32).sqrt(),
-    )?;
+    let swa_out =
+        swa_attention(&x, &kv_flat, &kv_positions, pos0, s, 1, hidden, cfg.swa_window, 1.0 / (hidden as f32).sqrt())?;
 
     // 3. Cross-attention: q from the layer's own projection, keys/values
     //    from the self-decoder's (last layer) KV cache, dense over the
     //    most recent `cross_attn_window` positions (documented cap).
+    drop(_sp);
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_cross_attn");
     let qhd = cfg.n_heads * hd;
     let mut q = zeros(s * qhd)?;
-    for i in 0..s {
-        matvec_into(
-            &w.q_proj,
-            &x[i * hidden..(i + 1) * hidden],
-            qhd,
-            hidden,
-            &mut q[i * qhd..(i + 1) * qhd],
-        )?;
-    }
-    let q_positions: Vec<u32> = (0..s * cfg.n_heads)
-        .map(|r| (pos0 + r / cfg.n_heads) as u32)
-        .collect();
+    // Batched q-projection over the token block (per-element ascending
+    // accumulation — bit-identical to the per-token matvec).
+    deepinfer_core::sync::par_out_rows(&mut q, qhd, |t0, n, ochunk| {
+        if n > 0 {
+            deepinfer_core::math::mat_t_batched(&w.q_proj, &x[t0 * hidden..(t0 + n) * hidden], n, hidden, qhd, ochunk);
+        }
+    });
+    let q_positions: Vec<u32> = (0..s * cfg.n_heads).map(|r| (pos0 + r / cfg.n_heads) as u32).collect();
     rope.apply_at(&q_positions, &mut q, hd, latent)?;
 
     let lo = total.saturating_sub(cfg.cross_attn_window);
     let nkeys = total - lo;
     let mut kv_keys = zeros(nkeys * hd)?;
-    for (j, p) in (lo..total).enumerate() {
-        let phys = self_cache.physical_index(seq, p)?;
-        let row = self_cache.row_f32(phys)?;
-        kv_keys[j * hd..(j + 1) * hd].copy_from_slice(&row);
-    }
+    self_cache.rows_window_f32(seq, lo, total, &mut kv_keys)?;
     let key_positions: Vec<usize> = (lo..total).collect();
     let q_pos_usize: Vec<usize> = (0..s).map(|i| pos0 + i).collect();
     let mut attn = zeros(s * qhd)?;
-    cross_attention_dense(
-        &q,
-        &kv_keys,
-        &key_positions,
-        &q_pos_usize,
-        cfg.n_heads,
-        hd,
-        cfg.sm_scale(),
-        &mut attn,
-    )?;
+    cross_attention_dense(&q, &kv_keys, &key_positions, &q_pos_usize, cfg.n_heads, hd, cfg.sm_scale(), &mut attn)?;
     o_rope_conjugate(rope, &q_positions, &mut attn, s * cfg.n_heads, hd)?;
+    drop(_sp);
 
     let mut proj = zeros(s * hidden)?;
-    for i in 0..s {
-        matvec_into(
-            &w.o_proj,
-            &attn[i * qhd..(i + 1) * qhd],
-            hidden,
-            qhd,
-            &mut proj[i * hidden..(i + 1) * hidden],
-        )?;
-    }
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_o_proj");
+    deepinfer_core::sync::par_out_rows(&mut proj, hidden, |t0, n, ochunk| {
+        if n > 0 {
+            deepinfer_core::math::mat_t_batched(&w.o_proj, &attn[t0 * qhd..(t0 + n) * qhd], n, qhd, hidden, ochunk);
+        }
+    });
 
     // 4. Sum the two attention outputs, add the residual.
     let mut h_out = h_in.to_vec();
@@ -1197,25 +876,21 @@ fn cross_layer_forward(
     }
 
     // 5. Pre-FFN norm + MoE + residual.
+    drop(_sp);
+    let _sp = deepinfer_prof::span(deepinfer_prof::Category::CpuOp, "lyr_moe");
     let mut x2 = h_out.clone();
     for i in 0..s {
-        rmsnorm(
-            &mut x2[i * hidden..(i + 1) * hidden],
-            &w.ffn_norm,
-            cfg.rms_eps,
-        );
+        rmsnorm(&mut x2[i * hidden..(i + 1) * hidden], &w.ffn_norm, cfg.rms_eps);
     }
     let moe_out = deepinfer_moe::moe_forward(&w.moe, &cfg.moe, &x2, s)?;
     for (o, m) in h_out.iter_mut().zip(moe_out.iter()) {
         *o += m;
     }
+    drop(_sp);
     Ok(h_out)
 }
 
-/// Dense causal attention of `q [s, h, d]` rows against `kv [n, d]` rows
-/// at absolute `key_positions` / `q_positions` (per-query causal mask:
-/// key `j` is visible to query `i` iff `key_positions[j] <= q_positions[i]`).
-/// Two-pass max-subtracted softmax, ascending key order — deterministic.
+/// Dense causal attention of `q [s, h, d]` rows against `kv [n, d]` rows at absolute `key_positions` / `q_positions` (per-query causal mask: key `j` is visible to query `i` iff `key_positions[j] <= q_positions[i]`). Two-pass max-subtracted softmax, ascending key order — deterministic.
 fn cross_attention_dense(
     q: &[f32],
     kv: &[f32],
@@ -1232,70 +907,106 @@ fn cross_attention_dense(
         .checked_mul(h)
         .and_then(|v| v.checked_mul(d))
         .ok_or_else(|| Error::DimensionMismatch("s*h*d overflows".into()))?;
-    ensure!(
-        q.len() == q_len,
-        DimensionMismatch,
-        "q has {} elems, expected s*h*d = {q_len}",
-        q.len()
-    );
-    let kv_len = n
-        .checked_mul(d)
-        .ok_or_else(|| Error::DimensionMismatch("n*d overflows".into()))?;
-    ensure!(
-        kv.len() == kv_len,
-        DimensionMismatch,
-        "kv has {} elems, expected n*d = {kv_len}",
-        kv.len()
-    );
-    ensure!(
-        out.len() == q.len(),
-        DimensionMismatch,
-        "out has {} elems, expected {}",
-        out.len(),
-        q.len()
-    );
-    let mut acc = vec![0.0f32; d];
-    for i in 0..s {
-        let qpos = q_positions[i];
-        for hh in 0..h {
-            let qrow = &q[(i * h + hh) * d..(i * h + hh + 1) * d];
-            let orow = &mut out[(i * h + hh) * d..(i * h + hh + 1) * d];
-            // Pass 1: max of the scaled scores over the causal window.
-            let mut max = f32::NEG_INFINITY;
-            for (j, &kp) in key_positions.iter().enumerate() {
-                if kp > qpos {
+    ensure!(q.len() == q_len, DimensionMismatch, "q has {} elems, expected s*h*d = {q_len}", q.len());
+    let kv_len = n.checked_mul(d).ok_or_else(|| Error::DimensionMismatch("n*d overflows".into()))?;
+    ensure!(kv.len() == kv_len, DimensionMismatch, "kv has {} elems, expected n*d = {kv_len}", kv.len());
+    ensure!(out.len() == q.len(), DimensionMismatch, "out has {} elems, expected {}", out.len(), q.len());
+    // Query-parallel sweep: each query row (all its heads) is independent
+    // and keeps its exact sequential accumulation, so the result is
+    // bit-identical to the sequential form.
+    deepinfer_core::sync::par_out_rows(out, h * d, |q0, n, ochunk| {
+        if n == 0 {
+            return;
+        }
+        let nkeys = key_positions.len();
+        let mut acc = vec![0.0f32; d];
+        let mut scores = vec![0.0f32; nkeys];
+        for ii in 0..n {
+            let i = q0 + ii;
+            let qpos = q_positions[i];
+            let obase = ii * h * d;
+            for hh in 0..h {
+                let qrow = &q[(i * h + hh) * d..(i * h + hh + 1) * d];
+                let orow = &mut ochunk[obase + hh * d..obase + (hh + 1) * d];
+                // Pass 1: visible scores and their max — 4-key register
+                // block (each key's score keeps the ascending-`c`
+                // accumulation of `dot`, so every score is bit-identical
+                // while four independent FMA chains stay in flight).
+                let mut max = f32::NEG_INFINITY;
+                let nk = key_positions.len();
+                let mut j = 0usize;
+                while j + 4 <= nk {
+                    if key_positions[j..j + 4].iter().all(|&kp| kp > qpos) {
+                        j += 4;
+                        continue;
+                    }
+                    let vis = [
+                        key_positions[j] <= qpos,
+                        key_positions[j + 1] <= qpos,
+                        key_positions[j + 2] <= qpos,
+                        key_positions[j + 3] <= qpos,
+                    ];
+                    if vis.iter().any(|&v| v) {
+                        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0, 0.0, 0.0);
+                        let k0 = &kv[j * d..(j + 1) * d];
+                        let k1 = &kv[(j + 1) * d..(j + 2) * d];
+                        let k2 = &kv[(j + 2) * d..(j + 3) * d];
+                        let k3 = &kv[(j + 3) * d..(j + 4) * d];
+                        for c in 0..d {
+                            let qv = qrow[c];
+                            s0 += k0[c] * qv;
+                            s1 += k1[c] * qv;
+                            s2 += k2[c] * qv;
+                            s3 += k3[c] * qv;
+                        }
+                        let sc = [s0 * sm_scale, s1 * sm_scale, s2 * sm_scale, s3 * sm_scale];
+                        for (jj, &sv) in sc.iter().enumerate() {
+                            if vis[jj] {
+                                scores[j + jj] = sv;
+                                if sv > max {
+                                    max = sv;
+                                }
+                            }
+                        }
+                    }
+                    j += 4;
+                }
+                while j < nk {
+                    let kp = key_positions[j];
+                    if kp <= qpos {
+                        let score = dot(qrow, &kv[j * d..(j + 1) * d]) * sm_scale;
+                        scores[j] = score;
+                        if score > max {
+                            max = score;
+                        }
+                    }
+                    j += 1;
+                }
+                if max == f32::NEG_INFINITY {
+                    orow.fill(0.0);
                     continue;
                 }
-                let score = dot(qrow, &kv[j * d..(j + 1) * d]) * sm_scale;
-                if score > max {
-                    max = score;
+                // Pass 2: softmax weights and the weighted KV sum.
+                let mut sum = 0.0f32;
+                acc.iter_mut().for_each(|a| *a = 0.0);
+                for (j, &kp) in key_positions.iter().enumerate() {
+                    if kp > qpos {
+                        continue;
+                    }
+                    let wgt = (scores[j] - max).exp();
+                    sum += wgt;
+                    let krow = &kv[j * d..(j + 1) * d];
+                    for (a, k) in acc.iter_mut().zip(krow.iter()) {
+                        *a += wgt * k;
+                    }
                 }
-            }
-            if max == f32::NEG_INFINITY {
-                orow.fill(0.0);
-                continue;
-            }
-            // Pass 2: softmax weights and the weighted KV sum.
-            let mut sum = 0.0f32;
-            acc.iter_mut().for_each(|a| *a = 0.0);
-            for (j, &kp) in key_positions.iter().enumerate() {
-                if kp > qpos {
-                    continue;
+                let inv = 1.0 / sum;
+                for (o, a) in orow.iter_mut().zip(acc.iter()) {
+                    *o = a * inv;
                 }
-                let score = dot(qrow, &kv[j * d..(j + 1) * d]) * sm_scale;
-                let wgt = (score - max).exp();
-                sum += wgt;
-                let krow = &kv[j * d..(j + 1) * d];
-                for (a, k) in acc.iter_mut().zip(krow.iter()) {
-                    *a += wgt * k;
-                }
-            }
-            let inv = 1.0 / sum;
-            for (o, a) in orow.iter_mut().zip(acc.iter()) {
-                *o = a * inv;
             }
         }
-    }
+    });
     Ok(())
 }
 
@@ -1397,10 +1108,7 @@ mod tests {
         assert_eq!(rows.len(), drafts.len());
         for (j, &d) in drafts.iter().enumerate() {
             let expect = seq.decode_step(1, d).unwrap();
-            assert_eq!(
-                rows[j], expect,
-                "verify row {j} must equal the sequential decode logits"
-            );
+            assert_eq!(rows[j], expect, "verify row {j} must equal the sequential decode logits");
         }
         assert_eq!(chunked.seq_len(1), seq.seq_len(1));
         // A rejected tail rolls back to the exact pre-verify state.
@@ -1432,35 +1140,22 @@ mod tests {
         assert_eq!(d.hidden.len(), m.config.hidden_size);
     }
 
-    /// L1 mapping goldens: pre = 1, core = 2, K = 2 over 4 stored
-    /// self layers executes the virtual sequence
-    /// [0 | 1 2 | 1 2 | 3] — the shared weight views and the one
-    /// injection boundary (after pass 0, not after the last pass).
+    /// L1 mapping goldens: pre = 1, core = 2, K = 2 over 4 stored self layers executes the virtual sequence [0 | 1 2 | 1 2 | 3] — the shared weight views and the one injection boundary (after pass 0, not after the last pass).
     #[test]
     fn loopspec_mapping_goldens() {
         use crate::config::LoopSpec;
-        let ls = LoopSpec {
-            loop_pre: 1,
-            loop_core: 2,
-            loop_k: 2,
-            input_injection: true,
-        };
+        let ls = LoopSpec { loop_pre: 1, loop_core: 2, loop_k: 2, input_injection: true };
         assert_eq!(ls.n_virtual(4), 6);
         let stored: Vec<usize> = (0..ls.n_virtual(4)).map(|v| ls.stored_layer(v)).collect();
         assert_eq!(stored, vec![0, 1, 2, 1, 2, 3]);
-        let boundaries: Vec<bool> = (0..ls.n_virtual(4))
-            .map(|v| ls.injection_boundary(v))
-            .collect();
+        let boundaries: Vec<bool> = (0..ls.n_virtual(4)).map(|v| ls.injection_boundary(v)).collect();
         assert_eq!(
             boundaries,
             vec![false, false, true, false, false, false],
             "one injection boundary after pass 0 only"
         );
         // Without injection (or K < 2), no boundaries anywhere.
-        let ls_noinj = LoopSpec {
-            input_injection: false,
-            ..ls
-        };
+        let ls_noinj = LoopSpec { input_injection: false, ..ls };
         assert!((0..ls.n_virtual(4)).all(|v| !ls_noinj.injection_boundary(v)));
         // K = 1 is the identity mapping whatever pre/core say.
         let ls_k1 = LoopSpec { loop_k: 1, ..ls };
@@ -1469,20 +1164,13 @@ mod tests {
         assert_eq!(k1_stored, vec![0, 1, 2, 3]);
     }
 
-    /// L1: a K = 1 loop spec over any pre/core partition executes the
-    /// plain stack — bit-identical forwards to a loopless model of the
-    /// same seed.
+    /// L1: a K = 1 loop spec over any pre/core partition executes the plain stack — bit-identical forwards to a loopless model of the same seed.
     #[test]
     fn loop_k1_is_bit_identical_to_plain() {
         let mut plain_cfg = ModelConfig::v41_tiny();
         plain_cfg.loop_spec = crate::config::LoopSpec::default();
         let mut looped_cfg = ModelConfig::v41_tiny();
-        looped_cfg.loop_spec = crate::config::LoopSpec {
-            loop_pre: 1,
-            loop_core: 1,
-            loop_k: 1,
-            input_injection: true,
-        };
+        looped_cfg.loop_spec = crate::config::LoopSpec { loop_pre: 1, loop_core: 1, loop_k: 1, input_injection: true };
         let mut a = DeepSeekModel::random_init(&plain_cfg, 77).unwrap();
         let mut b = DeepSeekModel::random_init(&looped_cfg, 77).unwrap();
         let prompt = vec![1u32, 2, 3];
@@ -1496,22 +1184,13 @@ mod tests {
         }
     }
 
-    /// THE L1 golden: a looped model (pre 1, core 1, K 2 — 3 virtual
-    /// self layers over the tiny config's 2 stored) is bit-identical to
-    /// the UNROLLED reference: a plain 3-self-layer model whose stored
-    /// layers are the looped model's weights with the core duplicated,
-    /// every step of a prefill + decode chain.
+    /// THE L1 golden: a looped model (pre 1, core 1, K 2 — 3 virtual self layers over the tiny config's 2 stored) is bit-identical to the UNROLLED reference: a plain 3-self-layer model whose stored layers are the looped model's weights with the core duplicated, every step of a prefill + decode chain.
     #[test]
     fn looped_k2_matches_the_unrolled_reference() {
         use crate::config::LoopSpec;
         use deepinfer_dsa::LayerPlan;
         let looped_cfg = ModelConfig {
-            loop_spec: LoopSpec {
-                loop_pre: 1,
-                loop_core: 1,
-                loop_k: 2,
-                input_injection: false,
-            },
+            loop_spec: LoopSpec { loop_pre: 1, loop_core: 1, loop_k: 2, input_injection: false },
             // One mode per VIRTUAL layer: pre + 2 x core = 3.
             layer_plan: LayerPlan::all_dsa(8, 3),
             ..ModelConfig::v41_tiny()
@@ -1529,8 +1208,7 @@ mod tests {
         // Unroll the weights: [l0 | l1 | l1'] — the core duplicated as
         // a shared weight view materialized once.
         let stored = &looped.weights.self_layers;
-        unrolled.weights.self_layers =
-            vec![stored[0].clone(), stored[1].clone(), stored[1].clone()];
+        unrolled.weights.self_layers = vec![stored[0].clone(), stored[1].clone(), stored[1].clone()];
         // Everything else identical.
         unrolled.weights.embed = looped.weights.embed.clone();
         unrolled.weights.final_norm = looped.weights.final_norm.clone();
@@ -1555,20 +1233,14 @@ mod tests {
         assert_eq!(a.self_caches.len(), unrolled.self_caches.len());
     }
 
-    /// Input injection (the fidelity flag) changes the pass-2 forward
-    /// and stays deterministic.
+    /// Input injection (the fidelity flag) changes the pass-2 forward and stays deterministic.
     #[test]
     fn input_injection_changes_the_forward_deterministically() {
         use crate::config::LoopSpec;
         use deepinfer_dsa::LayerPlan;
         let mk = |inj: bool| {
             let cfg = ModelConfig {
-                loop_spec: LoopSpec {
-                    loop_pre: 1,
-                    loop_core: 1,
-                    loop_k: 2,
-                    input_injection: inj,
-                },
+                loop_spec: LoopSpec { loop_pre: 1, loop_core: 1, loop_k: 2, input_injection: inj },
                 layer_plan: LayerPlan::all_dsa(8, 3),
                 ..ModelConfig::v41_tiny()
             };
@@ -1594,9 +1266,7 @@ mod tests {
         // and the serving spec path share it.
         let mut m = tiny_model(13);
         assert!(m.has_mtp(), "v41_tiny must carry MTP weights");
-        let hidden: Vec<f32> = (0..m.config.hidden_size)
-            .map(|i| (i as f32 * 0.11) - 0.5)
-            .collect();
+        let hidden: Vec<f32> = (0..m.config.hidden_size).map(|i| (i as f32 * 0.11) - 0.5).collect();
         let a = m.draft_step(30, &hidden).unwrap();
         let b = m.draft_step(30, &hidden).unwrap();
         assert_eq!(a.token, b.token);
@@ -1605,9 +1275,7 @@ mod tests {
         assert!(a.confidence > 0.0 && a.confidence <= 1.0 + 1e-5);
         // Validation.
         assert!(m.draft_step(256, &hidden).is_err(), "token == vocab");
-        assert!(m
-            .draft_step(0, &hidden[..m.config.hidden_size - 1])
-            .is_err());
+        assert!(m.draft_step(0, &hidden[..m.config.hidden_size - 1]).is_err());
     }
 
     #[test]
@@ -1702,10 +1370,7 @@ mod tests {
         assert!(m.snapshot_prefix(99, 1).is_err(), "unknown sequence");
         // Head snapshot (n == len) keeps the rings as they are.
         let head = m.snapshot_prefix(2, 6).unwrap();
-        assert!(
-            m.restore_prefix(2, &head).is_err(),
-            "restore into a non-empty sequence"
-        );
+        assert!(m.restore_prefix(2, &head).is_err(), "restore into a non-empty sequence");
         m.restore_prefix(3, &head).unwrap();
         assert_eq!(m.seq_len(3), 6);
         let a = m.decode_step(2, 7).unwrap();
@@ -1751,39 +1416,23 @@ mod tests {
         assert!(cross_attention_dense(&q, &kv, &[0, 1, 2], &[1, 2], 1, 3, 1.0, &mut out).is_err());
     }
 
-    /// A1 (CSA2) battery entry 1: the default plan is bit-identical to the
-    /// explicitly-parsed all-Dsa plan, and both match the pre-CSA2
-    /// behavior's shape contract (topk from the indexer config).
+    /// A1 (CSA2) battery entry 1: the default plan is bit-identical to the explicitly-parsed all-Dsa plan, and both match the pre-CSA2 behavior's shape contract (topk from the indexer config).
     #[test]
     fn default_layer_plan_is_bit_identical_to_all_dsa() {
         use deepinfer_dsa::{LayerMode, LayerPlan};
         let mut a = tiny_model(31);
         let mut b = tiny_model(31);
         // Same effective plan, two construction routes.
-        assert_eq!(
-            a.config.layer_plan,
-            LayerPlan::all_dsa(a.config.dsa.topk_tokens, a.config.n_self_layers)
-        );
+        assert_eq!(a.config.layer_plan, LayerPlan::all_dsa(a.config.dsa.topk_tokens, a.config.n_self_layers));
         let prompt = vec![3u32, 9, 5, 1];
-        assert_eq!(
-            a.prefill(0, &prompt).unwrap(),
-            b.prefill(0, &prompt).unwrap()
-        );
+        assert_eq!(a.prefill(0, &prompt).unwrap(), b.prefill(0, &prompt).unwrap());
         for t in [7u32, 2, 8] {
             assert_eq!(a.decode_step(0, t).unwrap(), b.decode_step(0, t).unwrap());
         }
-        assert!(a
-            .config
-            .layer_plan
-            .modes
-            .iter()
-            .all(|m| matches!(m, LayerMode::Dsa { .. })));
+        assert!(a.config.layer_plan.modes.iter().all(|m| matches!(m, LayerMode::Dsa { .. })));
     }
 
-    /// A1 battery entry 2: a Full layer is bit-identical to a Swa layer
-    /// whose window covers the whole sequence (both read every causal
-    /// row, plain sm_scale) — and Full/Swa layers never touch the DSA
-    /// indexer (the mode-conditional indexer skip).
+    /// A1 battery entry 2: a Full layer is bit-identical to a Swa layer whose window covers the whole sequence (both read every causal row, plain sm_scale) — and Full/Swa layers never touch the DSA indexer (the mode-conditional indexer skip).
     #[test]
     fn full_layer_equals_wide_swa_and_skips_the_indexer() {
         use deepinfer_dsa::LayerMode;
@@ -1819,16 +1468,11 @@ mod tests {
         // the per-layer key-side memory are both gone).
         for l in 0..a.config.n_self_layers {
             let empty = a.seqs.get(&0).map(|st| st.indexer_k[l].rows() == 0);
-            assert_eq!(
-                empty,
-                Some(true),
-                "layer {l} must not accumulate indexer rows"
-            );
+            assert_eq!(empty, Some(true), "layer {l} must not accumulate indexer rows");
         }
     }
 
-    /// A1 battery entry 3: a mixed plan (one of each mode) runs, is
-    /// deterministic, and rolls back across mode boundaries exactly.
+    /// A1 battery entry 3: a mixed plan (one of each mode) runs, is deterministic, and rolls back across mode boundaries exactly.
     #[test]
     fn mixed_plan_deterministic_and_rollback_exact() {
         use deepinfer_dsa::LayerMode;
@@ -1871,9 +1515,7 @@ mod tests {
         assert_ne!(s1, s123);
     }
 
-    /// A1 battery entry 4: the Cascade mode re-weights the gate blend
-    /// (conv-primary) — the mixed-mode model differs from the same model
-    /// with Dsa layers at the same k, deterministically.
+    /// A1 battery entry 4: the Cascade mode re-weights the gate blend (conv-primary) — the mixed-mode model differs from the same model with Dsa layers at the same k, deterministically.
     #[test]
     fn cascade_mode_changes_selection_deterministically() {
         // A hand-crafted flip fixture: at tiny scale the random gates sit
@@ -1953,16 +1595,12 @@ mod tests {
         assert_eq!(mk(LayerMode::Dsa { topk: 1 }), (dl, dr));
     }
 
-    /// A1 battery entry 5: a moba study-mode layer runs and stays causal
-    /// + deterministic (the study arm is exercised end-to-end).
+    /// A1 battery entry 5: a moba study-mode layer runs and stays causal + deterministic (the study arm is exercised end-to-end).
     #[test]
     fn moba_study_mode_runs_deterministically() {
         use deepinfer_dsa::LayerMode;
         let mut cfg = ModelConfig::v41_tiny();
-        cfg.layer_plan.modes = vec![
-            LayerMode::Dsa { topk: 8 },
-            LayerMode::Moba { blocks: 2, keep: 1 },
-        ];
+        cfg.layer_plan.modes = vec![LayerMode::Dsa { topk: 8 }, LayerMode::Moba { blocks: 2, keep: 1 }];
         let mut a = DeepSeekModel::random_init(&cfg, 19).unwrap();
         let mut b = DeepSeekModel::random_init(&cfg, 19).unwrap();
         let prompt = vec![5u32, 1, 9];
@@ -1974,26 +1612,19 @@ mod tests {
         assert_eq!(r, b.decode_step(0, 4).unwrap());
     }
 
-    /// A4 battery entry: the parallel draft head attaches and proposes k
-    /// valid tokens in one pass; greedy verification accepts/rejects them
-    /// through the ordinary path.
+    /// A4 battery entry: the parallel draft head attaches and proposes k valid tokens in one pass; greedy verification accepts/rejects them through the ordinary path.
     #[test]
     fn parallel_drafter_attaches_and_proposes() {
         use deepinfer_mtp::ParallelDraftHead;
         let mut m = tiny_model(23);
         assert!(!m.has_parallel_drafter());
-        let mtp_cfg = deepinfer_mtp::MtpConfig {
-            hidden: m.config.hidden_size,
-            vocab: m.config.vocab_size,
-            draft_len: 4,
-        };
+        let mtp_cfg =
+            deepinfer_mtp::MtpConfig { hidden: m.config.hidden_size, vocab: m.config.vocab_size, draft_len: 4 };
         let mut rng = deepinfer_core::rng::Philox::new(0xEA61, 2);
         let head = ParallelDraftHead::from_config(&mtp_cfg, 4, &mut rng);
         m.set_parallel_drafter(head);
         assert!(m.has_parallel_drafter());
-        let hidden: Vec<f32> = (0..m.config.hidden_size)
-            .map(|i| (i as f32 * 0.09) - 0.4)
-            .collect();
+        let hidden: Vec<f32> = (0..m.config.hidden_size).map(|i| (i as f32 * 0.09) - 0.4).collect();
         let toks = m.draft_parallel(30, &hidden, 3).unwrap();
         assert_eq!(toks.len(), 3);
         for (j, d) in toks.iter().enumerate() {
@@ -2002,16 +1633,12 @@ mod tests {
         }
         // Determinism + k bounds.
         let again = m.draft_parallel(30, &hidden, 3).unwrap();
-        assert_eq!(
-            toks.iter().map(|d| d.token).collect::<Vec<_>>(),
-            again.iter().map(|d| d.token).collect::<Vec<_>>()
-        );
+        assert_eq!(toks.iter().map(|d| d.token).collect::<Vec<_>>(), again.iter().map(|d| d.token).collect::<Vec<_>>());
         assert!(m.draft_parallel(30, &hidden, 0).is_err());
         assert!(m.draft_parallel(30, &hidden, 9).is_err());
     }
 
-    /// A3 battery entry: `hc_streams > 1` is refused by the model
-    /// constructor (the honest guard; the readiness lane).
+    /// A3 battery entry: `hc_streams > 1` is refused by the model constructor (the honest guard; the readiness lane).
     #[test]
     fn hc_stream_planes_are_refused_at_construction() {
         let mut cfg = ModelConfig::v41_tiny();

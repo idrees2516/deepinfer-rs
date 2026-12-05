@@ -4,12 +4,7 @@
 //! cargo run -p deepinfer-runtime --release --example decode_bench
 //! ```
 //!
-//! Prefills a medium CPU-reference model (hidden 512, 2 self + 2 cross
-//! layers, DSA indexer index-dim 512) at three context lengths and times
-//! 64 greedy decode steps each. The incremental indexer-key path
-//! (`project_k_rows_append` + `scores_ex_kproj`) makes the per-step
-//! indexer cost independent of the cached history length; the number to
-//! watch is the growth of `ms/token` with `context`.
+//! Prefills a medium CPU-reference model (hidden 512, 2 self + 2 cross layers, DSA indexer index-dim 512) at three context lengths and times 64 greedy decode steps each. The incremental indexer-key path (`project_k_rows_append` + `scores_ex_kproj`) makes the per-step indexer cost independent of the cached history length; the number to watch is the growth of `ms/token` with `context`.
 
 use deepinfer_runtime::{DeepSeekModel, ModelConfig};
 use std::time::Instant;
@@ -84,11 +79,7 @@ fn main() {
     run_case(2048, 64);
     if std::env::var("PROF").is_ok() {
         let report = deepinfer_prof::finish();
-        std::fs::write(
-            "decode_trace.json",
-            deepinfer_prof::write_trace_json(&report),
-        )
-        .unwrap();
+        std::fs::write("decode_trace.json", deepinfer_prof::write_trace_json(&report)).unwrap();
         println!("trace written to decode_trace.json");
     }
 }

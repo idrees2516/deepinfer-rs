@@ -1,30 +1,12 @@
 //! The MSA2 compressed multi-head Index Branch (§2.1, Eq. 3–5).
 //!
-//! Eq. 3 projects the indexer input into `H_I = 16` RoPE'd, per-head
-//! RMSNormed index query heads of `d_I = 128` and a single index key
-//! head of the same dim (RoPE on 64 of the 128 dims for both). Eq. 4
-//! pools each window of `W = 4` consecutive index keys *within a
-//! document* into one representative key through a softmax over the
-//! learned per-layer query `q̂` — a 4× reduction of both indexer
-//! computation and index-key storage (four compressed keys per
-//! 16-token block). Eq. 5 scores each candidate block by the maximum
-//! scaled dot product over index heads and the block's windows:
+//! Eq. 3 projects the indexer input into `H_I = 16` RoPE'd, per-head RMSNormed index query heads of `d_I = 128` and a single index key head of the same dim (RoPE on 64 of the 128 dims for both). Eq. 4 pools each window of `W = 4` consecutive index keys *within a document* into one representative key through a softmax over the learned per-layer query `q̂` — a 4× reduction of both indexer computation and index-key storage (four compressed keys per 16-token block). Eq. 5 scores each candidate block by the maximum scaled dot product over index heads and the block's windows:
 //!
 //! `score(i, b) = max_h max_{W ⊆ B_b} ⟨q^I_{h,i}, k̄^I_W⟩ / √d_I`
 //!
 //! ## Determinism contract
 //!
-//! The pooled key of a window is recomputed from its member keys in
-//! ascending row order whenever membership grows (a partial window at
-//! the tail of its document), and frozen once the window is full or
-//! its document has ended — so incremental appends, a cold rebuild
-//! from the same rows, and any truncate-then-reappend sequence all
-//! produce bit-identical compressed keys. Scoring iterates windows in
-//! ascending order and heads in ascending order under an
-//! order-independent `max`, so the score matrix is bit-deterministic.
-//! The `1/√d_I` scale of Eq. 4/5 is the PRECOMPUTED reciprocal
-//! (`s = ⟨q, k⟩ · (1/√d_I)`) — the canonical pinned form (a literal
-//! division is not bit-identical to the reciprocal product).
+//! The pooled key of a window is recomputed from its member keys in ascending row order whenever membership grows (a partial window at the tail of its document), and frozen once the window is full or its document has ended — so incremental appends, a cold rebuild from the same rows, and any truncate-then-reappend sequence all produce bit-identical compressed keys. Scoring iterates windows in ascending order and heads in ascending order under an order-independent `max`, so the score matrix is bit-deterministic. The `1/√d_I` scale of Eq. 4/5 is the PRECOMPUTED reciprocal (`s = ⟨q, k⟩ · (1/√d_I)`) — the canonical pinned form (a literal division is not bit-identical to the reciprocal product).
 //!
 //! ## Modeling notes
 //!
@@ -45,27 +27,20 @@ use deepinfer_core::norm::rms_mean_square;
 use deepinfer_core::rope::Rope;
 use deepinfer_core::{ensure, Result};
 
-/// One compression window: up to `W` consecutive index keys of one
-/// document pooled into the representative key `k̄^I_W` (Eq. 4).
+/// One compression window: up to `W` consecutive index keys of one document pooled into the representative key `k̄^I_W` (Eq. 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     /// First member row (absolute key position).
     pub start: usize,
-    /// Member count (≤ `compress_window`; a trailing window of a
-    /// document may hold fewer).
+    /// Member count (≤ `compress_window`; a trailing window of a document may hold fewer).
     pub members: usize,
     /// The window's document id.
     pub doc: u64,
 }
 
-/// The incremental index-key state of one MSA2 layer: every rotated
-/// index key row plus the compressed-window cache the score stage
-/// reads.
+/// The incremental index-key state of one MSA2 layer: every rotated index key row plus the compressed-window cache the score stage reads.
 ///
-/// The per-layer compression query `q̂` (Eq. 4) is owned by the state —
-/// it is a layer constant. Appends are `O(d_I)` amortized (one
-/// pooled-key recompute over the current tail window);
-/// [`IndexKeyState::truncate`] is the exact rollback primitive.
+/// The per-layer compression query `q̂` (Eq. 4) is owned by the state — it is a layer constant. Appends are `O(d_I)` amortized (one pooled-key recompute over the current tail window); [`IndexKeyState::truncate`] is the exact rollback primitive.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexKeyState {
     /// `[rows][d_I]` — rotated index key rows `k^I_j` (Eq. 3).
@@ -83,21 +58,13 @@ pub struct IndexKeyState {
 }
 
 impl IndexKeyState {
-    /// An empty state for an indexer geometry, owning the layer's
-    /// compression query `q̂`.
+    /// An empty state for an indexer geometry, owning the layer's compression query `q̂`.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on a non-positive
-    /// `d_index`/`compress_window`;
-    /// [`deepinfer_core::Error::DimensionMismatch`] when `qhat` does
-    /// not have `d_index` elements.
+    /// [`deepinfer_core::Error::InvalidArgument`] on a non-positive `d_index`/`compress_window`; [`deepinfer_core::Error::DimensionMismatch`] when `qhat` does not have `d_index` elements.
     pub fn new(d_index: usize, compress_window: usize, qhat: &[f32]) -> Result<Self> {
         ensure!(d_index >= 1, InvalidArgument, "d_index must be >= 1");
-        ensure!(
-            compress_window >= 1,
-            InvalidArgument,
-            "compress_window must be >= 1"
-        );
+        ensure!(compress_window >= 1, InvalidArgument, "compress_window must be >= 1");
         ensure!(
             qhat.len() == d_index,
             DimensionMismatch,
@@ -140,18 +107,12 @@ impl IndexKeyState {
         &self.qhat
     }
 
-    /// Appends one rotated index-key row (the Eq. 3 form — see
-    /// [`index_key_rows`]) belonging to document `doc`, maintaining
-    /// the compressed-window cache (Eq. 4).
+    /// Appends one rotated index-key row (the Eq. 3 form — see [`index_key_rows`]) belonging to document `doc`, maintaining the compressed-window cache (Eq. 4).
     ///
-    /// A window never crosses a document boundary: a doc change forces
-    /// a new window; a window fills at `compress_window` members; the
-    /// trailing window of a document re-pools as it grows.
+    /// A window never crosses a document boundary: a doc change forces a new window; a window fills at `compress_window` members; the trailing window of a document re-pools as it grows.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::DimensionMismatch`] on a row-length
-    /// disagreement; [`deepinfer_core::Error::Numerical`] on
-    /// non-finite rows or a degenerate softmax (all-`-inf` logits).
+    /// [`deepinfer_core::Error::DimensionMismatch`] on a row-length disagreement; [`deepinfer_core::Error::Numerical`] on non-finite rows or a degenerate softmax (all-`-inf` logits).
     pub fn append(&mut self, k_row: &[f32], doc: u64) -> Result<()> {
         ensure!(
             k_row.len() == self.d_index,
@@ -166,23 +127,14 @@ impl IndexKeyState {
         self.docs.push(doc);
 
         let same_doc = self.windows.last().map(|w| w.doc) == Some(doc);
-        let open = self
-            .windows
-            .last()
-            .map(|w| w.members < self.compress_window)
-            .unwrap_or(false);
+        let open = self.windows.last().map(|w| w.members < self.compress_window).unwrap_or(false);
         if same_doc && open {
             // Grow the tail window of the same document.
             let w = self.windows.last_mut().expect("checked open");
             w.members += 1;
         } else {
-            self.windows.push(Window {
-                start: row,
-                members: 1,
-                doc,
-            });
-            self.pooled
-                .extend(std::iter::repeat_n(0.0f32, self.d_index));
+            self.windows.push(Window { start: row, members: 1, doc });
+            self.pooled.extend(std::iter::repeat_n(0.0f32, self.d_index));
         }
         let idx = self.windows.len() - 1;
         let start = self.windows[idx].start;
@@ -191,8 +143,7 @@ impl IndexKeyState {
         Ok(())
     }
 
-    /// Recomputes window `idx`'s pooled key (Eq. 4): member logits
-    /// `⟨q̂, k_l⟩/√d_I`, softmax over members (ascending), weighted sum.
+    /// Recomputes window `idx`'s pooled key (Eq. 4): member logits `⟨q̂, k_l⟩/√d_I`, softmax over members (ascending), weighted sum.
     fn repool(&mut self, idx: usize, start: usize, members: usize) -> Result<()> {
         let di = self.d_index;
         let scale = 1.0 / (di as f32).sqrt();
@@ -209,11 +160,7 @@ impl IndexKeyState {
                 m = l;
             }
         }
-        ensure!(
-            m.is_finite(),
-            Numerical,
-            "window {idx}: softmax logits are all -inf (degenerate qhat dot key)"
-        );
+        ensure!(m.is_finite(), Numerical, "window {idx}: softmax logits are all -inf (degenerate qhat dot key)");
         let mut denom = 0.0f32;
         for &l in logits.iter() {
             denom += (l - m).exp();
@@ -231,10 +178,7 @@ impl IndexKeyState {
         Ok(())
     }
 
-    /// The exact rollback primitive: drops rows beyond `rows` (their
-    /// windows with them) and re-pools the window straddling the
-    /// boundary over its surviving members — bit-identical to a cold
-    /// rebuild of the same rows.
+    /// The exact rollback primitive: drops rows beyond `rows` (their windows with them) and re-pools the window straddling the boundary over its surviving members — bit-identical to a cold rebuild of the same rows.
     pub fn truncate(&mut self, rows: usize) {
         if rows >= self.rows() {
             return;
@@ -264,13 +208,10 @@ impl IndexKeyState {
         }
     }
 
-    /// Batch constructor: appends `k_rows` (`[n][d_index]`, the Eq. 3
-    /// rotated form) with per-row document ids — the golden the
-    /// incremental appends must reproduce bit-exactly.
+    /// Batch constructor: appends `k_rows` (`[n][d_index]`, the Eq. 3 rotated form) with per-row document ids — the golden the incremental appends must reproduce bit-exactly.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::DimensionMismatch`] on shape
-    /// disagreement (propagated from [`IndexKeyState::append`]).
+    /// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement (propagated from [`IndexKeyState::append`]).
     pub fn from_rows(
         k_rows: &[f32],
         docs: &[u64],
@@ -293,18 +234,12 @@ impl IndexKeyState {
     }
 }
 
-/// Projects hidden rows into the rotated, per-head-normed index QUERY
-/// heads (Eq. 3): `[q^I_{1,i}; ...; q^I_{H_I,i}] = RoPE(Norm(W^IQ x))`
-/// — per-head RMSNorm over each `d_I` slice, RoPE on the first
-/// `index_rotary_dim` dims of each head at the row's position.
+/// Projects hidden rows into the rotated, per-head-normed index QUERY heads (Eq. 3): `[q^I_{1,i}; ...; q^I_{H_I,i}] = RoPE(Norm(W^IQ x))` — per-head RMSNorm over each `d_I` slice, RoPE on the first `index_rotary_dim` dims of each head at the row's position.
 ///
 /// Returns `[s_q][H_I · d_I]`.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::Numerical`] on non-finite
-/// values; [`deepinfer_core::Error::OutOfRange`] on a position beyond
-/// the rope cache.
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::Numerical`] on non-finite values; [`deepinfer_core::Error::OutOfRange`] on a position beyond the rope cache.
 pub fn index_query_rows(
     w: &Msa2Weights,
     cfg: &Msa2Config,
@@ -356,9 +291,7 @@ pub fn index_query_rows(
     Ok(q)
 }
 
-/// Projects hidden rows into the rotated index KEY rows (Eq. 3):
-/// `k^I_j = RoPE(Norm(W^IK x_j))` — RMSNorm over the single `d_I`-dim
-/// key head, RoPE on the first `index_rotary_dim` dims at position `j`.
+/// Projects hidden rows into the rotated index KEY rows (Eq. 3): `k^I_j = RoPE(Norm(W^IK x_j))` — RMSNorm over the single `d_I`-dim key head, RoPE on the first `index_rotary_dim` dims at position `j`.
 ///
 /// Returns `[n][d_I]`.
 ///
@@ -380,12 +313,7 @@ pub fn index_key_rows(
         "x_hidden has {} elements, expected n*hidden = {k_len}",
         x_hidden.len()
     );
-    ensure!(
-        positions.len() == n,
-        DimensionMismatch,
-        "positions has {} entries, expected n = {n}",
-        positions.len()
-    );
+    ensure!(positions.len() == n, DimensionMismatch, "positions has {} entries, expected n = {n}", positions.len());
     ensure_finite(x_hidden, "x_hidden")?;
     let wk_len = checked_dim(di, hidden, "w_ik length")?;
     ensure!(
@@ -406,21 +334,14 @@ pub fn index_key_rows(
     Ok(k)
 }
 
-/// The block-score stage (Eq. 5): for each query, the maximum scaled
-/// dot product over index heads and the windows of each block.
+/// The block-score stage (Eq. 5): for each query, the maximum scaled dot product over index heads and the windows of each block.
 ///
-/// A window is eligible for the query at absolute position `p_i` when
-/// its first member row is `≤ p_i` (a window entirely after the query
-/// cannot contribute — its keys are all `j > i`). A block with no
-/// eligible window carries the `-inf` sentinel and is never selected
-/// by [`crate::select_blocks`].
+/// A window is eligible for the query at absolute position `p_i` when its first member row is `≤ p_i` (a window entirely after the query cannot contribute — its keys are all `j > i`). A block with no eligible window carries the `-inf` sentinel and is never selected by [`crate::select_blocks`].
 ///
 /// Returns `[s_q][n_blocks]` with `n_blocks = ceil(rows / B_k)`.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement;
-/// [`deepinfer_core::Error::Numerical`] on non-finite inputs;
-/// [`deepinfer_core::Error::CapacityExceeded`] on size overflow.
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::Numerical`] on non-finite inputs; [`deepinfer_core::Error::CapacityExceeded`] on size overflow.
 pub fn index_scores(
     w: &Msa2Weights,
     cfg: &Msa2Config,
@@ -434,13 +355,10 @@ pub fn index_scores(
     scores_over_pooled(cfg, state, &q, s_q, query_positions)
 }
 
-/// The score stage over pre-projected query rows and the state's
-/// pooled window keys — the decode hot path's inner half.
+/// The score stage over pre-projected query rows and the state's pooled window keys — the decode hot path's inner half.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::CapacityExceeded`] on size
-/// overflow.
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::CapacityExceeded`] on size overflow.
 pub fn scores_over_pooled(
     cfg: &Msa2Config,
     state: &IndexKeyState,
@@ -523,14 +441,7 @@ mod tests {
     fn build(cfg: &Msa2Config, seed: u64) -> (Msa2Weights, Rope, Philox) {
         let mut rng = Philox::new(seed, 3);
         let w = Msa2Weights::from_config(cfg, &mut rng);
-        let rope = Rope::new(
-            cfg.index_rotary_dim,
-            cfg.rope_style,
-            cfg.rope_base,
-            None,
-            cfg.max_position,
-        )
-        .unwrap();
+        let rope = Rope::new(cfg.index_rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
         (w, rope, rng)
     }
 
@@ -545,8 +456,7 @@ mod tests {
         let pos: Vec<u32> = (0..n as u32).collect();
         let k = index_key_rows(&w, &cfg, &rope, &x, n, &pos).unwrap();
         let docs = vec![0u64; n];
-        let st = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat)
-            .unwrap();
+        let st = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
 
         // Naive: windows at [0,2), [2,4), ... (single doc).
         let di = cfg.index_dim;
@@ -555,8 +465,7 @@ mod tests {
             let inv = 1.0 / (di as f32).sqrt();
             let mut logits = Vec::new();
             for l in 0..win.members {
-                logits
-                    .push(deepinfer_core::math::dot(&w.qhat, &members[l * di..(l + 1) * di]) * inv);
+                logits.push(deepinfer_core::math::dot(&w.qhat, &members[l * di..(l + 1) * di]) * inv);
             }
             let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let denom: f32 = logits.iter().map(|l| (l - m).exp()).sum();
@@ -567,11 +476,7 @@ mod tests {
                     *o += wl * v;
                 }
             }
-            assert_eq!(
-                &st.pooled()[wi * di..(wi + 1) * di],
-                &naive[..],
-                "window {wi}"
-            );
+            assert_eq!(&st.pooled()[wi * di..(wi + 1) * di], &naive[..], "window {wi}");
         }
         // 10 rows / window 2 -> 5 windows.
         assert_eq!(st.windows().len(), 5);
@@ -590,24 +495,14 @@ mod tests {
         let docs: Vec<u64> = [0, 0, 0, 1, 1, 1, 1, 2, 2].to_vec();
         let mut st = IndexKeyState::new(cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
         for r in 0..n {
-            st.append(&k[r * cfg.index_dim..(r + 1) * cfg.index_dim], docs[r])
-                .unwrap();
+            st.append(&k[r * cfg.index_dim..(r + 1) * cfg.index_dim], docs[r]).unwrap();
         }
         // Doc 0: windows [0,2), then the row-2 tail (doc ends at 3).
         // Doc 1: fresh windows [3,5), [5,7). Doc 2: windows [7,9).
-        let starts: Vec<(usize, usize, u64)> = st
-            .windows()
-            .iter()
-            .map(|w| (w.start, w.members, w.doc))
-            .collect();
-        assert_eq!(
-            starts,
-            vec![(0, 2, 0), (2, 1, 0), (3, 2, 1), (5, 2, 1), (7, 2, 2)]
-        );
+        let starts: Vec<(usize, usize, u64)> = st.windows().iter().map(|w| (w.start, w.members, w.doc)).collect();
+        assert_eq!(starts, vec![(0, 2, 0), (2, 1, 0), (3, 2, 1), (5, 2, 1), (7, 2, 2)]);
         // Incremental == batch, bit-exact.
-        let batch =
-            IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat)
-                .unwrap();
+        let batch = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
         assert_eq!(st, batch);
     }
 
@@ -620,8 +515,7 @@ mod tests {
         let pos: Vec<u32> = (0..n as u32).collect();
         let k = index_key_rows(&w, &cfg, &rope, &x, n, &pos).unwrap();
         let docs: Vec<u64> = (0..n).map(|r| (r / 5) as u64).collect();
-        let full = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat)
-            .unwrap();
+        let full = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
         for keep in [0usize, 1, 2, 3, 5, 6, 7, 10, 11, 12] {
             let mut st = full.clone();
             st.truncate(keep);
@@ -650,8 +544,7 @@ mod tests {
         let pos: Vec<u32> = (0..n as u32).collect();
         let k = index_key_rows(&w, &cfg, &rope, &xk, n, &pos).unwrap();
         let docs = vec![0u64; n];
-        let st = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat)
-            .unwrap();
+        let st = IndexKeyState::from_rows(&k, &docs, cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
 
         let s_q = 3usize;
         // Suffix convention: queries are the last s_q tokens.
@@ -717,24 +610,8 @@ mod tests {
                 // Suffix query on the prefix.
                 let s_q = 1usize.min(t);
                 let q_pos: Vec<u32> = ((t - s_q)..t).map(|p| p as u32).collect();
-                let fast = index_scores(
-                    &w,
-                    &cfg,
-                    &rope,
-                    &st,
-                    &xq[..s_q * cfg.hidden_size],
-                    s_q,
-                    &q_pos,
-                )?;
-                let cold = index_scores(
-                    &w,
-                    &cfg,
-                    &rope,
-                    &rebuilt,
-                    &xq[..s_q * cfg.hidden_size],
-                    s_q,
-                    &q_pos,
-                )?;
+                let fast = index_scores(&w, &cfg, &rope, &st, &xq[..s_q * cfg.hidden_size], s_q, &q_pos)?;
+                let cold = index_scores(&w, &cfg, &rope, &rebuilt, &xq[..s_q * cfg.hidden_size], s_q, &q_pos)?;
                 assert_eq!(fast, cold);
             }
             Ok(())

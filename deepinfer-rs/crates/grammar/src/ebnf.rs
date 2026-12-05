@@ -1,29 +1,10 @@
 //! EBNF front-end (xgrammar-style subset).
 //!
-//! Implements the EBNF dialect accepted by XGrammar
-//! (mlc-ai/xgrammar, `xgrammar/ebnf_script/ebnf.h` + `grammar.cc`):
-//! rules `name ::= expr;`, alternation `|`, sequencing, grouping,
-//! optional `?`, star `*`, plus `+`, bounded repetition `{m}` /
-//! `{m,}` / `{m,n}`, double/single-quoted literals with escapes,
-//! character classes with negation, and `.` = any byte but `\n`.
-//! Comments are `(* ... *)` (non-nested).
+//! Implements the EBNF dialect accepted by XGrammar (mlc-ai/xgrammar, `xgrammar/ebnf_script/ebnf.h` + `grammar.cc`): rules `name ::= expr;`, alternation `|`, sequencing, grouping, optional `?`, star `*`, plus `+`, bounded repetition `{m}` / `{m,}` / `{m,n}`, double/single-quoted literals with escapes, character classes with negation, and `.` = any byte but `\n`. Comments are `(* ... *)` (non-nested).
 //!
-//! Rule references (including recursive ones) are compiled by *lazy
-//! unrolling*: each reference re-expands the rule body with a rule
-//! expansion budget (`GrammarLimits::max_recursion_depth`, default 256)
-//! and the global NFA node budget. Unrolling is the only sound way to
-//! embed non-right-linear recursion in a finite automaton: it may
-//! reject strings deeper than the budget (a documented, sound
-//! under-approximation) but never accepts a string outside the grammar.
-//! Recursion that cannot terminate (empty language after cutting) is an
-//! `Err`. Total lowering recursion — structural nesting plus reference
-//! expansion combined — is capped at `8 * max_recursion_depth` so that
-//! untrusted grammars can never overflow the stack.
+//! Rule references (including recursive ones) are compiled by *lazy unrolling*: each reference re-expands the rule body with a rule expansion budget (`GrammarLimits::max_recursion_depth`, default 256) and the global NFA node budget. Unrolling is the only sound way to embed non-right-linear recursion in a finite automaton: it may reject strings deeper than the budget (a documented, sound under-approximation) but never accepts a string outside the grammar. Recursion that cannot terminate (empty language after cutting) is an `Err`. Total lowering recursion — structural nesting plus reference expansion combined — is capped at `8 * max_recursion_depth` so that untrusted grammars can never overflow the stack.
 //!
-//! Documented limits: counted repetition bounds must satisfy
-//! `m <= n <= GrammarLimits::max_count` (4096); `{m,}` compiles as
-//! `{m, min(m + 2048, max_count)}`; the designated root rule is `root`
-//! if present, else `start` if present, else the first rule.
+//! Documented limits: counted repetition bounds must satisfy `m <= n <= GrammarLimits::max_count` (4096); `{m,}` compiles as `{m, min(m + 2048, max_count)}`; the designated root rule is `root` if present, else `start` if present, else the first rule.
 
 use crate::nfa::{ClassSet, Fragment, Nfa, NfaBuilder};
 use crate::GrammarLimits;
@@ -43,8 +24,7 @@ pub(crate) enum Ast {
     Seq(Vec<Ast>),
     /// Alternation.
     Alt(Vec<Ast>),
-    /// Repetition: `min` copies plus up to `max - min` optional copies
-    /// (`max == None` means unbounded: a trailing Kleene star).
+    /// Repetition: `min` copies plus up to `max - min` optional copies (`max == None` means unbounded: a trailing Kleene star).
     Repeat {
         /// Mandatory prefix count.
         min: u32,
@@ -53,8 +33,7 @@ pub(crate) enum Ast {
         /// Repeated sub-expression.
         inner: Box<Ast>,
     },
-    /// Reference to a rule by name (EBNF only); the `usize` is the byte
-    /// offset of the reference for error reporting.
+    /// Reference to a rule by name (EBNF only); the `usize` is the byte offset of the reference for error reporting.
     Ref(String, usize),
 }
 
@@ -66,10 +45,7 @@ struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     fn new(s: &'a str) -> Lexer<'a> {
-        Lexer {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
+        Lexer { bytes: s.as_bytes(), pos: 0 }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -106,9 +82,7 @@ impl<'a> Lexer<'a> {
                             }
                             (Some(_), _) => self.pos += 1,
                             (None, _) => {
-                                return Err(Error::Grammar(format!(
-                                    "unterminated comment starting at offset {start}"
-                                )))
+                                return Err(Error::Grammar(format!("unterminated comment starting at offset {start}")))
                             }
                         }
                     }
@@ -140,19 +114,14 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Parses one escape sequence shared by literals and classes.
-/// Returns the decoded bytes (one byte for single-byte escapes, the
-/// UTF-8 encoding for `\u{XXXX}`). Multi-byte results are only legal in
-/// literals, which the caller enforces.
+/// Parses one escape sequence shared by literals and classes. Returns the decoded bytes (one byte for single-byte escapes, the UTF-8 encoding for `\u{XXXX}`). Multi-byte results are only legal in literals, which the caller enforces.
 fn parse_escape(lex: &mut Lexer<'_>) -> Result<Vec<u8>> {
     let start = lex.pos;
     let Some(b'\\') = lex.bump() else {
         return Err(Error::Grammar(format!("expected escape at offset {start}")));
     };
     let Some(c) = lex.bump() else {
-        return Err(Error::Grammar(format!(
-            "unterminated escape at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("unterminated escape at offset {start}")));
     };
     match c {
         b'n' => Ok(vec![b'\n']),
@@ -190,23 +159,14 @@ fn parse_escape(lex: &mut Lexer<'_>) -> Result<Vec<u8>> {
                 }
             }
             if n == 0 || lex.bump() != Some(b'}') {
-                return Err(Error::Grammar(format!(
-                    "invalid \\u{{XXXX}} escape at offset {start}"
-                )));
+                return Err(Error::Grammar(format!("invalid \\u{{XXXX}} escape at offset {start}")));
             }
-            let ch = char::from_u32(cp).ok_or_else(|| {
-                Error::Grammar(format!(
-                    "invalid unicode codepoint U+{cp:X} at offset {start}"
-                ))
-            })?;
+            let ch = char::from_u32(cp)
+                .ok_or_else(|| Error::Grammar(format!("invalid unicode codepoint U+{cp:X} at offset {start}")))?;
             let mut buf = [0u8; 4];
             Ok(ch.encode_utf8(&mut buf).as_bytes().to_vec())
         }
-        other => Err(Error::Grammar(format!(
-            "unsupported escape '\\{}' at offset {}",
-            other as char,
-            lex.pos - 1
-        ))),
+        other => Err(Error::Grammar(format!("unsupported escape '\\{}' at offset {}", other as char, lex.pos - 1))),
     }
 }
 
@@ -214,18 +174,12 @@ fn parse_escape(lex: &mut Lexer<'_>) -> Result<Vec<u8>> {
 fn parse_literal(lex: &mut Lexer<'_>) -> Result<Ast> {
     let start = lex.pos;
     let Some(quote) = lex.bump() else {
-        return Err(Error::Grammar(format!(
-            "expected a literal at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("expected a literal at offset {start}")));
     };
     let mut bytes = Vec::new();
     loop {
         match lex.peek() {
-            None => {
-                return Err(Error::Grammar(format!(
-                    "unterminated literal starting at offset {start}"
-                )))
-            }
+            None => return Err(Error::Grammar(format!("unterminated literal starting at offset {start}"))),
             Some(b) if b == quote => {
                 lex.pos += 1;
                 return Ok(Ast::Literal(bytes));
@@ -242,24 +196,18 @@ fn parse_literal(lex: &mut Lexer<'_>) -> Result<Ast> {
     }
 }
 
-/// Parses one class item endpoint: a raw byte or an escape. Returns the
-/// decoded bytes; multi-byte endpoints are only valid as single items,
-/// which the caller checks.
+/// Parses one class item endpoint: a raw byte or an escape. Returns the decoded bytes; multi-byte endpoints are only valid as single items, which the caller checks.
 fn parse_class_endpoint(lex: &mut Lexer<'_>, class_start: usize) -> Result<Vec<u8>> {
     if lex.peek() == Some(b'\\') {
         parse_escape(lex)
     } else if let Some(b) = lex.bump() {
         Ok(vec![b])
     } else {
-        Err(Error::Grammar(format!(
-            "unterminated character class starting at offset {class_start}"
-        )))
+        Err(Error::Grammar(format!("unterminated character class starting at offset {class_start}")))
     }
 }
 
-/// Parses a character class `[...]` / `[^...]` (byte-level). A `]` as
-/// the first item is a literal `]` (POSIX behaviour); a `-` at the
-/// start or end of the item list is a literal `-`.
+/// Parses a character class `[...]` / `[^...]` (byte-level). A `]` as the first item is a literal `]` (POSIX behaviour); a `-` at the start or end of the item list is a literal `-`.
 fn parse_class(lex: &mut Lexer<'_>) -> Result<Ast> {
     let start = lex.pos;
     lex.bump(); // '['
@@ -273,11 +221,7 @@ fn parse_class(lex: &mut Lexer<'_>) -> Result<Ast> {
     let mut first = true;
     loop {
         match lex.peek() {
-            None => {
-                return Err(Error::Grammar(format!(
-                    "unterminated character class starting at offset {start}"
-                )))
-            }
+            None => return Err(Error::Grammar(format!("unterminated character class starting at offset {start}"))),
             Some(b']') if !first => {
                 lex.pos += 1;
                 break;
@@ -297,13 +241,7 @@ fn parse_class(lex: &mut Lexer<'_>) -> Result<Ast> {
                 "character class ranges must be single bytes (offset {item_start})"
             );
             let (lo, hi) = (lo[0], hi[0]);
-            ensure!(
-                lo <= hi,
-                Grammar,
-                "invalid class range '{}'-'{}' (offset {item_start})",
-                lo as char,
-                hi as char
-            );
+            ensure!(lo <= hi, Grammar, "invalid class range '{}'-'{}' (offset {item_start})", lo as char, hi as char);
             set.add_range(lo, hi);
         } else {
             ensure!(
@@ -315,9 +253,7 @@ fn parse_class(lex: &mut Lexer<'_>) -> Result<Ast> {
         }
     }
     if set.is_empty() {
-        return Err(Error::Grammar(format!(
-            "empty character class at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("empty character class at offset {start}")));
     }
     if negated {
         set.negate();
@@ -325,8 +261,7 @@ fn parse_class(lex: &mut Lexer<'_>) -> Result<Ast> {
     Ok(Ast::Class(set))
 }
 
-/// Parses `{m}`, `{m,}` or `{m,n}` (the cursor is on `{`).
-/// Returns `(m, Option<n>)`.
+/// Parses `{m}`, `{m,}` or `{m,n}` (the cursor is on `{`). Returns `(m, Option<n>)`.
 fn parse_counted(lex: &mut Lexer<'_>, max_count: u32) -> Result<(u32, Option<u32>)> {
     // NOTE: the '{' has already been consumed by `parse_item`; `lex`
     // points at the first digit (skipping trivia).
@@ -338,12 +273,7 @@ fn parse_counted(lex: &mut Lexer<'_>, max_count: u32) -> Result<(u32, Option<u32
         lex.pos += 1;
         return Ok((m, Some(m)));
     }
-    ensure!(
-        lex.peek() == Some(b','),
-        Grammar,
-        "expected ',' or '}}' in counted repetition at offset {}",
-        lex.pos
-    );
+    ensure!(lex.peek() == Some(b','), Grammar, "expected ',' or '}}' in counted repetition at offset {}", lex.pos);
     lex.pos += 1;
     lex.skip_trivia()?;
     if lex.peek() == Some(b'}') {
@@ -353,17 +283,8 @@ fn parse_counted(lex: &mut Lexer<'_>, max_count: u32) -> Result<(u32, Option<u32
     }
     let n = parse_count_digits(lex, start, max_count)?;
     lex.skip_trivia()?;
-    ensure!(
-        lex.bump() == Some(b'}'),
-        Grammar,
-        "expected '}}' in counted repetition at offset {}",
-        lex.pos - 1
-    );
-    ensure!(
-        m <= n,
-        Grammar,
-        "counted repetition has m > n (offset {start})"
-    );
+    ensure!(lex.bump() == Some(b'}'), Grammar, "expected '}}' in counted repetition at offset {}", lex.pos - 1);
+    ensure!(m <= n, Grammar, "counted repetition has m > n (offset {start})");
     Ok((m, Some(n)))
 }
 
@@ -383,17 +304,11 @@ fn parse_count_digits(lex: &mut Lexer<'_>, start: usize, max_count: u32) -> Resu
         );
         lex.pos += 1;
     }
-    ensure!(
-        ndigits > 0,
-        Grammar,
-        "expected a count in counted repetition at offset {}",
-        lex.pos
-    );
+    ensure!(ndigits > 0, Grammar, "expected a count in counted repetition at offset {}", lex.pos);
     Ok(v as u32)
 }
 
-/// `{m,}` compiles as `{m, min(m + 2048, max_count)}` (documented
-/// bounded approximation; errors when `m` alone exceeds the cap).
+/// `{m,}` compiles as `{m, min(m + 2048, max_count)}` (documented bounded approximation; errors when `m` alone exceeds the cap).
 fn bounded_open_ended(m: u32, max_count: u32) -> Result<u32> {
     Ok(m.saturating_add(2048).min(max_count))
 }
@@ -402,8 +317,7 @@ fn is_postfix_byte(b: u8) -> bool {
     matches!(b, b'?' | b'*' | b'+' | b'{')
 }
 
-/// Parses an alternation. `depth` is the group-nesting depth, bounded
-/// to keep the recursive-descent parser total on untrusted input.
+/// Parses an alternation. `depth` is the group-nesting depth, bounded to keep the recursive-descent parser total on untrusted input.
 fn parse_alt(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usize) -> Result<Ast> {
     let mut branches = vec![parse_seq(lex, max_count, depth, max_depth)?];
     loop {
@@ -422,9 +336,7 @@ fn parse_alt(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usize
     }
 }
 
-/// Parses a sequence of items (possibly empty, ended by `|`, `)`, `;`
-/// or EOF; an empty sequence is an error unless it is the empty
-/// literal `""`).
+/// Parses a sequence of items (possibly empty, ended by `|`, `)`, `;` or EOF; an empty sequence is an error unless it is the empty literal `""`).
 fn parse_seq(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usize) -> Result<Ast> {
     let start = lex.pos;
     let mut items = Vec::new();
@@ -436,11 +348,7 @@ fn parse_seq(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usize
         }
         items.push(parse_item(lex, max_count, depth, max_depth)?);
     }
-    ensure!(
-        !items.is_empty(),
-        Grammar,
-        "expected an expression at offset {start} (use \"\" for the empty string)"
-    );
+    ensure!(!items.is_empty(), Grammar, "expected an expression at offset {start} (use \"\" for the empty string)");
     if items.len() == 1 {
         Ok(items.pop().unwrap_or(Ast::Empty))
     } else {
@@ -463,36 +371,17 @@ fn parse_item(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usiz
             lex.pos
         );
         let ast = match quant {
-            b'?' => Ast::Repeat {
-                min: 0,
-                max: Some(1),
-                inner: Box::new(atom),
-            },
-            b'*' => Ast::Repeat {
-                min: 0,
-                max: None,
-                inner: Box::new(atom),
-            },
-            b'+' => Ast::Repeat {
-                min: 1,
-                max: None,
-                inner: Box::new(atom),
-            },
+            b'?' => Ast::Repeat { min: 0, max: Some(1), inner: Box::new(atom) },
+            b'*' => Ast::Repeat { min: 0, max: None, inner: Box::new(atom) },
+            b'+' => Ast::Repeat { min: 1, max: None, inner: Box::new(atom) },
             b'{' => {
                 let (m, n) = parse_counted(lex, max_count)?;
-                Ast::Repeat {
-                    min: m,
-                    max: n,
-                    inner: Box::new(atom),
-                }
+                Ast::Repeat { min: m, max: n, inner: Box::new(atom) }
             }
             // Unreachable in practice (checked above) but kept as a
             // total, panic-free fallback.
             other => {
-                return Err(Error::Grammar(format!(
-                    "unexpected quantifier '{}' at offset {}",
-                    other as char, lex.pos
-                )))
+                return Err(Error::Grammar(format!("unexpected quantifier '{}' at offset {}", other as char, lex.pos)))
             }
         };
         Ok(ast)
@@ -504,9 +393,7 @@ fn parse_item(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usiz
 fn parse_atom(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usize) -> Result<Ast> {
     let start = lex.pos;
     let Some(c) = lex.peek() else {
-        return Err(Error::Grammar(format!(
-            "unexpected end of grammar at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("unexpected end of grammar at offset {start}")));
     };
     match c {
         b'"' | b'\'' => parse_literal(lex),
@@ -525,21 +412,14 @@ fn parse_atom(lex: &mut Lexer<'_>, max_count: u32, depth: usize, max_depth: usiz
             );
             lex.pos += 1;
             let inner = parse_alt(lex, max_count, depth + 1, max_depth)?;
-            ensure!(
-                lex.bump() == Some(b')'),
-                Grammar,
-                "expected ')' to close group opened at offset {start}"
-            );
+            ensure!(lex.bump() == Some(b')'), Grammar, "expected ')' to close group opened at offset {start}");
             Ok(inner)
         }
         b if Lexer::is_ident_start(b) => {
             let name = lex.ident().unwrap_or_default();
             Ok(Ast::Ref(name, start))
         }
-        other => Err(Error::Grammar(format!(
-            "unexpected byte '{}' at offset {start}",
-            other as char
-        ))),
+        other => Err(Error::Grammar(format!("unexpected byte '{}' at offset {start}", other as char))),
     }
 }
 
@@ -567,20 +447,12 @@ pub(crate) fn parse_ebnf(text: &str, limits: &GrammarLimits) -> Result<EbnfGramm
         }
         let name_pos = lex.pos;
         let Some(name) = lex.ident() else {
-            return Err(Error::Grammar(format!(
-                "expected a rule name at offset {name_pos}"
-            )));
+            return Err(Error::Grammar(format!("expected a rule name at offset {name_pos}")));
         };
-        ensure!(
-            seen.insert(name.clone()),
-            Grammar,
-            "duplicate rule '{name}' at offset {name_pos}"
-        );
+        ensure!(seen.insert(name.clone()), Grammar, "duplicate rule '{name}' at offset {name_pos}");
         lex.skip_trivia()?;
         ensure!(
-            lex.peek() == Some(b':')
-                && lex.peek_at(1) == Some(b':')
-                && lex.peek_at(2) == Some(b'='),
+            lex.peek() == Some(b':') && lex.peek_at(1) == Some(b':') && lex.peek_at(2) == Some(b'='),
             Grammar,
             "expected '::=' after rule name '{name}' at offset {}",
             lex.pos
@@ -593,27 +465,14 @@ pub(crate) fn parse_ebnf(text: &str, limits: &GrammarLimits) -> Result<EbnfGramm
         }
         rules.push((name, body));
     }
-    ensure!(
-        !rules.is_empty(),
-        Grammar,
-        "grammar contains no rules (offset 0)"
-    );
-    let index: HashMap<String, usize> = rules
-        .iter()
-        .enumerate()
-        .map(|(i, (n, _))| (n.clone(), i))
-        .collect();
+    ensure!(!rules.is_empty(), Grammar, "grammar contains no rules (offset 0)");
+    let index: HashMap<String, usize> = rules.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
     // Root selection: "root" > "start" > first rule (documented).
-    let root = index
-        .get("root")
-        .copied()
-        .or_else(|| index.get("start").copied())
-        .unwrap_or(0);
+    let root = index.get("root").copied().or_else(|| index.get("start").copied()).unwrap_or(0);
     Ok(EbnfGrammar { rules, index, root })
 }
 
-/// Context threaded through AST lowering: the rule table, its index and
-/// the recursion budgets.
+/// Context threaded through AST lowering: the rule table, its index and the recursion budgets.
 pub(crate) struct LowerCtx<'a> {
     /// `(name, body)` pairs in source order.
     pub(crate) rules: &'a [(String, Ast)],
@@ -637,14 +496,7 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-/// Lowers an AST to an NFA fragment, resolving rule references by lazy
-/// expansion. `depth` counts every recursive descent (structural and
-/// references) and is capped by `ctx.max_total_depth` — a hard,
-/// non-negotiable stack guard. `ref_depth` counts reference expansions
-/// only; when it exceeds the budget the reference is *cut* (treated as
-/// the empty language) and `cut` is set, which the caller turns into an
-/// error if the whole grammar ends up empty. `None` fragments denote
-/// dead branches (empty language).
+/// Lowers an AST to an NFA fragment, resolving rule references by lazy expansion. `depth` counts every recursive descent (structural and references) and is capped by `ctx.max_total_depth` — a hard, non-negotiable stack guard. `ref_depth` counts reference expansions only; when it exceeds the budget the reference is *cut* (treated as the empty language) and `cut` is set, which the caller turns into an error if the whole grammar ends up empty. `None` fragments denote dead branches (empty language).
 pub(crate) fn lower_ast(
     builder: &mut NfaBuilder,
     ast: &Ast,
@@ -677,14 +529,10 @@ pub(crate) fn lower_ast(
             }
             builder.alt(parts)
         }
-        Ast::Repeat { min, max, inner } => {
-            lower_repeat(builder, *min, *max, inner, ctx, depth, ref_depth, cut)
-        }
+        Ast::Repeat { min, max, inner } => lower_repeat(builder, *min, *max, inner, ctx, depth, ref_depth, cut),
         Ast::Ref(name, pos) => {
             let Some(&idx) = ctx.index.get(name) else {
-                return Err(Error::Grammar(format!(
-                    "unknown rule '{name}' referenced at offset {pos}"
-                )));
+                return Err(Error::Grammar(format!("unknown rule '{name}' referenced at offset {pos}")));
             };
             if ref_depth >= ctx.max_ref_depth {
                 // Sound under-approximation: stop unrolling here. If the
@@ -694,14 +542,7 @@ pub(crate) fn lower_ast(
                 *cut = true;
                 return Ok(None);
             }
-            lower_ast(
-                builder,
-                &ctx.rules[idx].1,
-                ctx,
-                depth + 1,
-                ref_depth + 1,
-                cut,
-            )
+            lower_ast(builder, &ctx.rules[idx].1, ctx, depth + 1, ref_depth + 1, cut)
         }
     }
 }
@@ -759,9 +600,7 @@ fn lower_repeat(
     }
 }
 
-/// Lowers a reference-free AST (used by the regex front-end) with the
-/// budgets implied by `limits`. The empty rule index is never
-/// consulted because reference-free ASTs contain no `Ast::Ref`.
+/// Lowers a reference-free AST (used by the regex front-end) with the budgets implied by `limits`. The empty rule index is never consulted because reference-free ASTs contain no `Ast::Ref`.
 pub(crate) fn lower_ast_no_rules(
     builder: &mut NfaBuilder,
     ast: &Ast,
@@ -785,14 +624,7 @@ pub(crate) fn compile_ebnf_nfa(text: &str, limits: &GrammarLimits) -> Result<Nfa
     let ctx = LowerCtx::new(&grammar, limits);
     let mut builder = NfaBuilder::new(limits.max_nfa_nodes);
     let mut cut = false;
-    let frag = lower_ast(
-        &mut builder,
-        &grammar.rules[grammar.root].1,
-        &ctx,
-        0,
-        0,
-        &mut cut,
-    )?;
+    let frag = lower_ast(&mut builder, &grammar.rules[grammar.root].1, &ctx, 0, 0, &mut cut)?;
     if frag.is_none() && cut {
         return Err(Error::Grammar(format!(
             "rule '{}' is recursive with no terminating base case within the expansion depth bound of {}",
@@ -844,10 +676,7 @@ mod tests {
         let nfa = compile(r#"root ::= "c"+;"#);
         eprintln!("start={} nodes={}", nfa.start, nfa.nodes.len());
         for (i, n) in nfa.nodes.iter().enumerate() {
-            eprintln!(
-                "node {i}: accept={} eps={:?} edges={:?}",
-                n.accept, n.eps, n.edges
-            );
+            eprintln!("node {i}: accept={} eps={:?} edges={:?}", n.accept, n.eps, n.edges);
         }
         assert!(!accepted(&nfa, b""));
         assert!(accepted(&nfa, b"c"));
@@ -880,16 +709,10 @@ mod tests {
         "#;
         // Mutual recursion through two branches is exponential under
         // bounded unrolling; a practical nesting depth keeps it small.
-        let lim = GrammarLimits {
-            max_recursion_depth: 12,
-            ..GrammarLimits::default()
-        };
+        let lim = GrammarLimits { max_recursion_depth: 12, ..GrammarLimits::default() };
         let nfa = compile_ebnf_nfa(text, &lim).unwrap();
         assert!(accepted(&nfa, br#"{}"#));
-        assert!(accepted(
-            &nfa,
-            br#"{"a": [1, true, null], "b": {"c": "d"}}"#
-        ));
+        assert!(accepted(&nfa, br#"{"a": [1, true, null], "b": {"c": "d"}}"#));
         assert!(accepted(&nfa, br#"{"n": -12.5}"#));
         assert!(!accepted(&nfa, br#"{"a" 1}"#));
         assert!(!accepted(&nfa, br#"{"a": }"#));
@@ -990,10 +813,7 @@ mod tests {
         assert!(matches!(err2, Err(Error::CapacityExceeded(_))));
         // Nested counted repetition blows the NFA node budget.
         let nested = r#"root ::= (("a"|"b"){200}){200};"#;
-        assert!(matches!(
-            compile_ebnf_nfa(nested, &GrammarLimits::default()),
-            Err(Error::CapacityExceeded(_))
-        ));
+        assert!(matches!(compile_ebnf_nfa(nested, &GrammarLimits::default()), Err(Error::CapacityExceeded(_))));
     }
 
     #[test]
@@ -1010,31 +830,19 @@ mod tests {
     #[test]
     fn parse_errors_carry_positions() {
         let cases = [
-            (
-                r#"root ::= "a" "#.to_string() + r#"; other ::= ;"#,
-                "expected an expression",
-            ),
+            (r#"root ::= "a" "#.to_string() + r#"; other ::= ;"#, "expected an expression"),
             (r#"root ::= unknown;"#.to_string(), "unknown rule"),
             (r#"root ::= "a"#.to_string(), "unterminated literal"),
             (r#"root ::= "a\q";"#.to_string(), "unsupported escape"),
             (r#"root ::= ( "a" ;"#.to_string(), "expected ')'"),
             (r#"root ::= "a"{4,2};"#.to_string(), "m > n"),
-            (
-                r#"root ::= "a"; root ::= "b";"#.to_string(),
-                "duplicate rule",
-            ),
+            (r#"root ::= "a"; root ::= "b";"#.to_string(), "duplicate rule"),
             (r#"root ::= "a"**;"#.to_string(), "second quantifier"),
             (r#"root ::= [a"#.to_string(), "unterminated character class"),
             (r#"root ::= [z-a];"#.to_string(), "invalid class range"),
             (r#"root ::= 5;"#.to_string(), "unexpected byte"),
-            (
-                r#"root ::= "a" (* unterminated"#.to_string(),
-                "unterminated comment",
-            ),
-            (
-                r#"root ::= [ab"#.to_string(),
-                "unterminated character class",
-            ),
+            (r#"root ::= "a" (* unterminated"#.to_string(), "unterminated comment"),
+            (r#"root ::= [ab"#.to_string(), "unterminated character class"),
         ];
         for (text, needle) in cases {
             let err = compile_ebnf_nfa(text.as_str(), &GrammarLimits::default());
@@ -1056,10 +864,7 @@ mod tests {
             text.push(')');
         }
         text.push(';');
-        assert!(matches!(
-            compile_ebnf_nfa(&text, &GrammarLimits::default()),
-            Err(Error::CapacityExceeded(_))
-        ));
+        assert!(matches!(compile_ebnf_nfa(&text, &GrammarLimits::default()), Err(Error::CapacityExceeded(_))));
         // 200 nested groups are fine.
         let mut ok = String::from("root ::= ");
         for _ in 0..200 {

@@ -1,23 +1,12 @@
-//! On-hardware golden-run harness — the acceptance battery for the GPU
-//! stack (record/verify artifacts + capability report + timings).
+//! On-hardware golden-run harness — the acceptance battery for the GPU stack (record/verify artifacts + capability report + timings).
 //!
 //! ```text
-//! cargo run --release -p deepinfer-runtime --example golden_run -- --list
-//! cargo run --release -p deepinfer-runtime --example golden_run -- --record golden.json
-//! cargo run --release -p deepinfer-runtime --example golden_run -- --verify golden.json
+//! cargo run --release -p deepinfer-runtime --example golden_run -- --list cargo run --release -p deepinfer-runtime --example golden_run -- --record golden.json cargo run --release -p deepinfer-runtime --example golden_run -- --verify golden.json
 //! ```
 //!
-//! `--record` writes a JSON artifact describing the machine (backend,
-//! device, arch, JIT versions, feature flags) and one entry per check with
-//! its status and metric (relative errors, hashes of bit-exact outputs,
-//! timings). `--verify` re-runs the battery and requires every recorded
-//! check to pass again (metric drift is reported, not fatal). With no GPU
-//! present the harness prints the capability report and exits 0 with all
-//! checks skipped — the same auto-skip contract as the test suite.
+//! `--record` writes a JSON artifact describing the machine (backend, device, arch, JIT versions, feature flags) and one entry per check with its status and metric (relative errors, hashes of bit-exact outputs, timings). `--verify` re-runs the battery and requires every recorded check to pass again (metric drift is reported, not fatal). With no GPU present the harness prints the capability report and exits 0 with all checks skipped — the same auto-skip contract as the test suite.
 //!
-//! Deterministic parts (CUDA-graph replay, rollback, run-to-run
-//! determinism) are compared through a SHA-256 of the f32 output bytes, so
-//! a verify on the same machine/driver is exact.
+//! Deterministic parts (CUDA-graph replay, rollback, run-to-run determinism) are compared through a SHA-256 of the f32 output bytes, so a verify on the same machine/driver is exact.
 
 use std::fmt::Write as _;
 
@@ -53,9 +42,7 @@ struct Json {
 
 impl Json {
     fn new() -> Json {
-        Json {
-            buf: String::from("{"),
-        }
+        Json { buf: String::from("{") }
     }
     fn key(&mut self, k: &str) {
         if !self.buf.ends_with('{') && !self.buf.ends_with('[') && !self.buf.ends_with(',') {
@@ -136,10 +123,7 @@ fn rel_err(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -180,10 +164,7 @@ fn main() {
         j.str("name", &p.name);
         j.str("arch", &p.arch.as_str());
         j.num("sm_count", p.sm_count as f64);
-        j.num(
-            "total_mem_gb",
-            p.total_mem as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
+        j.num("total_mem_gb", p.total_mem as f64 / (1024.0 * 1024.0 * 1024.0));
         if gpu.backend() == Backend::Cuda {
             if let Some((ma, mi)) = gpu.nvrtc_version() {
                 j.str("nvrtc", &format!("{ma}.{mi}"));
@@ -290,11 +271,7 @@ fn main() {
         };
         checks.push(Check {
             name: "rollback_bit_exact",
-            status: if before == after {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
+            status: if before == after { Status::Pass } else { Status::Fail },
             metric: 0.0,
             detail: format!("hashes {before} / {after}"),
         });
@@ -308,12 +285,7 @@ fn main() {
             _ => false,
         } && dev.backend() == Backend::Cuda;
         if !is_sm100 {
-            checks.push(Check {
-                name,
-                status: Status::Skip,
-                metric: 0.0,
-                detail: "requires CUDA cc >= 10.0".into(),
-            });
+            checks.push(Check { name, status: Status::Skip, metric: 0.0, detail: "requires CUDA cc >= 10.0".into() });
         } else {
             let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
             let (m, n, kk) = (96usize, 512usize, 512usize);
@@ -329,10 +301,8 @@ fn main() {
             let d1 = dev.alloc(m * n * 4).unwrap();
             let d2 = dev.alloc(m * n * 4).unwrap();
             let s = dev.stream().unwrap();
-            k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s)
-                .unwrap();
-            k.gemm_fp8_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
-                .unwrap();
+            k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s).unwrap();
+            k.gemm_fp8_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s).unwrap();
             s.synchronize().unwrap();
             let mut g1 = vec![0.0f32; m * n];
             let mut g2 = vec![0.0f32; m * n];
@@ -377,11 +347,7 @@ fn main() {
         }
         checks.push(Check {
             name,
-            status: if worst < 5e-2 {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
+            status: if worst < 5e-2 { Status::Pass } else { Status::Fail },
             metric: worst as f64,
             detail: format!("worst rel err {worst}"),
         });
@@ -433,11 +399,7 @@ fn main() {
         worst = worst.max(rel_err(&after, &direct));
         checks.push(Check {
             name,
-            status: if worst < 5e-2 {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
+            status: if worst < 5e-2 { Status::Pass } else { Status::Fail },
             metric: worst as f64,
             detail: format!("draft 3, worst rel err {worst}"),
         });
@@ -481,10 +443,7 @@ fn main() {
             name,
             status: if ok { Status::Pass } else { Status::Fail },
             metric: worst as f64,
-            detail: format!(
-                "nodes {} hits {} reused {} worst rel err {worst}",
-                st2.nodes, st2.hits, st2.reused_tokens
-            ),
+            detail: format!("nodes {} hits {} reused {} worst rel err {worst}", st2.nodes, st2.hits, st2.reused_tokens),
         });
     }
 
@@ -543,10 +502,7 @@ fn main() {
             name,
             status: if ok { Status::Pass } else { Status::Fail },
             metric: vec_diffs as f64,
-            detail: format!(
-                "pipe bit-exact: {bit_exact}; vec reassociated steps: {vec_diffs}/{}",
-                piped.len()
-            ),
+            detail: format!("pipe bit-exact: {bit_exact}; vec reassociated steps: {vec_diffs}/{}", piped.len()),
         });
     }
 
@@ -640,11 +596,7 @@ fn main() {
         let same_stream = vec_toks == mma_toks;
         checks.push(Check {
             name,
-            status: if e < 0.3 && mma_logits.iter().all(|v| v.is_finite()) {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
+            status: if e < 0.3 && mma_logits.iter().all(|v| v.is_finite()) { Status::Pass } else { Status::Fail },
             metric: e as f64,
             detail: format!(
                 "worst rel err {e}; greedy stream agreement: {same_stream} ({:?} vs {:?})",
@@ -664,10 +616,7 @@ fn main() {
             let e = 8usize;
             let cap = 16usize;
             let mesh = deepinfer_kernels::PeerMesh::new(devs).unwrap();
-            let kern: Vec<_> = devs
-                .iter()
-                .map(|d| deepinfer_kernels::Kernels::new(d).unwrap())
-                .collect();
+            let kern: Vec<_> = devs.iter().map(|d| deepinfer_kernels::Kernels::new(d).unwrap()).collect();
             let ep = deepinfer_kernels::SymmetricEp::new(mesh, k, cap, tokens, hidden).unwrap();
             let mut topk_idx = Vec::new();
             for t in 0..tokens {
@@ -675,14 +624,10 @@ fn main() {
                     topk_idx.push(((t + kk) % e) as i32);
                 }
             }
-            let topk_w: Vec<f32> = (0..tokens * k)
-                .map(|i| 0.125 + (i % 5) as f32 / 40.0)
-                .collect();
+            let topk_w: Vec<f32> = (0..tokens * k).map(|i| 0.125 + (i % 5) as f32 / 40.0).collect();
             let mut bufs = Vec::new();
             for r in 0..devs.len() {
-                let xq: Vec<u8> = (0..tokens * hidden)
-                    .map(|i| ((i + r * 17) % 251) as u8)
-                    .collect();
+                let xq: Vec<u8> = (0..tokens * hidden).map(|i| ((i + r * 17) % 251) as u8).collect();
                 let xsf = vec![0x80u8; tokens * (hidden / 128)];
                 bufs.push((
                     devs[r].alloc_from(&xq).unwrap(),
@@ -701,18 +646,15 @@ fn main() {
             ep.reset_all(&kern[0]).unwrap();
             for r in 0..devs.len() {
                 let (xq, xsf, idx, ..) = &bufs[r];
-                ep.dispatch(&kern[r], r, xq, xsf, idx, tokens, e, None)
-                    .unwrap();
+                ep.dispatch(&kern[r], r, xq, xsf, idx, tokens, e, None).unwrap();
             }
             for r in 0..devs.len() {
                 let (_, _, _, _, counters, meta2, drops, aq, asf, _, _) = &bufs[r];
-                ep.group(&kern[r], r, counters, aq, asf, meta2, drops)
-                    .unwrap();
+                ep.group(&kern[r], r, counters, aq, asf, meta2, drops).unwrap();
             }
             for r in 0..devs.len() {
-                let y_host: Vec<f32> = (0..e * cap * hidden)
-                    .map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5)
-                    .collect();
+                let y_host: Vec<f32> =
+                    (0..e * cap * hidden).map(|i| ((i / (cap * hidden)) as f32 + 1.0) * 0.5).collect();
                 let (_, _, _, _, _, _, _, _, _, y, _) = &bufs[r];
                 devs[r].stream().unwrap().synchronize().unwrap();
                 devs[r].write(y, &y_host).unwrap();
@@ -748,11 +690,7 @@ fn main() {
         let err = run(&devs[..world]);
         checks.push(Check {
             name,
-            status: if err < 1e-4 {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
+            status: if err < 1e-4 { Status::Pass } else { Status::Fail },
             metric: err,
             detail: format!("world {world}, worst abs err {err}"),
         });
@@ -768,27 +706,18 @@ fn main() {
             let (tokens, hidden, k, e, cap) = (8usize, 256usize, 4usize, 8usize, 16usize);
             let per = deepinfer_kernels::experts_per_rank(devs.len(), e);
             let mesh = deepinfer_kernels::PeerMesh::new(devs).unwrap();
-            let kern: Vec<_> = devs
-                .iter()
-                .map(|d| deepinfer_kernels::Kernels::new(d).unwrap())
-                .collect();
-            let ep =
-                deepinfer_kernels::SymmetricEp::new_with_experts(mesh, k, cap, tokens, hidden, per)
-                    .unwrap();
+            let kern: Vec<_> = devs.iter().map(|d| deepinfer_kernels::Kernels::new(d).unwrap()).collect();
+            let ep = deepinfer_kernels::SymmetricEp::new_with_experts(mesh, k, cap, tokens, hidden, per).unwrap();
             let mut topk_idx = Vec::new();
             for t in 0..tokens {
                 for kk in 0..k {
                     topk_idx.push(((t + kk) % e) as i32);
                 }
             }
-            let topk_w: Vec<f32> = (0..tokens * k)
-                .map(|i| 0.125 + (i % 5) as f32 / 40.0)
-                .collect();
+            let topk_w: Vec<f32> = (0..tokens * k).map(|i| 0.125 + (i % 5) as f32 / 40.0).collect();
             let mut bufs = Vec::new();
             for r in 0..devs.len() {
-                let xq: Vec<u8> = (0..tokens * hidden)
-                    .map(|i| ((i + r * 17) % 251) as u8)
-                    .collect();
+                let xq: Vec<u8> = (0..tokens * hidden).map(|i| ((i + r * 17) % 251) as u8).collect();
                 let xsf = vec![0x80u8; tokens * (hidden / 128)];
                 let slot_map = deepinfer_kernels::default_slot_map(devs.len(), e, r);
                 bufs.push((
@@ -804,8 +733,7 @@ fn main() {
             ep.reset_fused().unwrap();
             for r in 0..devs.len() {
                 let (xq, xsf, idx, _, _, _) = &bufs[r];
-                ep.dispatch(&kern[r], r, xq, xsf, idx, tokens, e, None)
-                    .unwrap();
+                ep.dispatch(&kern[r], r, xq, xsf, idx, tokens, e, None).unwrap();
             }
             for r in 0..devs.len() {
                 let (_, _, _, _, slot_map, _) = &bufs[r];
@@ -866,11 +794,7 @@ fn main() {
         let err = run(&devs[..world]);
         checks.push(Check {
             name,
-            status: if err < 1e-4 {
-                Status::Pass
-            } else {
-                Status::Fail
-            },
+            status: if err < 1e-4 { Status::Pass } else { Status::Fail },
             metric: err,
             detail: format!("world {world}, worst abs err {err}"),
         });
@@ -886,12 +810,7 @@ fn main() {
             _ => false,
         } && dev.backend() == Backend::Cuda;
         if !is_sm100 {
-            checks.push(Check {
-                name,
-                status: Status::Skip,
-                metric: 0.0,
-                detail: "requires CUDA cc >= 10.0".into(),
-            });
+            checks.push(Check { name, status: Status::Skip, metric: 0.0, detail: "requires CUDA cc >= 10.0".into() });
         } else {
             let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
             let (m, n, kk) = (96usize, 512usize, 512usize); // kk % 256 == 0
@@ -908,10 +827,8 @@ fn main() {
             let d2 = dev.alloc(m * n * 4).unwrap();
             let s = dev.stream().unwrap();
             k.quant_nvfp4_act(&a_b, &aq_b, &asf_b, m, kk, &s).unwrap();
-            k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s)
-                .unwrap();
-            k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
-                .unwrap();
+            k.gemm_nvfp4_nt(&a_b, &bq_b, &bsf_b, None, &d1, m, n, kk, &s).unwrap();
+            k.gemm_nvfp4_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s).unwrap();
             s.synchronize().unwrap();
             let mut g1 = vec![0.0f32; m * n];
             let mut g2 = vec![0.0f32; m * n];
@@ -937,12 +854,7 @@ fn main() {
             _ => false,
         } && dev.backend() == Backend::Cuda;
         if !is_sm100 {
-            checks.push(Check {
-                name,
-                status: Status::Skip,
-                metric: 0.0,
-                detail: "requires CUDA cc >= 10.0".into(),
-            });
+            checks.push(Check { name, status: Status::Skip, metric: 0.0, detail: "requires CUDA cc >= 10.0".into() });
         } else {
             let k = deepinfer_kernels::Kernels::new(&dev).unwrap();
             let (n, kk, g) = (256usize, 256usize, 4usize);
@@ -955,16 +867,13 @@ fn main() {
                 }))
                 .collect();
             let mut rng = deepinfer_core::rng::Philox::new(9, 4);
-            let a: Vec<f32> = (0..m_total * kk)
-                .map(|_| rng.next_f32() * 2.0 - 1.0)
-                .collect();
+            let a: Vec<f32> = (0..m_total * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
             let (aq, asf) = deepinfer_fp8::quantize_per_token_group(&a, kk, 128).unwrap();
             let mut bq_all = Vec::new();
             let mut bsf_all = Vec::new();
             for _ in 0..g {
                 let b: Vec<f32> = (0..n * kk).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-                let (bq, bsf) =
-                    deepinfer_fp8::quantize_weight_per_block(&b, n, kk, 128, 128).unwrap();
+                let (bq, bsf) = deepinfer_fp8::quantize_weight_per_block(&b, n, kk, 128, 128).unwrap();
                 bq_all.extend_from_slice(&bq);
                 bsf_all.extend_from_slice(&bsf);
             }
@@ -976,14 +885,8 @@ fn main() {
             let d1 = dev.alloc(m_total * n * 4).unwrap();
             let d2 = dev.alloc(m_total * n * 4).unwrap();
             let s = dev.stream().unwrap();
-            k.gemm_fp8_grouped_nt(
-                &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s,
-            )
-            .unwrap();
-            k.gemm_fp8_grouped_nt_sm100(
-                &aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s,
-            )
-            .unwrap();
+            k.gemm_fp8_grouped_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d1, m_total, n, kk, g, &s).unwrap();
+            k.gemm_fp8_grouped_nt_sm100(&aq_b, &asf_b, &bq_b, &bsf_b, &offs_b, &d2, m_total, n, kk, g, &s).unwrap();
             s.synchronize().unwrap();
             let mut r1 = vec![0.0f32; m_total * n];
             let mut r2 = vec![0.0f32; m_total * n];
@@ -1033,9 +936,7 @@ fn main() {
                 t = deepinfer_core::math::argmax(&rows[0]).unwrap() as u32;
                 toks.push(t);
             }
-            hashes.push(hash_f32(
-                &toks.iter().map(|&v| v as f32).collect::<Vec<_>>(),
-            ));
+            hashes.push(hash_f32(&toks.iter().map(|&v| v as f32).collect::<Vec<_>>()));
         }
         let ok = hashes[0] == hashes[1] && hashes[1] == hashes[2];
         checks.push(Check {
@@ -1051,8 +952,8 @@ fn main() {
     //     first-contact validation vehicle that flips the default).
     {
         let name = "amd_mfma_matches_scalar";
-        let hip_mfma = dev.backend() == Backend::Hip
-            && std::env::var("DEEPINFER_AMD_MFMA").ok().as_deref() == Some("1");
+        let hip_mfma =
+            dev.backend() == Backend::Hip && std::env::var("DEEPINFER_AMD_MFMA").ok().as_deref() == Some("1");
         if !hip_mfma {
             checks.push(Check {
                 name,
@@ -1075,10 +976,8 @@ fn main() {
             let d1 = dev.alloc(m * n * 4).unwrap();
             let d2 = dev.alloc(m * n * 4).unwrap();
             let s = dev.stream().unwrap();
-            k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s)
-                .unwrap();
-            k.gemm_fp8_nt_mfma(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s)
-                .unwrap();
+            k.gemm_fp8_nt(&aq_b, &asf_b, &bq_b, &bsf_b, &d1, m, n, kk, &s).unwrap();
+            k.gemm_fp8_nt_mfma(&aq_b, &asf_b, &bq_b, &bsf_b, &d2, m, n, kk, &s).unwrap();
             s.synchronize().unwrap();
             let mut g1 = vec![0.0f32; m * n];
             let mut g2 = vec![0.0f32; m * n];
@@ -1160,8 +1059,7 @@ fn write_artifact(path: &str, report: &str, checks: &[Check], mode: &str) {
             println!("recorded {} checks -> {path}", checks.len());
         }
         "--verify" => {
-            let prev = std::fs::read_to_string(path)
-                .unwrap_or_else(|_| panic!("cannot read artifact {path}"));
+            let prev = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("cannot read artifact {path}"));
             let mut failed = 0usize;
             for c in checks {
                 if matches!(c.status, Status::Fail) {
@@ -1170,14 +1068,8 @@ fn write_artifact(path: &str, report: &str, checks: &[Check], mode: &str) {
                 println!("{} {} (metric {:.6})", c.status.as_str(), c.name, c.metric);
             }
             let recorded_pass = prev.matches("\"status\":\"pass\"").count();
-            let current_pass = checks
-                .iter()
-                .filter(|c| matches!(c.status, Status::Pass))
-                .count();
-            println!(
-                "verify: {current_pass}/{} pass now, {recorded_pass} recorded pass, {failed} fail",
-                checks.len()
-            );
+            let current_pass = checks.iter().filter(|c| matches!(c.status, Status::Pass)).count();
+            println!("verify: {current_pass}/{} pass now, {recorded_pass} recorded pass, {failed} fail", checks.len());
             if failed > 0 || current_pass < recorded_pass {
                 println!("VERIFY: FAIL");
                 std::process::exit(1);
@@ -1186,13 +1078,7 @@ fn write_artifact(path: &str, report: &str, checks: &[Check], mode: &str) {
         }
         _ => {
             for c in checks {
-                println!(
-                    "{} {} (metric {:.6}) {}",
-                    c.status.as_str(),
-                    c.name,
-                    c.metric,
-                    c.detail
-                );
+                println!("{} {} (metric {:.6}) {}", c.status.as_str(), c.name, c.metric, c.detail);
             }
         }
     }

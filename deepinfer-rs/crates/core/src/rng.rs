@@ -1,10 +1,6 @@
 //! Deterministic, platform-independent random number generation.
 //!
-//! [`Philox`] implements Philox4x32-10 from the Random123 family
-//! (Salmon et al., SC 2011) — the same counter-based algorithm used by
-//! CUDA/PyTorch. All arithmetic is wrapping `u32` math, so streams are
-//! bit-identical on every platform, which is the foundation of
-//! DeepInfer's *deterministic sampling* and *batch-invariant inference*:
+//! [`Philox`] implements Philox4x32-10 from the Random123 family (Salmon et al., SC 2011) — the same counter-based algorithm used by CUDA/PyTorch. All arithmetic is wrapping `u32` math, so streams are bit-identical on every platform, which is the foundation of DeepInfer's *deterministic sampling* and *batch-invariant inference*:
 //!   a sequence's samples depend only on its own `(seed, stream)` pair,
 //!   never on batch composition or scheduling order.
 
@@ -48,24 +44,12 @@ pub struct Philox {
 }
 
 impl Philox {
-    /// Creates a generator. `seed` selects the key, `stream` selects the
-    /// initial counter block — different streams never overlap for any
-    /// practical draw count.
+    /// Creates a generator. `seed` selects the key, `stream` selects the initial counter block — different streams never overlap for any practical draw count.
     pub fn new(seed: u64, stream: u64) -> Philox {
         let mut sm = SplitMix64::new(seed);
         let key = [sm.next_u64() as u32, (sm.next_u64() >> 32) as u32];
-        let counter = [
-            stream as u32,
-            (stream >> 32) as u32,
-            sm.next_u64() as u32,
-            (sm.next_u64() >> 32) as u32,
-        ];
-        Philox {
-            key,
-            counter,
-            buffer: [0; 4],
-            buf_idx: 4,
-        }
+        let counter = [stream as u32, (stream >> 32) as u32, sm.next_u64() as u32, (sm.next_u64() >> 32) as u32];
+        Philox { key, counter, buffer: [0; 4], buf_idx: 4 }
     }
 
     /// Advances the 128-bit counter by one block.
@@ -125,8 +109,7 @@ impl Philox {
         lo + (hi - lo) * self.next_f32()
     }
 
-    /// Uniform `usize` in `[lo, hi)` (rejection-free, slight modulo bias
-    /// documented: at most 2^-32 for ranges below 2^32).
+    /// Uniform `usize` in `[lo, hi)` (rejection-free, slight modulo bias documented: at most 2^-32 for ranges below 2^32).
     pub fn uniform_usize(&mut self, lo: usize, hi: usize) -> usize {
         debug_assert!(hi > lo);
         let span = (hi - lo) as u64;

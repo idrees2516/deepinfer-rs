@@ -1,8 +1,6 @@
 //! # deepinfer-eplb
 //!
-//! Expert-Parallelism Load Balancer for **DeepInfer-rs** — the pure-Rust
-//! reference port of DeepSeek's [EPLB](https://github.com/deepseek-ai/EPLB)
-//! redundant-experts + rebalancing logic (upstream `eplb/rebalance.py`).
+//! Expert-Parallelism Load Balancer for **DeepInfer-rs** — the pure-Rust reference port of DeepSeek's [EPLB](https://github.com/deepseek-ai/EPLB) redundant-experts + rebalancing logic (upstream `eplb/rebalance.py`).
 //!
 //! * **Redundant experts** ([`get_redundant_experts`]): greedy replication —
 //!   `num_replicas` times, clone the logical expert with the highest
@@ -21,17 +19,9 @@
 //! * **Statistics** ([`ExpertStats`]): sliding-window moving average of
 //!   per-expert batch counts — the load signal `rebalance_experts` consumes.
 //!
-//! Determinism contract: every selection/packing uses a total order
-//! (load descending, then lower id) and load ties resolve toward the lower
-//! bin id; no hash-ordered iteration participates in any output. Identical
-//! inputs produce bit-identical [`EplbMaps`].
+//! Determinism contract: every selection/packing uses a total order (load descending, then lower id) and load ties resolve toward the lower bin id; no hash-ordered iteration participates in any output. Identical inputs produce bit-identical [`EplbMaps`].
 //!
-//! Deviation from upstream (documented): upstream EPLB returns a per-GPU
-//! `physical_to_logical_map` tensor; this port returns the flat
-//! `phy2log` / `log2phy` / `logcnt` maps mandated by SPEC.md. The `phy2log`
-//! layout is **GPU-major**: physical expert ids are assigned by walking GPUs
-//! in ascending id and appending each GPU's instances in assignment order,
-//! so experts co-located on a GPU are contiguous in `phy2log`.
+//! Deviation from upstream (documented): upstream EPLB returns a per-GPU `physical_to_logical_map` tensor; this port returns the flat `phy2log` / `log2phy` / `logcnt` maps mandated by SPEC.md. The `phy2log` layout is **GPU-major**: physical expert ids are assigned by walking GPUs in ascending id and appending each GPU's instances in assignment order, so experts co-located on a GPU are contiguous in `phy2log`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -44,19 +34,14 @@ pub use stats::ExpertStats;
 
 use deepinfer_core::{ensure, Error, Result};
 
-/// Configuration of one EPLB rebalancing problem (upstream signature:
-/// `rebalance_experts(weight, num_replicas, num_groups, num_nodes,
-/// n_gpus)`).
+/// Configuration of one EPLB rebalancing problem (upstream signature: `rebalance_experts(weight, num_replicas, num_groups, num_nodes, n_gpus)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EplbConfig {
     /// Number of distinct logical experts.
     pub num_logical: usize,
-    /// Extra physical copies to add on top of the logical experts
-    /// (`num_physical = num_logical + num_replicas`).
+    /// Extra physical copies to add on top of the logical experts (`num_physical = num_logical + num_replicas`).
     pub num_replicas: usize,
-    /// Number of expert groups for the hierarchical policy. Group `g`
-    /// contains the logical experts `[g * num_logical / num_groups,
-    /// (g+1) * num_logical / num_groups)`.
+    /// Number of expert groups for the hierarchical policy. Group `g` contains the logical experts `[g * num_logical / num_groups, (g+1) * num_logical / num_groups)`.
     pub num_groups: usize,
     /// Number of nodes in the GPU topology.
     pub num_nodes: usize,
@@ -65,15 +50,12 @@ pub struct EplbConfig {
 }
 
 impl EplbConfig {
-    /// Total number of physical experts: `num_logical + num_replicas`
-    /// (saturating on overflow; overflow is rejected by
-    /// [`EplbConfig::validate`]).
+    /// Total number of physical experts: `num_logical + num_replicas` (saturating on overflow; overflow is rejected by [`EplbConfig::validate`]).
     pub fn num_physical(&self) -> usize {
         self.num_logical.saturating_add(self.num_replicas)
     }
 
-    /// Validates positivity and the divisibility rules both placement
-    /// policies rely on:
+    /// Validates positivity and the divisibility rules both placement policies rely on:
     ///
     /// * `num_logical`, `num_groups`, `num_nodes`, `num_gpus` all `>= 1`;
     /// * `num_logical + num_replicas` does not overflow `usize`
@@ -84,15 +66,11 @@ impl EplbConfig {
     /// * `num_physical >= num_gpus` — every GPU hosts at least one physical
     ///   expert.
     ///
-    /// Configurations that fail only the *hierarchical* divisibility rules
-    /// (`num_groups % num_nodes`, `num_gpus % num_nodes`) are **valid**:
-    /// [`rebalance_experts`] falls back to the global LPT policy for them.
+    /// Configurations that fail only the *hierarchical* divisibility rules (`num_groups % num_nodes`, `num_gpus % num_nodes`) are **valid**: [`rebalance_experts`] falls back to the global LPT policy for them.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for the violations above and
-    /// [`Error::CapacityExceeded`] when `num_logical + num_replicas`
-    /// overflows.
+    /// [`Error::InvalidArgument`] for the violations above and [`Error::CapacityExceeded`] when `num_logical + num_replicas` overflows.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.num_logical >= 1,
@@ -100,33 +78,15 @@ impl EplbConfig {
             "EplbConfig: num_logical must be >= 1, got {}",
             self.num_logical
         );
-        ensure!(
-            self.num_groups >= 1,
-            InvalidArgument,
-            "EplbConfig: num_groups must be >= 1, got {}",
-            self.num_groups
-        );
-        ensure!(
-            self.num_nodes >= 1,
-            InvalidArgument,
-            "EplbConfig: num_nodes must be >= 1, got {}",
-            self.num_nodes
-        );
-        ensure!(
-            self.num_gpus >= 1,
-            InvalidArgument,
-            "EplbConfig: num_gpus must be >= 1, got {}",
-            self.num_gpus
-        );
-        let physical = self
-            .num_logical
-            .checked_add(self.num_replicas)
-            .ok_or_else(|| {
-                Error::CapacityExceeded(format!(
-                    "EplbConfig: num_logical ({}) + num_replicas ({}) overflows usize",
-                    self.num_logical, self.num_replicas
-                ))
-            })?;
+        ensure!(self.num_groups >= 1, InvalidArgument, "EplbConfig: num_groups must be >= 1, got {}", self.num_groups);
+        ensure!(self.num_nodes >= 1, InvalidArgument, "EplbConfig: num_nodes must be >= 1, got {}", self.num_nodes);
+        ensure!(self.num_gpus >= 1, InvalidArgument, "EplbConfig: num_gpus must be >= 1, got {}", self.num_gpus);
+        let physical = self.num_logical.checked_add(self.num_replicas).ok_or_else(|| {
+            Error::CapacityExceeded(format!(
+                "EplbConfig: num_logical ({}) + num_replicas ({}) overflows usize",
+                self.num_logical, self.num_replicas
+            ))
+        })?;
         ensure!(
             self.num_logical % self.num_groups == 0,
             InvalidArgument,
@@ -147,13 +107,7 @@ impl EplbConfig {
 
     /// Whether the hierarchical placement policy applies to this config.
     ///
-    /// Mirrors the branch condition of upstream EPLB's `rebalance_experts`:
-    /// hierarchical iff `num_groups >= 1`, `num_nodes >= 1`,
-    /// `num_gpus >= num_nodes`, `num_groups % num_nodes == 0`,
-    /// `num_gpus % num_nodes == 0` and `num_groups / num_nodes >= 1`.
-    /// Note the degenerate case `num_groups == 1 && num_nodes == 1` is
-    /// hierarchical but reduces to exactly the global packing (one node
-    /// holding every instance).
+    /// Mirrors the branch condition of upstream EPLB's `rebalance_experts`: hierarchical iff `num_groups >= 1`, `num_nodes >= 1`, `num_gpus >= num_nodes`, `num_groups % num_nodes == 0`, `num_gpus % num_nodes == 0` and `num_groups / num_nodes >= 1`. Note the degenerate case `num_groups == 1 && num_nodes == 1` is hierarchical but reduces to exactly the global packing (one node holding every instance).
     pub fn is_hierarchical(&self) -> bool {
         self.num_groups >= 1
             && self.num_nodes >= 1
@@ -168,13 +122,7 @@ impl EplbConfig {
 mod tests {
     use super::*;
 
-    fn cfg(
-        logical: usize,
-        replicas: usize,
-        groups: usize,
-        nodes: usize,
-        gpus: usize,
-    ) -> EplbConfig {
+    fn cfg(logical: usize, replicas: usize, groups: usize, nodes: usize, gpus: usize) -> EplbConfig {
         EplbConfig {
             num_logical: logical,
             num_replicas: replicas,

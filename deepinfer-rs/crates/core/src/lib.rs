@@ -1,14 +1,8 @@
 //! # deepinfer-core
 //!
-//! Foundation crate for **DeepInfer-rs**, a pure-Rust, CPU-reference
-//! implementation of DeepSeek's [DeepInfer](https://github.com/deepseek-ai/DeepInfer)
-//! large-scale inference framework, following the DeepSeek-V4.1-Flash
-//! architecture (DSA sparse attention + FlashMLA-style latent attention +
-//! YOCO/SWA decoders + DeepGEMM FP8 recipes + DeepEP expert parallelism +
-//! EPLB + DSpark/MTP speculative decoding).
+//! Foundation crate for **DeepInfer-rs**, a pure-Rust, CPU-reference implementation of DeepSeek's [DeepInfer](https://github.com/deepseek-ai/DeepInfer) large-scale inference framework, following the DeepSeek-V4.1-Flash architecture (DSA sparse attention + FlashMLA-style latent attention + YOCO/SWA decoders + DeepGEMM FP8 recipes + DeepEP expert parallelism + EPLB + DSpark/MTP speculative decoding).
 //!
-//! This crate provides the shared primitives every other `deepinfer-*`
-//! crate builds on:
+//! This crate provides the shared primitives every other `deepinfer-*` crate builds on:
 //!
 //! * [`DType`] / [`Tensor`] — validated, dtype-tagged dense tensors.
 //! * [`format`] — bit-exact BF16/F16/E4M3/E5M2/E8M0/E2M1 codecs with
@@ -73,9 +67,7 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::json::Json;
     pub use crate::mask::TokenMask;
-    pub use crate::math::{
-        argmax, dot, logsumexp, sample_categorical, softmax_inplace, top_k_desc, TopK,
-    };
+    pub use crate::math::{argmax, dot, logsumexp, sample_categorical, softmax_inplace, top_k_desc, TopK};
     pub use crate::prop::{assert_close, assert_close_slice, prop};
     pub use crate::rng::Philox;
     pub use crate::rope::{Rope, RopeStyle, YarnConfig};

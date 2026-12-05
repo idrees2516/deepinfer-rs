@@ -1,8 +1,6 @@
 //! # deepinfer-shm — POSIX shared-memory SPMC broadcast
 //!
-//! Single-writer/multi-reader (SPMC) broadcast channel over a lock-free
-//! byte-stream ring in POSIX shared memory — the Rust port of the
-//! upstream shared-memory broadcast subsystem (commit `7008148`):
+//! Single-writer/multi-reader (SPMC) broadcast channel over a lock-free byte-stream ring in POSIX shared memory — the Rust port of the upstream shared-memory broadcast subsystem (commit `7008148`):
 //!
 //! * **`csrc/shm_broadcast.{hpp,cpp}`** — the C++ ring itself →
 //!   [`ShmBroadcast`] ([`ring`]): memory layout, happens-before edges,
@@ -28,12 +26,7 @@
 //! |             ring buffer (data bytes)          | w | r1 | r2 | ...  |
 //! ```
 //!
-//! `head[0]` is the writer's cumulative written bytes; `head[r]` is
-//! reader `r`'s cumulative consumed bytes (an 8-byte atomic `u64`
-//! each). Every cursor is a monotonically increasing byte count, the
-//! physical offset is `cursor & (buf_size - 1)` (buf_size is a power of
-//! two `>= 16` = `alignof(max_align_t)`), and [`ShmBroadcast::required_bytes`]
-//! is `buf_size + world_size * 8`.
+//! `head[0]` is the writer's cumulative written bytes; `head[r]` is reader `r`'s cumulative consumed bytes (an 8-byte atomic `u64` each). Every cursor is a monotonically increasing byte count, the physical offset is `cursor & (buf_size - 1)` (buf_size is a power of two `>= 16` = `alignof(max_align_t)`), and [`ShmBroadcast::required_bytes`] is `buf_size + world_size * 8`.
 //!
 //! # Synchronization (the two happens-before edges)
 //!
@@ -75,11 +68,7 @@
 //!
 //! # Unsafe audit — the crate's only unsafe boundary
 //!
-//! The workspace sets `unsafe_code = "forbid"`; this crate follows the
-//! one audited precedent (`deepinfer-gpu`, docs/GPU.md "Safety model"):
-//! Cargo.toml sets `deny` instead of inheriting `forbid` (which cannot
-//! be overridden), and exactly two modules carry a module-level
-//! `#[allow(unsafe_code)]` with a SAFETY proof on every block:
+//! The workspace sets `unsafe_code = "forbid"`; this crate follows the one audited precedent (`deepinfer-gpu`, docs/GPU.md "Safety model"): Cargo.toml sets `deny` instead of inheriting `forbid` (which cannot be overridden), and exactly two modules carry a module-level `#[allow(unsafe_code)]` with a SAFETY proof on every block:
 //!
 //! * [`ffi`] — the six POSIX calls (`shm_open`, `shm_unlink`,
 //!   `ftruncate`, `fstat`, `mmap`, `munmap`), declared directly via
@@ -91,10 +80,7 @@
 //!   `static_assert(std::atomic<size_t>::is_always_lock_free)`), and
 //!   the wrapping `memcpy` loops with their window-invariant proofs.
 //!
-//! Everything else (`error`, `frame`, the public API surface) is safe
-//! Rust; the production code has **zero dependencies** (std only — no
-//! supply-chain surface), and tests borrow `deepinfer-core`'s
-//! deterministic Philox RNG.
+//! Everything else (`error`, `frame`, the public API surface) is safe Rust; the production code has **zero dependencies** (std only — no supply-chain surface), and tests borrow `deepinfer-core`'s deterministic Philox RNG.
 
 // The two modules below are the audited unsafe boundary of this crate
 // (see the crate docs above); each SAFETY-proofed block lives there.

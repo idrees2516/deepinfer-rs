@@ -8,10 +8,7 @@ use std::sync::Arc;
 
 /// A dense, contiguous, immutable tensor backed by reference-counted bytes.
 ///
-/// Tensors are plain data: cheap to clone (the buffer is shared through an
-/// `Arc`), safe to send across threads, and always validated on
-/// construction so that every later access can rely on shape/size
-/// invariants.
+/// Tensors are plain data: cheap to clone (the buffer is shared through an `Arc`), safe to send across threads, and always validated on construction so that every later access can rely on shape/size invariants.
 #[derive(Debug, Clone)]
 pub struct Tensor {
     dtype: DType,
@@ -20,8 +17,7 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    /// Builds a tensor from raw bytes, validating that the buffer size
-    /// matches `shape` × `dtype` size exactly.
+    /// Builds a tensor from raw bytes, validating that the buffer size matches `shape` × `dtype` size exactly.
     pub fn from_raw(dtype: DType, shape: Vec<usize>, data: Vec<u8>) -> Result<Tensor> {
         // Product of an empty shape is 1 (scalar tensor semantics).
         let numel: usize = shape
@@ -38,11 +34,7 @@ impl Tensor {
                 data.len()
             )));
         }
-        Ok(Tensor {
-            dtype,
-            shape,
-            data: Arc::new(data),
-        })
+        Ok(Tensor { dtype, shape, data: Arc::new(data) })
     }
 
     /// Builds an `f32` tensor from a flat row-major buffer.
@@ -96,13 +88,9 @@ impl Tensor {
         &self.data
     }
 
-    /// Materializes the tensor as flat `f32` (dequantizing quantized
-    /// formats element-wise; `E8M0` becomes its power-of-two value).
+    /// Materializes the tensor as flat `f32` (dequantizing quantized formats element-wise; `E8M0` becomes its power-of-two value).
     ///
-    /// Returns an error for integer tensors larger than 2^24 elements per
-    /// value being outside the exact f32 range is not checked — integer
-    /// conversion is exact only for `|v| <= 2^24`; callers that need exact
-    /// integers must use [`Tensor::bytes`] instead.
+    /// Returns an error for integer tensors larger than 2^24 elements per value being outside the exact f32 range is not checked — integer conversion is exact only for `|v| <= 2^24`; callers that need exact integers must use [`Tensor::bytes`] instead.
     pub fn as_f32_flat(&self) -> Result<Vec<f32>> {
         let n = self.numel();
         let mut out = Vec::with_capacity(n);
@@ -145,23 +133,14 @@ impl Tensor {
                     out.push(e2m1_to_f32(self.data[i]));
                 }
             }
-            other => {
-                return Err(Error::UnsupportedDType(format!(
-                    "as_f32_flat not meaningful for {other}"
-                )))
-            }
+            other => return Err(Error::UnsupportedDType(format!("as_f32_flat not meaningful for {other}"))),
         }
         Ok(out)
     }
 
     /// Reads one element as `f32` (dequantized).
     pub fn get_f32(&self, index: usize) -> Result<f32> {
-        ensure!(
-            index < self.numel(),
-            OutOfRange,
-            "index {index} >= numel {}",
-            self.numel()
-        );
+        ensure!(index < self.numel(), OutOfRange, "index {index} >= numel {}", self.numel());
         let i = index;
         Ok(match self.dtype {
             DType::F32 => {
@@ -180,23 +159,13 @@ impl Tensor {
             DType::E5M2 => e5m2_to_f32(self.data[i]),
             DType::E8M0 => e8m0_to_f32(self.data[i]),
             DType::E2M1 => e2m1_to_f32(self.data[i]),
-            other => {
-                return Err(Error::UnsupportedDType(format!(
-                    "get_f32 not meaningful for {other}"
-                )))
-            }
+            other => return Err(Error::UnsupportedDType(format!("get_f32 not meaningful for {other}"))),
         })
     }
 
-    /// Returns a sub-tensor consisting of rows `[row_start, row_end)` of a
-    /// 2-D tensor (`[rows, cols]`), sharing the underlying bytes where
-    /// possible (contiguous copy for simplicity and safety).
+    /// Returns a sub-tensor consisting of rows `[row_start, row_end)` of a 2-D tensor (`[rows, cols]`), sharing the underlying bytes where possible (contiguous copy for simplicity and safety).
     pub fn rows(&self, row_start: usize, row_end: usize) -> Result<Tensor> {
-        ensure!(
-            !self.shape.is_empty(),
-            InvalidArgument,
-            "rows() needs >= 1 dim"
-        );
+        ensure!(!self.shape.is_empty(), InvalidArgument, "rows() needs >= 1 dim");
         if self.shape.len() == 1 {
             // Treat a 1-D tensor as a column of rows of length 1.
             ensure!(row_end <= self.shape[0], OutOfRange, "row range");
@@ -205,11 +174,7 @@ impl Tensor {
             out.extend_from_slice(&self.data[row_start * s..row_end * s]);
             return Tensor::from_raw(self.dtype, vec![row_end - row_start], out);
         }
-        ensure!(
-            self.shape.len() == 2,
-            InvalidArgument,
-            "rows() on >2-D tensors is not supported"
-        );
+        ensure!(self.shape.len() == 2, InvalidArgument, "rows() on >2-D tensors is not supported");
         let cols = self.shape[1];
         ensure!(
             row_end <= self.shape[0] && row_start <= row_end,

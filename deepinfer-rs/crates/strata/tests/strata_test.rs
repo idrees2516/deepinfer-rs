@@ -1,25 +1,13 @@
-//! Strata integration goldens: the quant formats (block math +
-//! reference dequant, hand-computed vectors), the GGUF v3 container
-//! (roundtrip against a writer built here, error shapes, shard
-//! naming, the family guard), the `.strata` container (4 KiB and
-//! 16 KiB layouts, the expert directory, GGUF_RAW expert bodies),
-//! the catalog (the **real v0.2.28 fingerprint + sources fixtures**
-//! under `fixtures/`, extracted from
-//! `Niko1221/Strata@v0.2.28/terminal/data/`), the folder scan, and
-//! the sidecar lifecycle against the mock `strata` CLI
-//! (`src/bin/mock-strata-launch.rs`).
+//! Strata integration goldens: the quant formats (block math + reference dequant, hand-computed vectors), the GGUF v3 container (roundtrip against a writer built here, error shapes, shard naming, the family guard), the `.strata` container (4 KiB and 16 KiB layouts, the expert directory, GGUF_RAW expert bodies), the catalog (the **real v0.2.28 fingerprint + sources fixtures** under `fixtures/`, extracted from `Niko1221/Strata@v0.2.28/terminal/data/`), the folder scan, and the sidecar lifecycle against the mock `strata` CLI (`src/bin/mock-strata-launch.rs`).
 
 use deepinfer_strata::artifact::{
-    parse_header_frame, section, StrataFile, MAGIC, NUM_SECTIONS, PAGE_4K, SECTION_ENTRY_BYTES,
-    TABLE_OFFSET_4K,
+    parse_header_frame, section, StrataFile, MAGIC, NUM_SECTIONS, PAGE_4K, SECTION_ENTRY_BYTES, TABLE_OFFSET_4K,
 };
 use deepinfer_strata::catalog::{scan_folder, FamilySources, Fingerprints};
-use deepinfer_strata::gguf::{
-    shard_paths, GgufFile, MetaValue, ModelFamily, GGUF_MAGIC, GGUF_VERSION,
-};
+use deepinfer_strata::gguf::{shard_paths, GgufFile, MetaValue, ModelFamily, GGUF_MAGIC, GGUF_VERSION};
 use deepinfer_strata::quant::{
-    bf16_to_f32, dequant_mx8_row, dequant_sf4_row, dequant_sk_row, e4m3, e8m0_half, fp16_to_f32,
-    trit5, ue4m3_half, ue8m0, GgmlType, SkCode,
+    bf16_to_f32, dequant_mx8_row, dequant_sf4_row, dequant_sk_row, e4m3, e8m0_half, fp16_to_f32, trit5, ue4m3_half,
+    ue8m0, GgmlType, SkCode,
 };
 use deepinfer_strata::sidecar::{plan, status, StrataSidecar, StrataSidecarOptions};
 
@@ -111,9 +99,9 @@ impl NameParse for &str {
         let all = ALL.get_or_init(|| {
             use GgmlType::*;
             vec![
-                F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2K, Q3K, Q4K, Q5K, Q6K, Q8K, Iq2Xxs,
-                Iq2Xs, Iq3Xxs, Iq1S, Iq4Nl, Iq3S, Iq2S, Iq4Xs, I8, I16, I32, I64, F64, Iq1M, Bf16,
-                Tq1_0, Tq2_0, Mxfp4, Nvfp4, Q1_0, Q2_0,
+                F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2K, Q3K, Q4K, Q5K, Q6K, Q8K, Iq2Xxs, Iq2Xs, Iq3Xxs,
+                Iq1S, Iq4Nl, Iq3S, Iq2S, Iq4Xs, I8, I16, I32, I64, F64, Iq1M, Bf16, Tq1_0, Tq2_0, Mxfp4, Nvfp4, Q1_0,
+                Q2_0,
             ]
         });
         all.iter().copied().find(|t| t.name() == *self)
@@ -223,9 +211,7 @@ fn dequant_q2_0_prismml_ternary() {
     assert_eq!(out[4], -2.0); // the pattern repeats each byte
                               // Wrong lengths are refused.
     assert!(GgmlType::Q2_0.dequant_row(&src, &mut out, 63).is_err());
-    assert!(GgmlType::Q2_0
-        .dequant_row(&src[..17], &mut out, 64)
-        .is_err());
+    assert!(GgmlType::Q2_0.dequant_row(&src[..17], &mut out, 64).is_err());
 }
 
 #[test]
@@ -336,19 +322,11 @@ fn dequant_iq4_goldens() {
 
 #[test]
 fn unsupported_dequants_are_structured() {
-    for ty in [
-        GgmlType::Iq2Xxs,
-        GgmlType::Iq3Xxs,
-        GgmlType::Iq1M,
-        GgmlType::Q8_1,
-        GgmlType::Q1_0,
-    ] {
+    for ty in [GgmlType::Iq2Xxs, GgmlType::Iq3Xxs, GgmlType::Iq1M, GgmlType::Q8_1, GgmlType::Q1_0] {
         assert!(!ty.can_dequant(), "{ty:?}");
         let src = vec![0u8; ty.bytes_per_block()];
         let mut out = [0f32; 256];
-        let err = ty
-            .dequant_row(&src, &mut out, ty.elements_per_block() as u64)
-            .unwrap_err();
+        let err = ty.dequant_row(&src, &mut out, ty.elements_per_block() as u64).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("not implemented"), "{ty:?}: {msg}");
     }
@@ -358,8 +336,7 @@ fn unsupported_dequants_are_structured() {
 // quant: the S_K / SF4 / MX8 codecs
 // ===========================================================================
 
-/// One S_K super-block wire buffer: fp16 d, u[4] sub-scales, then
-/// `payload` bytes.
+/// One S_K super-block wire buffer: fp16 d, u[4] sub-scales, then `payload` bytes.
 fn sk_block(d: f32, u: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = h16(f32_to_fp16_bits(d));
     out.extend_from_slice(&u);
@@ -532,8 +509,7 @@ fn sk_code_block_math() {
 // gguf: container roundtrip, errors, shards, families
 // ===========================================================================
 
-/// One tensor in the test writer's directory: (name, n_dims, dims,
-/// type id, data).
+/// One tensor in the test writer's directory: (name, n_dims, dims, type id, data).
 type WrittenTensor = (String, u32, Vec<u64>, u32, Vec<u8>);
 
 /// A GGUF v3 writer (test-side): the reader's mirror.
@@ -551,11 +527,7 @@ impl Default for GgufWriter {
 
 impl GgufWriter {
     fn new() -> Self {
-        GgufWriter {
-            kv: Vec::new(),
-            tensors: Vec::new(),
-            alignment: 32,
-        }
+        GgufWriter { kv: Vec::new(), tensors: Vec::new(), alignment: 32 }
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -672,10 +644,7 @@ fn elem_type(v: &MetaValue) -> u32 {
 }
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "deepinfer-strata-test-{name}-{}",
-        std::process::id()
-    ));
+    let d = std::env::temp_dir().join(format!("deepinfer-strata-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -685,10 +654,7 @@ fn tmp_dir(name: &str) -> std::path::PathBuf {
 fn gguf_roundtrip_all_value_types_and_tensors() {
     let dir = tmp_dir("gguf-roundtrip");
     let mut w = GgufWriter::new();
-    w.kv.push((
-        "general.architecture".into(),
-        MetaValue::Str("qwen4exp".into()),
-    ));
+    w.kv.push(("general.architecture".into(), MetaValue::Str("qwen4exp".into())));
     w.kv.push(("general.alignment".into(), MetaValue::U64(32)));
     w.kv.push(("qwen4exp.block_count".into(), MetaValue::U32(28)));
     w.kv.push(("some.flag".into(), MetaValue::Bool(true)));
@@ -703,14 +669,7 @@ fn gguf_roundtrip_all_value_types_and_tensors() {
         "tokenizer.ggml.tokens".into(),
         MetaValue::Arr(vec![MetaValue::Str("a".into()), MetaValue::Str("b".into())]),
     ));
-    w.kv.push((
-        "some.ids".into(),
-        MetaValue::Arr(vec![
-            MetaValue::U64(1),
-            MetaValue::U64(2),
-            MetaValue::U64(3),
-        ]),
-    ));
+    w.kv.push(("some.ids".into(), MetaValue::Arr(vec![MetaValue::U64(1), MetaValue::U64(2), MetaValue::U64(3)])));
     // One F32 tensor [4], one Q2_0 tensor [64, 2]: 64 elements per
     // block, 2 rows.
     let q2_0_block = {
@@ -719,16 +678,9 @@ fn gguf_roundtrip_all_value_types_and_tensors() {
         b
     };
     let f32_data: Vec<u8> = [0f32, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    w.tensors
-        .push(("values".into(), 1, vec![4], 0, f32_data.clone()));
+    w.tensors.push(("values".into(), 1, vec![4], 0, f32_data.clone()));
     assert_eq!(f32_data.len(), 8);
-    w.tensors.push((
-        "blk.0.experts.w".into(),
-        2,
-        vec![64, 2],
-        42,
-        [q2_0_block.clone(), q2_0_block.clone()].concat(),
-    ));
+    w.tensors.push(("blk.0.experts.w".into(), 2, vec![64, 2], 42, [q2_0_block.clone(), q2_0_block.clone()].concat()));
     let path = dir.join("model.gguf");
     std::fs::write(&path, w.bytes()).unwrap();
 
@@ -760,10 +712,7 @@ fn gguf_roundtrip_all_value_types_and_tensors() {
 fn gguf_error_shapes() {
     let dir = tmp_dir("gguf-errors");
     let mut w = GgufWriter::new();
-    w.kv.push((
-        "general.architecture".into(),
-        MetaValue::Str("qwen4exp".into()),
-    ));
+    w.kv.push(("general.architecture".into(), MetaValue::Str("qwen4exp".into())));
     let good = w.bytes();
 
     // Bad magic.
@@ -865,14 +814,8 @@ fn model_families_map_and_refuse() {
     assert_eq!(ModelFamily::from_arch("qwen4exp"), ModelFamily::Qwen4Exp);
     assert_eq!(ModelFamily::from_arch("qwen35moe"), ModelFamily::Qwen35Moe);
     assert_eq!(ModelFamily::from_arch("hy_v4_flash"), ModelFamily::Hy4Flash);
-    assert_eq!(
-        ModelFamily::from_arch("inkling2_loop_text"),
-        ModelFamily::Inkling2Loop
-    );
-    assert_eq!(
-        ModelFamily::from_arch("bailing_moe_v3"),
-        ModelFamily::Ling32Air
-    );
+    assert_eq!(ModelFamily::from_arch("inkling2_loop_text"), ModelFamily::Inkling2Loop);
+    assert_eq!(ModelFamily::from_arch("bailing_moe_v3"), ModelFamily::Ling32Air);
     assert_eq!(ModelFamily::from_arch("weird"), ModelFamily::Unknown);
     assert_eq!(ModelFamily::Qwen4Exp.title(), "Qwen3.8-Flash-Next");
     assert!(ModelFamily::Qwen4Exp.runs());
@@ -897,21 +840,12 @@ struct StrataWriter {
 
 impl StrataWriter {
     fn new() -> Self {
-        StrataWriter {
-            layout_16k: false,
-            profile: 0,
-            sections: vec![None; NUM_SECTIONS],
-            section3_flags: 0,
-        }
+        StrataWriter { layout_16k: false, profile: 0, sections: vec![None; NUM_SECTIONS], section3_flags: 0 }
     }
 
     fn bytes(&self) -> Vec<u8> {
         let page = if self.layout_16k { 16384 } else { PAGE_4K };
-        let table_at = if self.layout_16k {
-            0x20
-        } else {
-            TABLE_OFFSET_4K
-        };
+        let table_at = if self.layout_16k { 0x20 } else { TABLE_OFFSET_4K };
         let mut frame = vec![0u8; PAGE_4K as usize];
         frame[..8].copy_from_slice(&MAGIC);
         frame[8..12].copy_from_slice(&1u32.to_le_bytes()); // flags: v1.1
@@ -945,10 +879,7 @@ impl StrataWriter {
         // sections included.
         for id in 0..NUM_SECTIONS {
             let at = table_at as usize + id * SECTION_ENTRY_BYTES as usize;
-            let Some((offset, len)) = placed
-                .iter()
-                .find(|(_, _, pid)| *pid == id as u32)
-                .map(|(o, l, _)| (*o, *l))
+            let Some((offset, len)) = placed.iter().find(|(_, _, pid)| *pid == id as u32).map(|(o, l, _)| (*o, *l))
             else {
                 frame[at + 48..at + 52].copy_from_slice(&(id as u32).to_le_bytes());
                 continue;
@@ -1057,10 +988,7 @@ fn strata_container_vram_order_and_16k_layout() {
     let path = dir.join("w.strata");
     std::fs::write(&path, w.bytes()).unwrap();
     let f = StrataFile::open(&path).unwrap();
-    assert_eq!(
-        f.header().layout,
-        deepinfer_strata::artifact::StrataLayout::Page16K
-    );
+    assert_eq!(f.header().layout, deepinfer_strata::artifact::StrataLayout::Page16K);
     assert_eq!(f.header().tile_layout_id, 7);
     assert_eq!(f.experts().len(), 1);
 }
@@ -1157,9 +1085,7 @@ fn gguf_expert_header_parses() {
 // ===========================================================================
 
 fn fixture(name: &str) -> String {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name);
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     std::fs::read_to_string(&p).unwrap()
 }
 
@@ -1192,9 +1118,7 @@ fn sources_parse_the_release_switch() {
     assert!(q4.released);
     assert_eq!(q4.sources.len(), 1);
     assert_eq!(q4.sources[0].kind, "http");
-    assert!(q4.sources[0]
-        .base
-        .starts_with("https://huggingface.co/strata-engine/"));
+    assert!(q4.sources[0].base.starts_with("https://huggingface.co/strata-engine/"));
 
     let ling = FamilySources::parse(&fixture("ling32-sources.json")).unwrap();
     assert!(ling.released);
@@ -1220,11 +1144,7 @@ fn scan_identifies_builds_missing_files_and_custom() {
         (q2.files[1].clone(), q2.bytes - q2.bytes / 2),
     ];
     let scan = scan_folder(&files, &fps);
-    let build = scan
-        .builds
-        .iter()
-        .find(|b| b.key == "qwen/Q2_0")
-        .expect("the build is identified");
+    let build = scan.builds.iter().find(|b| b.key == "qwen/Q2_0").expect("the build is identified");
     assert!(build.can_start);
     assert!(build.files.iter().all(|f| f.verified == "size"));
     assert!(build.missing.is_empty());
@@ -1252,11 +1172,7 @@ fn scan_identifies_builds_missing_files_and_custom() {
     // failure.
     let files = vec![("my-own-quant.gguf".to_string(), 12345)];
     let scan = scan_folder(&files, &fps);
-    let custom = scan
-        .builds
-        .iter()
-        .find(|b| b.custom)
-        .expect("own files are their own build");
+    let custom = scan.builds.iter().find(|b| b.custom).expect("own files are their own build");
     assert!(custom.can_start);
     assert_eq!(custom.files[0].name, "my-own-quant.gguf");
 
@@ -1304,10 +1220,7 @@ fn launch_reply_shapes() {
     assert!(ok.ok);
     assert_eq!(ok.base_url(), Some("http://127.0.0.1:8080"));
     assert_eq!(ok.api_key.as_deref(), Some("set"));
-    let err = LaunchReply::parse(
-        r#"{"schema_version":1,"ok":false,"error":{"code":2,"message":"nope"}}"#,
-    )
-    .unwrap();
+    let err = LaunchReply::parse(r#"{"schema_version":1,"ok":false,"error":{"code":2,"message":"nope"}}"#).unwrap();
     assert!(!err.ok);
     assert_eq!(err.error, Some((2, "nope".to_string())));
     let not_serving = LaunchReply::parse(
@@ -1333,27 +1246,18 @@ fn sidecar_lifecycle_plan_serve_chat_stream_status_stop() {
     serve.health().unwrap();
     assert!(!serve.has_child_exited());
     assert_eq!(serve.model(), "q2_0");
-    assert_eq!(
-        serve.base_url(),
-        format!("http://127.0.0.1:{}", serve.port())
-    );
+    assert_eq!(serve.base_url(), format!("http://127.0.0.1:{}", serve.port()));
 
     // Chat (verbatim OpenAI-shaped passthrough).
     let body = r#"{"model":"qwen-q2_0","messages":[{"role":"user","content":"hi"}]}"#;
     let answer = serve.chat(body).unwrap();
-    assert!(
-        answer.contains("mock strata completion from qwen-q2_0"),
-        "{answer}"
-    );
+    assert!(answer.contains("mock strata completion from qwen-q2_0"), "{answer}");
     assert!(answer.contains("\"chat.completion\""));
 
     // Streaming: 3 chunks + [DONE].
-    let stream_body =
-        r#"{"model":"qwen-q2_0","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let stream_body = r#"{"model":"qwen-q2_0","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let mut payloads = Vec::new();
-    serve
-        .chat_stream(stream_body, &mut |p| payloads.push(p.to_string()))
-        .unwrap();
+    serve.chat_stream(stream_body, &mut |p| payloads.push(p.to_string())).unwrap();
     assert_eq!(payloads.len(), 4);
     assert!(payloads[0].contains("chunk 0"));
     assert_eq!(payloads[3], "[DONE]");
@@ -1370,10 +1274,7 @@ fn sidecar_lifecycle_plan_serve_chat_stream_status_stop() {
     bad.ready_timeout = std::time::Duration::from_secs(30);
     let err = StrataSidecar::spawn(&bad).unwrap_err();
     let msg = format!("{err}");
-    assert!(
-        msg.contains("code 2") && msg.contains("no family 'fail'"),
-        "{msg}"
-    );
+    assert!(msg.contains("code 2") && msg.contains("no family 'fail'"), "{msg}");
 }
 
 #[test]
@@ -1386,10 +1287,7 @@ fn sidecar_api_key_env_contract() {
     let serve = StrataSidecar::spawn(&opts).unwrap();
     // The key rides in DEEPINFER_STRATA_KEY (Bearer auth against the
     // server; the mock does not enforce it, the contract is pinned).
-    assert_eq!(
-        deepinfer_strata::sidecar::API_KEY_ENV,
-        "DEEPINFER_STRATA_KEY"
-    );
+    assert_eq!(deepinfer_strata::sidecar::API_KEY_ENV, "DEEPINFER_STRATA_KEY");
     let (status, _) = serve.health().unwrap();
     assert_eq!(status, 200);
 }

@@ -1,12 +1,4 @@
-//! A mock `ninfer-serve` for the sidecar tests: the same CLI shape
-//! (positional artifact, `--host`, `--port`, `--model-id`, extra args
-//! ignored) and the same HTTP surface (`GET /health` answering
-//! `{"status":"ok"}`, `POST /v1/chat/completions` with SSE streaming)
-//! as the real engine (`Neroued/ninfer` `apps/serve`), with canned
-//! answers — no model, no CUDA. It exists so
-//! [`deepinfer_tessera::ninfer`] and the server's proxy route are
-//! exercised end-to-end (spawn, readiness, chat, stream, kill)
-//! without building NInfer.
+//! A mock `ninfer-serve` for the sidecar tests: the same CLI shape (positional artifact, `--host`, `--port`, `--model-id`, extra args ignored) and the same HTTP surface (`GET /health` answering `{"status":"ok"}`, `POST /v1/chat/completions` with SSE streaming) as the real engine (`Neroued/ninfer` `apps/serve`), with canned answers — no model, no CUDA. It exists so [`deepinfer_tessera::ninfer`] and the server's proxy route are exercised end-to-end (spawn, readiness, chat, stream, kill) without building NInfer.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -36,12 +28,7 @@ fn main() {
         std::process::exit(2);
     }
     if model_id.is_empty() {
-        model_id = artifact
-            .rsplit('/')
-            .next()
-            .unwrap_or(&artifact)
-            .trim_end_matches(".ninfer")
-            .to_string();
+        model_id = artifact.rsplit('/').next().unwrap_or(&artifact).trim_end_matches(".ninfer").to_string();
     }
     let listener = match TcpListener::bind((host.as_str(), port)) {
         Ok(l) => l,
@@ -89,12 +76,9 @@ fn serve(mut stream: TcpStream, model: &str) -> std::io::Result<()> {
     let body = String::from_utf8_lossy(&body).to_string();
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => respond(&mut stream, 200, "application/json", "{\"status\":\"ok\"}"),
-        ("GET", "/v1/models") => respond(
-            &mut stream,
-            200,
-            "application/json",
-            &format!("{{\"data\":[{{\"id\":\"{model}\"}}]}}"),
-        ),
+        ("GET", "/v1/models") => {
+            respond(&mut stream, 200, "application/json", &format!("{{\"data\":[{{\"id\":\"{model}\"}}]}}"))
+        }
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
             if body.contains("\"stream\"") && body.contains("true") {
                 stream_sse(&mut stream, model)
@@ -102,12 +86,7 @@ fn serve(mut stream: TcpStream, model: &str) -> std::io::Result<()> {
                 respond(&mut stream, 200, "application/json", &canned(model))
             }
         }
-        _ => respond(
-            &mut stream,
-            404,
-            "application/json",
-            "{\"error\":{\"message\":\"no such route\"}}",
-        ),
+        _ => respond(&mut stream, 404, "application/json", "{\"error\":{\"message\":\"no such route\"}}"),
     }
 }
 
@@ -119,12 +98,7 @@ fn canned(model: &str) -> String {
     )
 }
 
-fn respond(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &str,
-) -> std::io::Result<()> {
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",

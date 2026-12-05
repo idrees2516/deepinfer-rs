@@ -1,29 +1,16 @@
 //! Sparse (DSA) and dense causal MLA prefill.
 //!
-//! `flash_mla_sparse_prefill` is a faithful transcription of the FlashMLA
-//! README pseudocode:
+//! `flash_mla_sparse_prefill` is a faithful transcription of the FlashMLA README pseudocode:
 //!
 //! ```text
-//! kv2 = kv.squeeze(1)                      # [s_kv, d]
-//! invalid = (indices < 0) | (indices >= s_kv)
-//! indices = where(invalid, 0, indices)
-//! focused_kv = kv2[indices]                # [s_q, topk, d]
-//! P = (Q @ focused_kv^T) * sm_scale        # [s_q, h, topk]
-//! P = where(invalid, -inf, P)
-//! max_logits = P.max(-1)                   # [s_q, h]
-//! lse = logsumexp(P, -1)
-//! S = softmax(P, -1)
-//! out = S @ focused_kv                     # [s_q, h, d]
+//! kv2 = kv.squeeze(1)                      # [s_kv, d] invalid = (indices < 0) | (indices >= s_kv) indices = where(invalid, 0, indices) focused_kv = kv2[indices]                # [s_q, topk, d] P = (Q @ focused_kv^T) * sm_scale        # [s_q, h, topk] P = where(invalid, -inf, P) max_logits = P.max(-1)                   # [s_q, h] lse = logsumexp(P, -1) S = softmax(P, -1) out = S @ focused_kv                     # [s_q, h, d]
 //! # edge case: no valid index -> max_logits = -inf, lse = +inf, out = 0
 //! # attn_sink: out *= exp(lse)/(exp(lse)+exp(sink)) if provided
 //! ```
 //!
 //! plus `topk_length [s_q]`: query i only attends `indices[0..topk_length[i]]`.
 //!
-//! `flash_mla_dense_prefill` is the causal (non-sparse) variant used by
-//! decoder layers without DSA: query i attends keys
-//! `pos <= i + q_offset`, processed in 64-key blocks with the same
-//! running-`(m, l, o)` online-softmax merge as the decode kernel.
+//! `flash_mla_dense_prefill` is the causal (non-sparse) variant used by decoder layers without DSA: query i attends keys `pos <= i + q_offset`, processed in 64-key blocks with the same running-`(m, l, o)` online-softmax merge as the decode kernel.
 
 use deepinfer_core::math::{axpy, dot};
 use deepinfer_core::{ensure, Error, Result};
@@ -42,73 +29,29 @@ fn validate_prefill_shapes(
     sm_scale: f32,
     attn_sink: Option<&[f32]>,
 ) -> Result<()> {
-    ensure!(
-        sm_scale.is_finite(),
-        Numerical,
-        "sm_scale must be finite, got {sm_scale}"
-    );
+    ensure!(sm_scale.is_finite(), Numerical, "sm_scale must be finite, got {sm_scale}");
     let n_q = s_q
         .checked_mul(h)
         .and_then(|v| v.checked_mul(d_qk))
         .ok_or_else(|| Error::DimensionMismatch("s_q*h*d_qk overflows".into()))?;
-    ensure!(
-        q.len() == n_q,
-        DimensionMismatch,
-        "q has {} elems, expected s_q*h*d_qk = {n_q}",
-        q.len()
-    );
-    let n_kv = s_kv
-        .checked_mul(d_qk)
-        .ok_or_else(|| Error::DimensionMismatch("s_kv*d_qk overflows".into()))?;
-    ensure!(
-        kv.len() == n_kv,
-        DimensionMismatch,
-        "kv has {} elems, expected s_kv*d_qk = {n_kv}",
-        kv.len()
-    );
+    ensure!(q.len() == n_q, DimensionMismatch, "q has {} elems, expected s_q*h*d_qk = {n_q}", q.len());
+    let n_kv = s_kv.checked_mul(d_qk).ok_or_else(|| Error::DimensionMismatch("s_kv*d_qk overflows".into()))?;
+    ensure!(kv.len() == n_kv, DimensionMismatch, "kv has {} elems, expected s_kv*d_qk = {n_kv}", kv.len());
     if let Some(sk) = attn_sink {
-        ensure!(
-            sk.len() == h,
-            DimensionMismatch,
-            "attn_sink has {} elems, expected h = {h}",
-            sk.len()
-        );
-        ensure!(
-            sk.iter().all(|v| v.is_finite()),
-            Numerical,
-            "attn_sink contains non-finite values"
-        );
+        ensure!(sk.len() == h, DimensionMismatch, "attn_sink has {} elems, expected h = {h}", sk.len());
+        ensure!(sk.iter().all(|v| v.is_finite()), Numerical, "attn_sink contains non-finite values");
     }
-    ensure!(
-        q.iter().all(|v| v.is_finite()),
-        Numerical,
-        "q contains non-finite values"
-    );
-    ensure!(
-        kv.iter().all(|v| v.is_finite()),
-        Numerical,
-        "kv contains non-finite values"
-    );
+    ensure!(q.iter().all(|v| v.is_finite()), Numerical, "q contains non-finite values");
+    ensure!(kv.iter().all(|v| v.is_finite()), Numerical, "kv contains non-finite values");
     Ok(())
 }
 
-/// Sparse prefill: EXACT equivalent of the FlashMLA README pseudocode
-/// (see the [module docs](self) for the transcription), including the
-/// empty-selection edge case (`max_logits = -inf`, `lse = +inf`, zero
-/// output) and the `attn_sink` epilogue
-/// `out *= exp(lse) / (exp(lse) + exp(sink))` (stable form), which does
-/// NOT modify the returned `max_logits`/`lse`.
+/// Sparse prefill: EXACT equivalent of the FlashMLA README pseudocode (see the [module docs](self) for the transcription), including the empty-selection edge case (`max_logits = -inf`, `lse = +inf`, zero output) and the `attn_sink` epilogue `out *= exp(lse) / (exp(lse) + exp(sink))` (stable form), which does NOT modify the returned `max_logits`/`lse`.
 ///
-/// Layouts: `q` `[s_q, h, d_qk]` flat; `kv` `[s_kv, d_qk]` flat (the MQA
-/// cache row, `h_kv = 1`); `indices` `[s_q, topk]` int32 where `-1` or
-/// `>= s_kv` marks invalid entries; `topk_length` (optional) caps the
-/// valid prefix per query. Returns `(out [s_q*h*d_qk], max_logits
-/// [s_q, h], lse [s_q, h])`.
+/// Layouts: `q` `[s_q, h, d_qk]` flat; `kv` `[s_kv, d_qk]` flat (the MQA cache row, `h_kv = 1`); `indices` `[s_q, topk]` int32 where `-1` or `>= s_kv` marks invalid entries; `topk_length` (optional) caps the valid prefix per query. Returns `(out [s_q*h*d_qk], max_logits [s_q, h], lse [s_q, h])`.
 ///
 /// # Errors
-/// [`Error::DimensionMismatch`] on shape mismatches, [`Error::OutOfRange`]
-/// for malformed `topk_length`, [`Error::Numerical`] for non-finite
-/// inputs or scores.
+/// [`Error::DimensionMismatch`] on shape mismatches, [`Error::OutOfRange`] for malformed `topk_length`, [`Error::Numerical`] for non-finite inputs or scores.
 pub fn flash_mla_sparse_prefill(
     q: &[f32],
     kv: &[f32],
@@ -123,9 +66,7 @@ pub fn flash_mla_sparse_prefill(
     topk_length: Option<&[i32]>,
 ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
     validate_prefill_shapes(q, kv, s_q, h, d_qk, s_kv, sm_scale, attn_sink)?;
-    let n_idx = s_q
-        .checked_mul(topk)
-        .ok_or_else(|| Error::DimensionMismatch("s_q*topk overflows".into()))?;
+    let n_idx = s_q.checked_mul(topk).ok_or_else(|| Error::DimensionMismatch("s_q*topk overflows".into()))?;
     ensure!(
         indices.len() == n_idx,
         DimensionMismatch,
@@ -133,18 +74,9 @@ pub fn flash_mla_sparse_prefill(
         indices.len()
     );
     if let Some(tl) = topk_length {
-        ensure!(
-            tl.len() == s_q,
-            DimensionMismatch,
-            "topk_length has {} elems, expected s_q = {s_q}",
-            tl.len()
-        );
+        ensure!(tl.len() == s_q, DimensionMismatch, "topk_length has {} elems, expected s_q = {s_q}", tl.len());
         for (i, &v) in tl.iter().enumerate() {
-            ensure!(
-                v >= 0 && (v as usize) <= topk,
-                OutOfRange,
-                "topk_length[{i}] = {v} outside [0, {topk}]"
-            );
+            ensure!(v >= 0 && (v as usize) <= topk, OutOfRange, "topk_length[{i}] = {v} outside [0, {topk}]");
         }
     }
     let n_out = q.len();
@@ -174,11 +106,7 @@ pub fn flash_mla_sparse_prefill(
             for hi in 0..h {
                 let qrow = &q[(i * h + hi) * d_qk..(i * h + hi + 1) * d_qk];
                 let s = dot(qrow, krow) * sm_scale;
-                ensure!(
-                    s.is_finite(),
-                    Numerical,
-                    "non-finite attention score (query {i}, head {hi}, slot {t})"
-                );
+                ensure!(s.is_finite(), Numerical, "non-finite attention score (query {i}, head {hi}, slot {t})");
                 scores[hi * topk + t] = s;
             }
         }
@@ -229,20 +157,12 @@ pub fn flash_mla_sparse_prefill(
     Ok((out, max_logits, lse))
 }
 
-/// Dense causal prefill over the full KV — used by decoder layers without
-/// DSA. Query `i` attends every key with `key_pos <= i + q_offset`
-/// (`q_offset` = number of KV tokens already processed before this q
-/// block). Keys are processed in 64-token blocks with a running
-/// `(m, l, o)` online-softmax state merged per block (the same split-K
-/// structure as [`crate::flash_mla_decode`]).
+/// Dense causal prefill over the full KV — used by decoder layers without DSA. Query `i` attends every key with `key_pos <= i + q_offset` (`q_offset` = number of KV tokens already processed before this q block). Keys are processed in 64-token blocks with a running `(m, l, o)` online-softmax state merged per block (the same split-K structure as [`crate::flash_mla_decode`]).
 ///
-/// Layouts: `q` `[s_q, h, d_qk]`, `kv` `[s_kv, d_qk]`, `out`
-/// `[s_q, h, d_qk]` (fully written; queries with no valid keys — only
-/// possible when `s_kv == 0` — produce zero rows).
+/// Layouts: `q` `[s_q, h, d_qk]`, `kv` `[s_kv, d_qk]`, `out` `[s_q, h, d_qk]` (fully written; queries with no valid keys — only possible when `s_kv == 0` — produce zero rows).
 ///
 /// # Errors
-/// [`Error::DimensionMismatch`] on shape mismatches, [`Error::Numerical`]
-/// for non-finite inputs or scores.
+/// [`Error::DimensionMismatch`] on shape mismatches, [`Error::Numerical`] for non-finite inputs or scores.
 pub fn flash_mla_dense_prefill(
     q: &[f32],
     kv: &[f32],
@@ -255,13 +175,7 @@ pub fn flash_mla_dense_prefill(
     out: &mut [f32],
 ) -> Result<()> {
     validate_prefill_shapes(q, kv, s_q, h, d_qk, s_kv, sm_scale, None)?;
-    ensure!(
-        out.len() == q.len(),
-        DimensionMismatch,
-        "out has {} elems, expected {}",
-        out.len(),
-        q.len()
-    );
+    ensure!(out.len() == q.len(), DimensionMismatch, "out has {} elems, expected {}", out.len(), q.len());
     out.fill(0.0);
     let mut m = vec![f32::NEG_INFINITY; s_q * h];
     let mut l = vec![0.0f32; s_q * h];
@@ -286,11 +200,7 @@ pub fn flash_mla_dense_prefill(
                 for hi in 0..h {
                     let qrow = &q[(i * h + hi) * d_qk..(i * h + hi + 1) * d_qk];
                     let s = dot(qrow, krow) * sm_scale;
-                    ensure!(
-                        s.is_finite(),
-                        Numerical,
-                        "non-finite attention score (query {i}, head {hi}, key {k})"
-                    );
+                    ensure!(s.is_finite(), Numerical, "non-finite attention score (query {i}, head {hi}, key {k})");
                     if s > mc[hi] {
                         let res = (mc[hi] - s).exp();
                         deepinfer_core::math::scale(&mut oc[hi * d_qk..(hi + 1) * d_qk], res);
@@ -354,10 +264,8 @@ mod tests {
         }
         let sm = 1.0 / (d as f32).sqrt();
         let (out, max_l, lse) =
-            flash_mla_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, None)
-                .unwrap();
-        let (nout, nmax, nlse) =
-            naive_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, None);
+            flash_mla_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, None).unwrap();
+        let (nout, nmax, nlse) = naive_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, None);
         assert_close_slice(&out, &nout, 1e-4, "sparse out");
         assert_close_slice(&max_l, &nmax, 1e-4, "sparse max_logits");
         assert_close_slice(&lse, &nlse, 1e-4, "sparse lse");
@@ -369,38 +277,12 @@ mod tests {
         let (s_q, h, d, s_kv, topk) = (3usize, 2, 16, 10, 6);
         let q = random_vec(&mut rng, s_q * h * d, 1.0);
         let kv = random_vec(&mut rng, s_kv * d, 1.0);
-        let indices: Vec<i32> = (0..s_q * topk)
-            .map(|_| rng.uniform_usize(0, s_kv) as i32)
-            .collect();
+        let indices: Vec<i32> = (0..s_q * topk).map(|_| rng.uniform_usize(0, s_kv) as i32).collect();
         let tl = [4i32, 0, 6];
         let sm = 0.3f32;
-        let (out, max_l, lse) = flash_mla_sparse_prefill(
-            &q,
-            &kv,
-            &indices,
-            s_q,
-            h,
-            d,
-            s_kv,
-            topk,
-            sm,
-            None,
-            Some(&tl),
-        )
-        .unwrap();
-        let (nout, nmax, nlse) = naive_sparse_prefill(
-            &q,
-            &kv,
-            &indices,
-            s_q,
-            h,
-            d,
-            s_kv,
-            topk,
-            sm,
-            None,
-            Some(&tl),
-        );
+        let (out, max_l, lse) =
+            flash_mla_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, Some(&tl)).unwrap();
+        let (nout, nmax, nlse) = naive_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, None, Some(&tl));
         assert_close_slice(&out, &nout, 1e-4, "topk_length out");
         assert_close_slice(&max_l, &nmax, 1e-4, "topk_length max");
         assert_close_slice(&lse, &nlse, 1e-4, "topk_length lse");
@@ -418,33 +300,19 @@ mod tests {
         let q = random_vec(&mut Philox::new(1, 1), s_q * h * d, 1.0);
         let kv = random_vec(&mut Philox::new(1, 2), s_kv * d, 1.0);
         // All invalid.
-        let (out, max_l, lse) = flash_mla_sparse_prefill(
-            &q,
-            &kv,
-            &[-1, -1, 99, -1],
-            s_q,
-            h,
-            d,
-            s_kv,
-            2,
-            1.0,
-            None,
-            None,
-        )
-        .unwrap();
+        let (out, max_l, lse) =
+            flash_mla_sparse_prefill(&q, &kv, &[-1, -1, 99, -1], s_q, h, d, s_kv, 2, 1.0, None, None).unwrap();
         assert!(out.iter().all(|&v| v == 0.0));
         assert!(max_l.iter().all(|&v| v == f32::NEG_INFINITY));
         assert!(lse.iter().all(|&v| v == f32::INFINITY));
         // topk = 0: every query selects nothing -> full-size edge values.
-        let (out, max_l, lse) =
-            flash_mla_sparse_prefill(&q, &kv, &[], s_q, h, d, s_kv, 0, 1.0, None, None).unwrap();
+        let (out, max_l, lse) = flash_mla_sparse_prefill(&q, &kv, &[], s_q, h, d, s_kv, 0, 1.0, None, None).unwrap();
         assert_eq!(out.len(), s_q * h * d);
         assert!(out.iter().all(|&v| v == 0.0));
         assert!(max_l.iter().all(|&v| v == f32::NEG_INFINITY));
         assert!(lse.iter().all(|&v| v == f32::INFINITY));
         // s_kv = 0: every index invalid.
-        let (out, max_l, lse) =
-            flash_mla_sparse_prefill(&q, &[], &[0, 0], s_q, h, d, 0, 1, 1.0, None, None).unwrap();
+        let (out, max_l, lse) = flash_mla_sparse_prefill(&q, &[], &[0, 0], s_q, h, d, 0, 1, 1.0, None, None).unwrap();
         assert!(out.iter().all(|&v| v == 0.0));
         assert!(max_l.iter().all(|&v| v == f32::NEG_INFINITY));
         assert!(lse.iter().all(|&v| v == f32::INFINITY));
@@ -459,8 +327,7 @@ mod tests {
         let q = vec![1.0f32, 0.0];
         let kv = vec![1.0f32, 0.0, 0.0, 1.0];
         let (out, max_l, lse) =
-            flash_mla_sparse_prefill(&q, &kv, &[0, 1], 1, 1, 2, 2, 2, 1.0, Some(&[0.5]), None)
-                .unwrap();
+            flash_mla_sparse_prefill(&q, &kv, &[0, 1], 1, 1, 2, 2, 2, 1.0, Some(&[0.5]), None).unwrap();
         let e1 = (-1.0f32).exp();
         let sum = 1.0 + e1;
         let lse_expect = 1.0f32 + sum.ln();
@@ -470,8 +337,7 @@ mod tests {
         assert_close(out[0], (1.0 / sum) * factor, 1e-6, "out[0]");
         assert_close(out[1], (e1 / sum) * factor, 1e-6, "out[1]");
         // Sink does not change max_logits / lse.
-        let (_, max2, lse2) =
-            flash_mla_sparse_prefill(&q, &kv, &[0, 1], 1, 1, 2, 2, 2, 1.0, None, None).unwrap();
+        let (_, max2, lse2) = flash_mla_sparse_prefill(&q, &kv, &[0, 1], 1, 1, 2, 2, 2, 1.0, None, None).unwrap();
         assert_eq!(max_l, max2);
         assert_eq!(lse, lse2);
     }
@@ -491,53 +357,12 @@ mod tests {
         assert!(r(&indices, None, Some(&[0.1])).is_err()); // sink len
         assert!(r(&indices, None, Some(&[f32::NAN, 0.0, 0.0])).is_err()); // sink NaN
                                                                           // Bad q / kv / sm_scale.
-        assert!(flash_mla_sparse_prefill(
-            &q[..q.len() - 1],
-            &kv,
-            &indices,
-            2,
-            3,
-            4,
-            5,
-            3,
-            1.0,
-            None,
-            None
-        )
-        .is_err());
-        assert!(flash_mla_sparse_prefill(
-            &q,
-            &kv[..kv.len() - 1],
-            &indices,
-            2,
-            3,
-            4,
-            5,
-            3,
-            1.0,
-            None,
-            None
-        )
-        .is_err());
-        assert!(flash_mla_sparse_prefill(
-            &q,
-            &kv,
-            &indices,
-            2,
-            3,
-            4,
-            5,
-            3,
-            f32::INFINITY,
-            None,
-            None
-        )
-        .is_err());
+        assert!(flash_mla_sparse_prefill(&q[..q.len() - 1], &kv, &indices, 2, 3, 4, 5, 3, 1.0, None, None).is_err());
+        assert!(flash_mla_sparse_prefill(&q, &kv[..kv.len() - 1], &indices, 2, 3, 4, 5, 3, 1.0, None, None).is_err());
+        assert!(flash_mla_sparse_prefill(&q, &kv, &indices, 2, 3, 4, 5, 3, f32::INFINITY, None, None).is_err());
         let mut nq = q.clone();
         nq[0] = f32::NAN;
-        assert!(
-            flash_mla_sparse_prefill(&nq, &kv, &indices, 2, 3, 4, 5, 3, 1.0, None, None).is_err()
-        );
+        assert!(flash_mla_sparse_prefill(&nq, &kv, &indices, 2, 3, 4, 5, 3, 1.0, None, None).is_err());
     }
 
     #[test]
@@ -547,29 +372,10 @@ mod tests {
         let q = random_vec(&mut rng, s_q * h * d, 1.0);
         let kv = random_vec(&mut rng, s_kv * d, 1.0);
         let indices: Vec<i32> = (0..s_q * topk)
-            .map(|_| {
-                if rng.next_f32() < 0.2 {
-                    -1
-                } else {
-                    rng.uniform_usize(0, s_kv) as i32
-                }
-            })
+            .map(|_| if rng.next_f32() < 0.2 { -1 } else { rng.uniform_usize(0, s_kv) as i32 })
             .collect();
         let run = || {
-            flash_mla_sparse_prefill(
-                &q,
-                &kv,
-                &indices,
-                s_q,
-                h,
-                d,
-                s_kv,
-                topk,
-                0.2,
-                Some(&[0.3, -0.2]),
-                None,
-            )
-            .unwrap()
+            flash_mla_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, 0.2, Some(&[0.3, -0.2]), None).unwrap()
         };
         let a = run();
         let b = run();
@@ -593,12 +399,7 @@ mod tests {
             let mut out = vec![0.0f32; q.len()];
             flash_mla_dense_prefill(&q, &kv, s_q, h, d, s_kv, q_offset, sm, &mut out).unwrap();
             let nout = naive_dense_prefill(&q, &kv, s_q, h, d, s_kv, q_offset, sm);
-            assert_close_slice(
-                &out,
-                &nout,
-                1e-4,
-                "dense (s_q {s_q}, s_kv {s_kv}, off {q_offset})",
-            );
+            assert_close_slice(&out, &nout, 1e-4, "dense (s_q {s_q}, s_kv {s_kv}, off {q_offset})");
         }
     }
 
@@ -618,9 +419,7 @@ mod tests {
         // Shape validation.
         let mut out3 = vec![0.0f32; out2.len() - 1];
         assert!(flash_mla_dense_prefill(&q, &kv, 2, 2, 4, 3, 0, 1.0, &mut out3).is_err());
-        assert!(
-            flash_mla_dense_prefill(&q[..q.len() - 1], &kv, 2, 2, 4, 3, 0, 1.0, &mut out2).is_err()
-        );
+        assert!(flash_mla_dense_prefill(&q[..q.len() - 1], &kv, 2, 2, 4, 3, 0, 1.0, &mut out2).is_err());
         assert!(flash_mla_dense_prefill(&q, &kv, 2, 2, 4, 3, 0, f32::NAN, &mut out2).is_err());
         // s_q = 0: vacuous.
         assert!(flash_mla_dense_prefill(&[], &kv, 0, 2, 4, 3, 0, 1.0, &mut []).is_ok());
@@ -644,46 +443,16 @@ mod tests {
                 })
                 .collect();
             let tl: Option<Vec<i32>> = if topk > 0 && rng.next_f32() < 0.5 {
-                Some(
-                    (0..s_q)
-                        .map(|_| rng.uniform_usize(0, topk + 1) as i32)
-                        .collect(),
-                )
+                Some((0..s_q).map(|_| rng.uniform_usize(0, topk + 1) as i32).collect())
             } else {
                 None
             };
             let sm = 1.0 / (d as f32).sqrt();
-            let sink: Option<Vec<f32>> = if rng.next_f32() < 0.5 {
-                Some(random_vec(rng, h, 0.5))
-            } else {
-                None
-            };
-            let (out, max_l, lse) = flash_mla_sparse_prefill(
-                &q,
-                &kv,
-                &indices,
-                s_q,
-                h,
-                d,
-                s_kv,
-                topk,
-                sm,
-                sink.as_deref(),
-                tl.as_deref(),
-            )?;
-            let (nout, nmax, nlse) = naive_sparse_prefill(
-                &q,
-                &kv,
-                &indices,
-                s_q,
-                h,
-                d,
-                s_kv,
-                topk,
-                sm,
-                sink.as_deref(),
-                tl.as_deref(),
-            );
+            let sink: Option<Vec<f32>> = if rng.next_f32() < 0.5 { Some(random_vec(rng, h, 0.5)) } else { None };
+            let (out, max_l, lse) =
+                flash_mla_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, sink.as_deref(), tl.as_deref())?;
+            let (nout, nmax, nlse) =
+                naive_sparse_prefill(&q, &kv, &indices, s_q, h, d, s_kv, topk, sm, sink.as_deref(), tl.as_deref());
             assert_close_slice(&out, &nout, 1e-4, "prop sparse out");
             assert_close_slice(&max_l, &nmax, 1e-4, "prop sparse max");
             assert_close_slice(&lse, &nlse, 1e-4, "prop sparse lse");

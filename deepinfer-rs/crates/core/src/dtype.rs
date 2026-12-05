@@ -1,9 +1,6 @@
 //! Tensor element data types.
 //!
-//! The quantized formats (`E4M3`, `E5M2`, `E8M0`, `E2M1`) follow the OCP FP8
-//! and MX micro-scaling specifications, matching the formats used by
-//! DeepSeek's DeepGEMM / FlashMLA kernels — including the DeepSeek-V4.1
-//! FP8 (528 B/token) and FP4 (288 B/token) KV-cache layouts.
+//! The quantized formats (`E4M3`, `E5M2`, `E8M0`, `E2M1`) follow the OCP FP8 and MX micro-scaling specifications, matching the formats used by DeepSeek's DeepGEMM / FlashMLA kernels — including the DeepSeek-V4.1 FP8 (528 B/token) and FP4 (288 B/token) KV-cache layouts.
 
 /// Element data types supported across the DeepInfer-rs stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,37 +39,19 @@ pub enum DType {
 impl DType {
     /// Number of bytes per element when stored inside a [`crate::Tensor`].
     ///
-    /// `E2M1` is a 4-bit format; inside tensors it is stored unpacked (one
-    /// byte per element). Packed representations (two values per byte, as
-    /// used by the FlashMLA V4.1 FP4 KV cache) are handled explicitly by the
-    /// `deepinfer-fp8` crate.
+    /// `E2M1` is a 4-bit format; inside tensors it is stored unpacked (one byte per element). Packed representations (two values per byte, as used by the FlashMLA V4.1 FP4 KV cache) are handled explicitly by the `deepinfer-fp8` crate.
     pub const fn size_in_bytes(self) -> usize {
         match self {
             DType::F32 | DType::I32 => 4,
             DType::I64 => 8,
             DType::F16 | DType::BF16 | DType::I16 | DType::U16 => 2,
-            DType::E4M3
-            | DType::E5M2
-            | DType::E8M0
-            | DType::E2M1
-            | DType::I8
-            | DType::U8
-            | DType::Bool => 1,
+            DType::E4M3 | DType::E5M2 | DType::E8M0 | DType::E2M1 | DType::I8 | DType::U8 | DType::Bool => 1,
         }
     }
 
     /// `true` for floating / floating-quantized formats.
     pub const fn is_float(self) -> bool {
-        matches!(
-            self,
-            DType::F32
-                | DType::F16
-                | DType::BF16
-                | DType::E4M3
-                | DType::E5M2
-                | DType::E8M0
-                | DType::E2M1
-        )
+        matches!(self, DType::F32 | DType::F16 | DType::BF16 | DType::E4M3 | DType::E5M2 | DType::E8M0 | DType::E2M1)
     }
 
     /// Canonical short name (used in logs and errors).

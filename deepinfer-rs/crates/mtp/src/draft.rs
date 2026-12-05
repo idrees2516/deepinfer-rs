@@ -1,12 +1,8 @@
-//! Draft tokens, the [`DraftModel`] trait, and the concrete NEXTN draft
-//! network used by DSpark.
+//! Draft tokens, the [`DraftModel`] trait, and the concrete NEXTN draft network used by DSpark.
 //!
 //! The V3-paper MTP module at depth 1 (V4.1 NEXTN) proposes the token
 //! *after* the last accepted position from the main model's hidden state
-//! and the embedding of the accepted token (V3 technical report §2.3).
-//! Drafting is greedy: the proposed token is the argmax of the MTP head
-//! (ties → lowest id) and its confidence is the softmax probability of
-//! that token — the signal DSpark's confidence scheduler thresholds on.
+//! and the embedding of the accepted token (V3 technical report §2.3). Drafting is greedy: the proposed token is the argmax of the MTP head (ties → lowest id) and its confidence is the softmax probability of that token — the signal DSpark's confidence scheduler thresholds on.
 
 use deepinfer_core::math::{argmax, softmax_inplace};
 use deepinfer_core::prop::random_matrix;
@@ -21,8 +17,7 @@ use crate::weights::{clamped_dims, MtpWeights};
 pub struct DraftToken {
     /// Proposed token id (argmax of the MTP head, ties → lowest id).
     pub token: u32,
-    /// Softmax probability of `token` under the draft logits — DSpark's
-    /// confidence signal (in `(0, 1]`).
+    /// Softmax probability of `token` under the draft logits — DSpark's confidence signal (in `(0, 1]`).
     pub confidence: f32,
     /// Full draft logits for the position (`[vocab]`).
     pub logits: Vec<f32>,
@@ -30,43 +25,19 @@ pub struct DraftToken {
 
 /// A depth-1 MTP (NEXTN) draft model.
 pub trait DraftModel {
-    /// One draft step: propose the token following `(last_token, hidden)`,
-    /// where `hidden` is the main model's hidden state at `last_token`.
+    /// One draft step: propose the token following `(last_token, hidden)`, where `hidden` is the main model's hidden state at `last_token`.
     fn draft_step(&mut self, last_token: u32, hidden: &[f32]) -> Result<DraftToken>;
 
-    /// Parallel multi-token drafting (A4, P-EAGLE-class,
-    /// arXiv:2602.01469): propose `k` tokens after
-    /// `(anchor_token, anchor_hidden)` — the drafter-side bottleneck the
-    /// sequential chain hits when k drafter passes per round dominate.
+    /// Parallel multi-token drafting (A4, P-EAGLE-class, arXiv:2602.01469): propose `k` tokens after `(anchor_token, anchor_hidden)` — the drafter-side bottleneck the sequential chain hits when k drafter passes per round dominate.
     ///
-    /// The **default implementation preserves the sequential chain
-    /// semantics exactly**: `k` chained [`DraftModel::draft_step`] calls
-    /// from the anchor (each conditioning on the anchor hidden state and
-    /// the previous proposal — the offline DSpark drafting contract), so
-    /// every existing drafter and trait-object consumer stays
-    /// bit-compatible. Parallel heads ([`crate::ParallelDraftHead`])
-    /// override it with a one-pass shared-state proposal.
+    /// The **default implementation preserves the sequential chain semantics exactly**: `k` chained [`DraftModel::draft_step`] calls from the anchor (each conditioning on the anchor hidden state and the previous proposal — the offline DSpark drafting contract), so every existing drafter and trait-object consumer stays bit-compatible. Parallel heads ([`crate::ParallelDraftHead`]) override it with a one-pass shared-state proposal.
     ///
-    /// The honest invariant: a parallel proposal is *less conditioned*
-    /// per position, so per-token acceptance typically drops; the win is
-    /// fewer sequential drafter passes. Greedy parity holds **per draft
-    /// source** — spec(ON) == spec(OFF) for the same drafter — and is
-    /// never compared cross-drafter.
+    /// The honest invariant: a parallel proposal is *less conditioned* per position, so per-token acceptance typically drops; the win is fewer sequential drafter passes. Greedy parity holds **per draft source** — spec(ON) == spec(OFF) for the same drafter — and is never compared cross-drafter.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when `k < 1`; the implementation's
-    /// draft-step errors otherwise.
-    fn draft_parallel(
-        &mut self,
-        anchor_token: u32,
-        anchor_hidden: &[f32],
-        k: usize,
-    ) -> Result<Vec<DraftToken>> {
-        ensure!(
-            k >= 1,
-            InvalidArgument,
-            "draft_parallel: k must be >= 1 (got {k})"
-        );
+    /// [`Error::InvalidArgument`] when `k < 1`; the implementation's draft-step errors otherwise.
+    fn draft_parallel(&mut self, anchor_token: u32, anchor_hidden: &[f32], k: usize) -> Result<Vec<DraftToken>> {
+        ensure!(k >= 1, InvalidArgument, "draft_parallel: k must be >= 1 (got {k})");
         let mut out = Vec::with_capacity(k);
         let mut last = anchor_token;
         for _ in 0..k {
@@ -81,8 +52,7 @@ pub trait DraftModel {
     fn config(&self) -> &MtpConfig;
 }
 
-/// Concrete NEXTN draft network: [`MtpWeights`] plus the shared token
-/// embedding table.
+/// Concrete NEXTN draft network: [`MtpWeights`] plus the shared token embedding table.
 pub struct NextNetDraft {
     config: MtpConfig,
     /// MTP module weights (`eh_proj`, shared block, depth norm, head).
@@ -92,18 +62,11 @@ pub struct NextNetDraft {
 }
 
 impl NextNetDraft {
-    /// Random initialization for tests/reference runs. Dimensions are
-    /// clamped exactly like [`MtpWeights::from_config`] and the stored
-    /// [`MtpConfig`] (see [`DraftModel::config`]) reflects the clamped —
-    /// i.e. actual — dimensions.
+    /// Random initialization for tests/reference runs. Dimensions are clamped exactly like [`MtpWeights::from_config`] and the stored [`MtpConfig`] (see [`DraftModel::config`]) reflects the clamped — i.e. actual — dimensions.
     pub fn from_config(cfg: &MtpConfig, rng: &mut Philox) -> NextNetDraft {
         let (hidden, vocab) = clamped_dims(cfg);
         NextNetDraft {
-            config: MtpConfig {
-                hidden,
-                vocab,
-                draft_len: cfg.draft_len.clamp(1, MAX_DRAFT_LEN),
-            },
+            config: MtpConfig { hidden, vocab, draft_len: cfg.draft_len.clamp(1, MAX_DRAFT_LEN) },
             weights: MtpWeights::from_config(cfg, rng),
             embedding: random_matrix(rng, vocab, hidden, 0.02),
         }
@@ -126,9 +89,10 @@ impl DraftModel for NextNetDraft {
             "draft_step: token {last_token} is outside the draft vocabulary ({})",
             cfg.vocab
         );
-        let product = cfg.vocab.checked_mul(cfg.hidden).ok_or_else(|| {
-            Error::DimensionMismatch("draft_step: vocab*hidden overflows usize".into())
-        })?;
+        let product = cfg
+            .vocab
+            .checked_mul(cfg.hidden)
+            .ok_or_else(|| Error::DimensionMismatch("draft_step: vocab*hidden overflows usize".into()))?;
         ensure!(
             self.embedding.len() == product,
             DimensionMismatch,
@@ -139,20 +103,12 @@ impl DraftModel for NextNetDraft {
         let start = last_token as usize * cfg.hidden;
         let emb = &self.embedding[start..start + cfg.hidden];
         let logits = self.weights.forward_logits(hidden, emb)?;
-        ensure!(
-            logits.iter().all(|v| v.is_finite()),
-            Numerical,
-            "draft_step: MTP head produced non-finite logits"
-        );
-        let idx = argmax(&logits)
-            .ok_or_else(|| Error::Internal("draft_step: MTP head produced empty logits".into()))?;
+        ensure!(logits.iter().all(|v| v.is_finite()), Numerical, "draft_step: MTP head produced non-finite logits");
+        let idx =
+            argmax(&logits).ok_or_else(|| Error::Internal("draft_step: MTP head produced empty logits".into()))?;
         let mut probs = logits.clone();
         softmax_inplace(&mut probs);
-        Ok(DraftToken {
-            token: idx as u32,
-            confidence: probs[idx],
-            logits,
-        })
+        Ok(DraftToken { token: idx as u32, confidence: probs[idx], logits })
     }
 
     fn config(&self) -> &MtpConfig {
@@ -165,11 +121,7 @@ mod tests {
     use super::*;
 
     fn tiny_cfg() -> MtpConfig {
-        MtpConfig {
-            hidden: 8,
-            vocab: 12,
-            draft_len: 4,
-        }
+        MtpConfig { hidden: 8, vocab: 12, draft_len: 4 }
     }
 
     #[test]
@@ -220,11 +172,7 @@ mod tests {
 
     #[test]
     fn from_config_clamps_and_stores_actual_dims() {
-        let cfg = MtpConfig {
-            hidden: 0,
-            vocab: 5,
-            draft_len: 0,
-        };
+        let cfg = MtpConfig { hidden: 0, vocab: 5, draft_len: 0 };
         let mut d = NextNetDraft::from_config(&cfg, &mut Philox::new(4, 4));
         assert_eq!(d.config().hidden, 1);
         assert_eq!(d.config().vocab, 5);
@@ -265,34 +213,18 @@ mod tests {
         prop("mtp-draft-invariants", 0xD2A7, 120, |i, rng| {
             let hidden = 4 + (i as usize % 5);
             let vocab = 4 + (i as usize % 7);
-            let cfg = MtpConfig {
-                hidden,
-                vocab,
-                draft_len: 3,
-            };
+            let cfg = MtpConfig { hidden, vocab, draft_len: 3 };
             let mut draft = NextNetDraft::from_config(&cfg, rng);
             let h: Vec<f32> = (0..hidden).map(|_| rng.normal_f32()).collect();
             let tok = rng.next_u32() % vocab as u32;
 
             let d1 = draft.draft_step(tok, &h)?;
             let d2 = draft.draft_step(tok, &h)?;
-            ensure!(
-                d1.token == d2.token && d1.confidence == d2.confidence,
-                Internal,
-                "draft_step not deterministic"
-            );
-            ensure!(
-                d1.logits == d2.logits,
-                Internal,
-                "draft logits not deterministic"
-            );
+            ensure!(d1.token == d2.token && d1.confidence == d2.confidence, Internal, "draft_step not deterministic");
+            ensure!(d1.logits == d2.logits, Internal, "draft logits not deterministic");
             ensure!(d1.logits.len() == vocab, Internal, "logits length");
             ensure!((d1.token as usize) < vocab, Internal, "token outside vocab");
-            ensure!(
-                d1.logits.iter().all(|v| v.is_finite()),
-                Internal,
-                "non-finite logits"
-            );
+            ensure!(d1.logits.iter().all(|v| v.is_finite()), Internal, "non-finite logits");
             ensure!(
                 d1.confidence.is_finite() && d1.confidence > 0.0 && d1.confidence <= 1.0 + 1e-5,
                 Internal,
@@ -303,11 +235,7 @@ mod tests {
             ensure!(d1.token as usize == am, Internal, "token != argmax");
             let mut p = d1.logits.clone();
             softmax_inplace(&mut p);
-            ensure!(
-                (p[am] - d1.confidence).abs() <= 1e-6,
-                Internal,
-                "confidence != softmax mass"
-            );
+            ensure!((p[am] - d1.confidence).abs() <= 1e-6, Internal, "confidence != softmax mass");
             Ok(())
         });
     }

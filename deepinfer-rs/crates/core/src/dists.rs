@@ -1,5 +1,4 @@
-//! Distribution-level guardrail metrics for language-model evaluation:
-//! the SOL double-sliced distance and the representation-space MMD.
+//! Distribution-level guardrail metrics for language-model evaluation: the SOL double-sliced distance and the representation-space MMD.
 //!
 //! * **SOL** (Kumbong... Kornhardt et al., *SOL: Measuring Gaps between
 //!   Text Distributions by Double Sliced Wasserstein Metrics*,
@@ -29,14 +28,7 @@
 //!   sequence (the paper's estimator) — with a Gaussian RBF kernel and
 //!   the median cross-pair squared-distance bandwidth heuristic.
 //!
-//! Estimator conventions (the paper PDFs/HTML were unavailable at
-//! access time; the construction follows the fetched abstracts of both
-//! papers, and every free choice below is a documented hyperparameter
-//! of this implementation, not a claim about the papers): the quantile
-//! grid levels `(j + 0.5)/grid`, the squared-exponential GP kernel with
-//! `gp_lengthscale`, the uniform `1/grid` discretization of the `L²`
-//! inner products, unnormalized GP functionals, and the biased MMD
-//! estimator. Determinism: fixed iteration order, `f64` accumulation.
+//! Estimator conventions (the paper PDFs/HTML were unavailable at access time; the construction follows the fetched abstracts of both papers, and every free choice below is a documented hyperparameter of this implementation, not a claim about the papers): the quantile grid levels `(j + 0.5)/grid`, the squared-exponential GP kernel with `gp_lengthscale`, the uniform `1/grid` discretization of the `L²` inner products, unnormalized GP functionals, and the biased MMD estimator. Determinism: fixed iteration order, `f64` accumulation.
 
 use crate::rng::Philox;
 use crate::{ensure, Result};
@@ -61,11 +53,9 @@ pub const MMD_MAX_DIM: usize = 4096;
 pub struct SolParams {
     /// Monte-Carlo directions `θ` on the unit sphere (level-1 slices).
     pub directions: usize,
-    /// Monte-Carlo GP functionals `g` (level-2 slices, shared across
-    /// directions — the estimator's `g` is independent of `θ`).
+    /// Monte-Carlo GP functionals `g` (level-2 slices, shared across directions — the estimator's `g` is independent of `θ`).
     pub gp_samples: usize,
-    /// The common quantile grid size (each sequence embeds to this many
-    /// values per direction).
+    /// The common quantile grid size (each sequence embeds to this many values per direction).
     pub grid: usize,
     /// Squared-exponential GP lengthscale on `[0, 1]`.
     pub gp_lengthscale: f64,
@@ -73,12 +63,7 @@ pub struct SolParams {
 
 impl Default for SolParams {
     fn default() -> Self {
-        SolParams {
-            directions: 16,
-            gp_samples: 16,
-            grid: 64,
-            gp_lengthscale: 0.25,
-        }
+        SolParams { directions: 16, gp_samples: 16, grid: 64, gp_lengthscale: 0.25 }
     }
 }
 
@@ -86,8 +71,7 @@ impl SolParams {
     /// Validates the parameter ranges.
     ///
     /// # Errors
-    /// [`crate::Error::OutOfRange`] / [`crate::Error::InvalidArgument`]
-    /// on bad ranges.
+    /// [`crate::Error::OutOfRange`] / [`crate::Error::InvalidArgument`] on bad ranges.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.directions >= 1 && self.directions <= SOL_MAX_SAMPLES,
@@ -116,10 +100,7 @@ impl SolParams {
     }
 }
 
-/// The empirical quantile function of one sequence's projected hidden
-/// states, resampled on the common grid: `out[j]` is the interpolated
-/// value at quantile level `(j + 0.5)/grid`. `projections` must already
-/// be sorted ascending (one value per token).
+/// The empirical quantile function of one sequence's projected hidden states, resampled on the common grid: `out[j]` is the interpolated value at quantile level `(j + 0.5)/grid`. `projections` must already be sorted ascending (one value per token).
 pub fn quantile_grid(projections_sorted: &[f32], grid: usize, out: &mut Vec<f64>) {
     let n = projections_sorted.len();
     out.clear();
@@ -142,10 +123,7 @@ pub fn quantile_grid(projections_sorted: &[f32], grid: usize, out: &mut Vec<f64>
     }
 }
 
-/// Samples `count` GP functionals discretized on the grid: a
-/// squared-exponential kernel `K(t, t') = exp(-(t-t')²/(2ℓ²))` on the
-/// `grid` quantile levels, Cholesky-factorized, driven by Philox
-/// standard normals (deterministic order).
+/// Samples `count` GP functionals discretized on the grid: a squared-exponential kernel `K(t, t') = exp(-(t-t')²/(2ℓ²))` on the `grid` quantile levels, Cholesky-factorized, driven by Philox standard normals (deterministic order).
 fn sample_gp_functionals(params: &SolParams, rng: &mut Philox, out: &mut Vec<Vec<f64>>) {
     let k = params.grid;
     let ell2 = 2.0 * params.gp_lengthscale * params.gp_lengthscale;
@@ -196,19 +174,14 @@ fn sample_gp_functionals(params: &SolParams, rng: &mut Philox, out: &mut Vec<Vec
     }
 }
 
-/// Samples `count` unit directions in `dim` dimensions from Philox
-/// standard normals (rejection-free normalization).
+/// Samples `count` unit directions in `dim` dimensions from Philox standard normals (rejection-free normalization).
 fn sample_directions(dim: usize, count: usize, rng: &mut Philox, out: &mut Vec<Vec<f64>>) {
     out.clear();
     out.reserve(count);
     for _ in 0..count {
         let mut z = vec![0.0f32; dim];
         rng.fill_normal(&mut z);
-        let norm: f64 = z
-            .iter()
-            .map(|&v| (v as f64) * (v as f64))
-            .sum::<f64>()
-            .sqrt();
+        let norm: f64 = z.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
         let theta: Vec<f64> = if norm > 0.0 {
             z.iter().map(|&v| v as f64 / norm).collect()
         } else {
@@ -220,19 +193,12 @@ fn sample_directions(dim: usize, count: usize, rng: &mut Philox, out: &mut Vec<V
     }
 }
 
-/// The SOL core over fixed slices — public for goldens: computes the
-/// double-sliced estimate with the given directions `thetas` (each a
-/// unit vector of the hidden dimension) and GP functionals `gs` (each a
-/// grid-sized vector). The per-side per-direction means over sequences
-/// are taken inside the functional inner product (an exact algebraic
-/// commutation that collapses the estimator to two centroid vectors
-/// per direction — the optimization this module is shaped around).
+/// The SOL core over fixed slices — public for goldens: computes the double-sliced estimate with the given directions `thetas` (each a unit vector of the hidden dimension) and GP functionals `gs` (each a grid-sized vector). The per-side per-direction means over sequences are taken inside the functional inner product (an exact algebraic commutation that collapses the estimator to two centroid vectors per direction — the optimization this module is shaped around).
 ///
 /// Each sequence is a slice of token hidden states (`[tokens][dim]`).
 ///
 /// # Errors
-/// [`crate::Error::DimensionMismatch`] / [`crate::Error::OutOfRange`]
-/// on bad shapes.
+/// [`crate::Error::DimensionMismatch`] / [`crate::Error::OutOfRange`] on bad shapes.
 pub fn sol_distance_with_functionals(
     a: &[&[Vec<f32>]],
     b: &[&[Vec<f32>]],
@@ -248,11 +214,7 @@ pub fn sol_distance_with_functionals(
         InvalidArgument,
         "SOL: at least one direction and one GP functional are required"
     );
-    let dim = a
-        .first()
-        .and_then(|s| s.first())
-        .map(|t| t.len())
-        .unwrap_or(0);
+    let dim = a.first().and_then(|s| s.first()).map(|t| t.len()).unwrap_or(0);
     for (side, seqs) in [("a", a), ("b", b)] {
         for s in seqs {
             for t in s.iter() {
@@ -368,26 +330,15 @@ fn validate_sequences(seqs: &[&[Vec<f32>]]) -> Result<()> {
     Ok(())
 }
 
-/// The seeded SOL estimator: samples `params.directions` unit directions
-/// and `params.gp_samples` GP functionals from `rng` (deterministic)
-/// and evaluates [`sol_distance_with_functionals`].
+/// The seeded SOL estimator: samples `params.directions` unit directions and `params.gp_samples` GP functionals from `rng` (deterministic) and evaluates [`sol_distance_with_functionals`].
 ///
 /// # Errors
 /// As [`sol_distance_with_functionals`].
-pub fn sol_distance(
-    a: &[&[Vec<f32>]],
-    b: &[&[Vec<f32>]],
-    params: &SolParams,
-    rng: &mut Philox,
-) -> Result<f64> {
+pub fn sol_distance(a: &[&[Vec<f32>]], b: &[&[Vec<f32>]], params: &SolParams, rng: &mut Philox) -> Result<f64> {
     params.validate()?;
     validate_sequences(a)?;
     validate_sequences(b)?;
-    let dim = a
-        .first()
-        .and_then(|s| s.first())
-        .map(|t| t.len())
-        .unwrap_or(0);
+    let dim = a.first().and_then(|s| s.first()).map(|t| t.len()).unwrap_or(0);
     let mut thetas = Vec::new();
     sample_directions(dim, params.directions, rng, &mut thetas);
     let mut gs = Vec::new();
@@ -395,20 +346,12 @@ pub fn sol_distance(
     sol_distance_with_functionals(a, b, params, &thetas, &gs)
 }
 
-/// The representation-space MMD (Drobyshevskiy et al., arXiv:2610.06648)
-/// between two token-feature samples in a frozen feature space: the
-/// biased maximum mean discrepancy estimator with a Gaussian RBF kernel
-/// `k(x, y) = exp(-||x-y||² / b)` and the median squared-distance
-/// bandwidth `b` over the cross pairs (deterministic: fixed order,
-/// `f64` accumulation). Identical samples give exactly `0`.
+/// The representation-space MMD (Drobyshevskiy et al., arXiv:2610.06648) between two token-feature samples in a frozen feature space: the biased maximum mean discrepancy estimator with a Gaussian RBF kernel `k(x, y) = exp(-||x-y||² / b)` and the median squared-distance bandwidth `b` over the cross pairs (deterministic: fixed order, `f64` accumulation). Identical samples give exactly `0`.
 ///
-/// Each side is a flat sample of contextual features
-/// (`[observations][dim]`, the paper's multiple observations per
-/// sequence pooled).
+/// Each side is a flat sample of contextual features (`[observations][dim]`, the paper's multiple observations per sequence pooled).
 ///
 /// # Errors
-/// [`crate::Error::OutOfRange`] / [`crate::Error::DimensionMismatch`]
-/// on bad shapes; [`crate::Error::Numerical`] on non-finite features.
+/// [`crate::Error::OutOfRange`] / [`crate::Error::DimensionMismatch`] on bad shapes; [`crate::Error::Numerical`] on non-finite features.
 pub fn mmd_rbf(a: &[&[f32]], b: &[&[f32]]) -> Result<f64> {
     ensure!(
         !a.is_empty() && a.len() <= MMD_MAX_FEATURES,
@@ -423,11 +366,7 @@ pub fn mmd_rbf(a: &[&[f32]], b: &[&[f32]]) -> Result<f64> {
         b.len()
     );
     let dim = a[0].len();
-    ensure!(
-        (1..=MMD_MAX_DIM).contains(&dim),
-        OutOfRange,
-        "MMD: feature dim must be in [1, {MMD_MAX_DIM}] (got {dim})"
-    );
+    ensure!((1..=MMD_MAX_DIM).contains(&dim), OutOfRange, "MMD: feature dim must be in [1, {MMD_MAX_DIM}] (got {dim})");
     for (side, s) in [("a", a), ("b", b)] {
         for (i, t) in s.iter().enumerate() {
             ensure!(
@@ -501,20 +440,10 @@ pub fn mmd_rbf(a: &[&[f32]], b: &[&[f32]]) -> Result<f64> {
 mod tests {
     use super::*;
 
-    /// Hand-computed golden, all slices fixed:
-    /// `dim = 1`, `θ = [1]`, grid `k = 2`, `g = [1, 1]`;
-    /// A = one sequence, tokens {0, 1}; B = one sequence, tokens {2, 3}.
-    /// Quantiles of A at levels 0.25/0.75: [0.25, 0.75]; B: [2.25, 2.75].
-    /// Centroids equal those. `⟨g, c⟩/k`: A -> 0.5, B -> 2.5.
-    /// SOL = |0.5 - 2.5| = 2.0.
+    /// Hand-computed golden, all slices fixed: `dim = 1`, `θ = [1]`, grid `k = 2`, `g = [1, 1]`; A = one sequence, tokens {0, 1}; B = one sequence, tokens {2, 3}. Quantiles of A at levels 0.25/0.75: [0.25, 0.75]; B: [2.25, 2.75]. Centroids equal those. `⟨g, c⟩/k`: A -> 0.5, B -> 2.5. SOL = |0.5 - 2.5| = 2.0.
     #[test]
     fn sol_hand_computed_shift() {
-        let params = SolParams {
-            directions: 1,
-            gp_samples: 1,
-            grid: 2,
-            gp_lengthscale: 0.25,
-        };
+        let params = SolParams { directions: 1, gp_samples: 1, grid: 2, gp_lengthscale: 0.25 };
         let a: Vec<Vec<f32>> = vec![vec![0.0], vec![1.0]];
         let b: Vec<Vec<f32>> = vec![vec![2.0], vec![3.0]];
         let thetas = vec![vec![1.0f64]];
@@ -523,18 +452,10 @@ mod tests {
         assert!((d - 2.0).abs() < 1e-12, "got {d}");
     }
 
-    /// A mean-zero functional is blind to a pure constant shift (the
-    /// quantile functions both translate by the same amount, and the
-    /// odd functional integrates the shift to zero) — a structural
-    /// property of the estimator, pinned exactly.
+    /// A mean-zero functional is blind to a pure constant shift (the quantile functions both translate by the same amount, and the odd functional integrates the shift to zero) — a structural property of the estimator, pinned exactly.
     #[test]
     fn sol_mean_zero_functional_ignores_constant_shift() {
-        let params = SolParams {
-            directions: 1,
-            gp_samples: 1,
-            grid: 2,
-            gp_lengthscale: 0.25,
-        };
+        let params = SolParams { directions: 1, gp_samples: 1, grid: 2, gp_lengthscale: 0.25 };
         let a: Vec<Vec<f32>> = vec![vec![0.0], vec![1.0]];
         let b: Vec<Vec<f32>> = vec![vec![10.0], vec![11.0]];
         let thetas = vec![vec![1.0f64]];
@@ -545,12 +466,7 @@ mod tests {
 
     #[test]
     fn sol_identical_samples_are_zero_and_symmetric() {
-        let params = SolParams {
-            directions: 4,
-            gp_samples: 4,
-            grid: 8,
-            gp_lengthscale: 0.3,
-        };
+        let params = SolParams { directions: 4, gp_samples: 4, grid: 8, gp_lengthscale: 0.3 };
         let mut rng = Philox::new(0x501, 1);
         let mk = |seed: u64, n: usize, len: usize, dim: usize| -> Vec<Vec<Vec<f32>>> {
             let mut r = Philox::new(seed, 7);
@@ -586,15 +502,8 @@ mod tests {
 
     #[test]
     fn sol_monotone_in_shift() {
-        let params = SolParams {
-            directions: 8,
-            gp_samples: 4,
-            grid: 16,
-            gp_lengthscale: 0.25,
-        };
-        let base: Vec<Vec<f32>> = (0..4)
-            .map(|i| vec![i as f32 * 0.25, (i % 2) as f32 - 0.5, 0.1 * i as f32])
-            .collect();
+        let params = SolParams { directions: 8, gp_samples: 4, grid: 16, gp_lengthscale: 0.25 };
+        let base: Vec<Vec<f32>> = (0..4).map(|i| vec![i as f32 * 0.25, (i % 2) as f32 - 0.5, 0.1 * i as f32]).collect();
         let mut shifted = base.clone();
         for t in shifted.iter_mut() {
             t[0] += 5.0;
@@ -610,10 +519,7 @@ mod tests {
         let d_small = sol_distance(&rb, &rs, &params, &mut rng).unwrap();
         let mut rng2 = Philox::new(0x531, 1);
         let d_big = sol_distance(&rb, &rm, &params, &mut rng2).unwrap();
-        assert!(
-            d_big > d_small,
-            "SOL must grow with the shift (small {d_small}, big {d_big})"
-        );
+        assert!(d_big > d_small, "SOL must grow with the shift (small {d_small}, big {d_big})");
     }
 
     #[test]
@@ -634,12 +540,7 @@ mod tests {
         assert!(sol_distance_with_functionals(&[], &[&a], &params, &thetas, &gs).is_err());
     }
 
-    /// Hand-computed MMD: `a = {[0], [1]}`, `b = {[3], [4]}` in dim 1.
-    /// Cross squared distances: (0,3)=9, (0,4)=16, (1,3)=4, (1,4)=9 ->
-    /// sorted [4, 9, 9, 16], median (even count, mean of middles) = 9.
-    /// Kernels: aa/bb pairs: 0, 1, 1, 0; cross: e^{-1}, e^{-16/9},
-    /// e^{-4/9}, e^{-1}. aa = (2 + 2e^{-1/9})/4, bb = aa, ab =
-    /// (2e^{-1} + e^{-16/9} + e^{-4/9})/4.
+    /// Hand-computed MMD: `a = {[0], [1]}`, `b = {[3], [4]}` in dim 1. Cross squared distances: (0,3)=9, (0,4)=16, (1,3)=4, (1,4)=9 -> sorted [4, 9, 9, 16], median (even count, mean of middles) = 9. Kernels: aa/bb pairs: 0, 1, 1, 0; cross: e^{-1}, e^{-16/9}, e^{-4/9}, e^{-1}. aa = (2 + 2e^{-1/9})/4, bb = aa, ab = (2e^{-1} + e^{-16/9} + e^{-4/9})/4.
     #[test]
     fn mmd_hand_computed() {
         let a: Vec<Vec<f32>> = vec![vec![0.0], vec![1.0]];
@@ -709,23 +610,8 @@ mod tests {
     #[test]
     fn params_validation() {
         assert!(SolParams::default().validate().is_ok());
-        assert!(SolParams {
-            directions: 0,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-        assert!(SolParams {
-            grid: SOL_MAX_GRID + 1,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
-        assert!(SolParams {
-            gp_lengthscale: 0.0,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
+        assert!(SolParams { directions: 0, ..Default::default() }.validate().is_err());
+        assert!(SolParams { grid: SOL_MAX_GRID + 1, ..Default::default() }.validate().is_err());
+        assert!(SolParams { gp_lengthscale: 0.0, ..Default::default() }.validate().is_err());
     }
 }

@@ -5,8 +5,7 @@ use deepinfer_gpu::{Buffer, KernelArgs, Stream};
 
 use crate::Kernels;
 
-/// Kernel entry points defined in `kernels/elementwise.cu` (used by the
-/// source-name sanity test).
+/// Kernel entry points defined in `kernels/elementwise.cu` (used by the source-name sanity test).
 #[cfg(test)]
 pub(crate) const KERNEL_NAMES: &[&str] = &[
     "di_gemv_nt_kernel",
@@ -58,8 +57,7 @@ impl CacheFormat {
 }
 
 impl Kernels {
-    /// Host-side warp size of the active backend (needed for warp-grouped
-    /// launch geometry).
+    /// Host-side warp size of the active backend (needed for warp-grouped launch geometry).
     pub fn warp_size(&self) -> u32 {
         match self.device().backend() {
             deepinfer_gpu::Backend::Cuda => 32,
@@ -78,30 +76,18 @@ impl Kernels {
         eps: f32,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            rows > 0 && cols > 0,
-            InvalidArgument,
-            "rmsnorm needs rows/cols > 0"
-        );
+        ensure!(rows > 0 && cols > 0, InvalidArgument, "rmsnorm needs rows/cols > 0");
         self.launch1d(
             "di_rmsnorm_kernel",
             rows,
             256,
             0,
-            KernelArgs::new()
-                .ptr(x)
-                .ptr(gain)
-                .ptr(out)
-                .i32(rows as i32)
-                .i32(cols as i32)
-                .f32(eps),
+            KernelArgs::new().ptr(x).ptr(gain).ptr(out).i32(rows as i32).i32(cols as i32).f32(eps),
             stream,
         )
     }
 
-    /// Interleaved RoPE (or its conjugate) over `half` pairs starting at
-    /// `offset` in each row of `x` (`rows` rows of `row_len`).
-    /// `cs` is the host-built cos/sin table `[max_pos][half][2]`.
+    /// Interleaved RoPE (or its conjugate) over `half` pairs starting at `offset` in each row of `x` (`rows` rows of `row_len`). `cs` is the host-built cos/sin table `[max_pos][half][2]`.
     pub fn rope(
         &self,
         cs: &Buffer,
@@ -134,14 +120,7 @@ impl Kernels {
     }
 
     /// `out = silu(g) * u`.
-    pub fn silu_mul(
-        &self,
-        g: &Buffer,
-        u: &Buffer,
-        out: &Buffer,
-        n: usize,
-        stream: &Stream,
-    ) -> Result<()> {
+    pub fn silu_mul(&self, g: &Buffer, u: &Buffer, out: &Buffer, n: usize, stream: &Stream) -> Result<()> {
         self.launch1d(
             "di_silu_mul_kernel",
             n.max(1),
@@ -152,22 +131,9 @@ impl Kernels {
         )
     }
 
-    /// GEMV `y[r] = sum_c w[r * cols + c] * x[c]` — one warp per output
-    /// row, deterministic tree reduction. The DSpark draft projections.
-    pub fn gemv_nt(
-        &self,
-        w: &Buffer,
-        x: &Buffer,
-        y: &Buffer,
-        rows: usize,
-        cols: usize,
-        stream: &Stream,
-    ) -> Result<()> {
-        ensure!(
-            rows > 0 && cols > 0,
-            InvalidArgument,
-            "gemv needs rows/cols > 0"
-        );
+    /// GEMV `y[r] = sum_c w[r * cols + c] * x[c]` — one warp per output row, deterministic tree reduction. The DSpark draft projections.
+    pub fn gemv_nt(&self, w: &Buffer, x: &Buffer, y: &Buffer, rows: usize, cols: usize, stream: &Stream) -> Result<()> {
+        ensure!(rows > 0 && cols > 0, InvalidArgument, "gemv needs rows/cols > 0");
         // One warp per output row: the grid covers rows / warps-per-CTA
         // (8 on NVIDIA's 32-lane warps, 4 on AMD's 64-lane wavefronts).
         let warp = match self.device().backend() {
@@ -183,26 +149,14 @@ impl Kernels {
                 block: (256, 1, 1),
                 shared: 0,
             },
-            &KernelArgs::new()
-                .ptr(w)
-                .ptr(x)
-                .ptr(y)
-                .i32(rows as i32)
-                .i32(cols as i32),
+            &KernelArgs::new().ptr(w).ptr(x).ptr(y).i32(rows as i32).i32(cols as i32),
             stream,
         )
     }
 
     /// `y += x`.
     pub fn add(&self, x: &Buffer, y: &Buffer, n: usize, stream: &Stream) -> Result<()> {
-        self.launch1d(
-            "di_add_kernel",
-            n.max(1),
-            256,
-            0,
-            KernelArgs::new().ptr(x).ptr(y).i32(n as i32),
-            stream,
-        )
+        self.launch1d("di_add_kernel", n.max(1), 256, 0, KernelArgs::new().ptr(x).ptr(y).i32(n as i32), stream)
     }
 
     /// Elementwise f32 -> bf16 (RNE) cast.
@@ -229,9 +183,7 @@ impl Kernels {
         )
     }
 
-    /// Per-token-group E4M3 + UE8M0 quantization (DeepGEMM activation
-    /// recipe). `x`: `[rows, cols]` f32; `q`: `[rows, cols]` u8;
-    /// `sf`: `[rows, cols/group]` u8. Requires `cols % group == 0`.
+    /// Per-token-group E4M3 + UE8M0 quantization (DeepGEMM activation recipe). `x`: `[rows, cols]` f32; `q`: `[rows, cols]` u8; `sf`: `[rows, cols/group]` u8. Requires `cols % group == 0`.
     pub fn quant_per_token_group(
         &self,
         x: &Buffer,
@@ -242,43 +194,23 @@ impl Kernels {
         group: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            cols % group == 0,
-            InvalidArgument,
-            "cols must be a multiple of group"
-        );
+        ensure!(cols % group == 0, InvalidArgument, "cols must be a multiple of group");
         let warps_per_block = 256 / self.warp_size() as usize;
         let total_warps = rows * (cols / group);
         let grid = total_warps.div_ceil(warps_per_block);
         let f = self.f("di_quant_per_token_group_kernel")?;
         f.launch(
             self.device(),
-            deepinfer_gpu::Launch {
-                grid: (grid.max(1) as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
-            &KernelArgs::new()
-                .ptr(x)
-                .ptr(q)
-                .ptr(sf)
-                .i32(rows as i32)
-                .i32(cols as i32)
-                .i32(group as i32),
+            deepinfer_gpu::Launch { grid: (grid.max(1) as u32, 1, 1), block: (256, 1, 1), shared: 0 },
+            &KernelArgs::new().ptr(x).ptr(q).ptr(sf).i32(rows as i32).i32(cols as i32).i32(group as i32),
             stream,
         )
     }
 
-    /// NVFP4 activation quantization (the tcgen05 `mxf4nvf4` A side):
-    /// `x [rows, cols]` f32 -> `q [rows, cols/2]` packed e2m1 nibbles
-    /// (even-low, matching `quantize_weight_nvfp4`) + `sf [rows,
-    /// cols/16]` E4M3 scales — the exact layouts
-    /// [`Kernels::gemm_nvfp4_nt_sm100`] consumes. Requires
-    /// `cols % 16 == 0`.
+    /// NVFP4 activation quantization (the tcgen05 `mxf4nvf4` A side): `x [rows, cols]` f32 -> `q [rows, cols/2]` packed e2m1 nibbles (even-low, matching `quantize_weight_nvfp4`) + `sf [rows, cols/16]` E4M3 scales — the exact layouts [`Kernels::gemm_nvfp4_nt_sm100`] consumes. Requires `cols % 16 == 0`.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] when `cols` is not a
-    /// multiple of 16 or `rows == 0`.
+    /// [`deepinfer_core::Error::InvalidArgument`] when `cols` is not a multiple of 16 or `rows == 0`.
     pub fn quant_nvfp4_act(
         &self,
         x: &Buffer,
@@ -288,60 +220,27 @@ impl Kernels {
         cols: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            cols % 16 == 0,
-            InvalidArgument,
-            "nvfp4 activation quantization needs cols % 16 == 0 (got {cols})"
-        );
-        ensure!(
-            rows > 0,
-            InvalidArgument,
-            "nvfp4 quantization needs rows > 0"
-        );
+        ensure!(cols % 16 == 0, InvalidArgument, "nvfp4 activation quantization needs cols % 16 == 0 (got {cols})");
+        ensure!(rows > 0, InvalidArgument, "nvfp4 quantization needs rows > 0");
         let warps_per_block = 256 / self.warp_size() as usize;
         let total_warps = rows * (cols / 16);
         let grid = total_warps.div_ceil(warps_per_block);
         let f = self.f("di_quant_nvfp4_act_kernel")?;
         f.launch(
             self.device(),
-            deepinfer_gpu::Launch {
-                grid: (grid.max(1) as u32, 1, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
-            &KernelArgs::new()
-                .ptr(x)
-                .ptr(q)
-                .ptr(sf)
-                .i32(rows as i32)
-                .i32(cols as i32),
+            deepinfer_gpu::Launch { grid: (grid.max(1) as u32, 1, 1), block: (256, 1, 1), shared: 0 },
+            &KernelArgs::new().ptr(x).ptr(q).ptr(sf).i32(rows as i32).i32(cols as i32),
             stream,
         )
     }
 
-    /// FlashMLA V4.1 FP8 KV-cache encode: `x` `[tokens, 512]` f32 ->
-    /// `out` `[tokens, 528]` u8.
-    pub fn kv_encode_fp8(
-        &self,
-        x: &Buffer,
-        out: &Buffer,
-        tokens: usize,
-        dims: usize,
-        stream: &Stream,
-    ) -> Result<()> {
+    /// FlashMLA V4.1 FP8 KV-cache encode: `x` `[tokens, 512]` f32 -> `out` `[tokens, 528]` u8.
+    pub fn kv_encode_fp8(&self, x: &Buffer, out: &Buffer, tokens: usize, dims: usize, stream: &Stream) -> Result<()> {
         self.kv_encode(x, out, tokens, dims, "di_kv_encode_fp8_kernel", stream)
     }
 
-    /// FlashMLA V4.1 FP4 KV-cache encode: `x` `[tokens, 512]` f32 ->
-    /// `out` `[tokens, 288]` u8.
-    pub fn kv_encode_fp4(
-        &self,
-        x: &Buffer,
-        out: &Buffer,
-        tokens: usize,
-        dims: usize,
-        stream: &Stream,
-    ) -> Result<()> {
+    /// FlashMLA V4.1 FP4 KV-cache encode: `x` `[tokens, 512]` f32 -> `out` `[tokens, 288]` u8.
+    pub fn kv_encode_fp4(&self, x: &Buffer, out: &Buffer, tokens: usize, dims: usize, stream: &Stream) -> Result<()> {
         self.kv_encode(x, out, tokens, dims, "di_kv_encode_fp4_kernel", stream)
     }
 
@@ -354,36 +253,22 @@ impl Kernels {
         kernel: &'static str,
         stream: &Stream,
     ) -> Result<()> {
-        let group = if kernel.ends_with("fp8_kernel") {
-            32
-        } else {
-            16
-        };
+        let group = if kernel.ends_with("fp8_kernel") { 32 } else { 16 };
         let warps_per_block = 64 / self.warp_size() as usize;
         let total_warps = tokens * (dims / group);
         let grid = total_warps.div_ceil(warps_per_block);
         let f = self.f(kernel)?;
         f.launch(
             self.device(),
-            deepinfer_gpu::Launch {
-                grid: (grid.max(1) as u32, 1, 1),
-                block: (64, 1, 1),
-                shared: 0,
-            },
-            &KernelArgs::new()
-                .ptr(x)
-                .ptr(out)
-                .i32(tokens as i32)
-                .i32(dims as i32),
+            deepinfer_gpu::Launch { grid: (grid.max(1) as u32, 1, 1), block: (64, 1, 1), shared: 0 },
+            &KernelArgs::new().ptr(x).ptr(out).i32(tokens as i32).i32(dims as i32),
             stream,
         )
     }
 }
 
 impl Kernels {
-    /// In-place latent-prefix RMSNorm of `kv` (`[rows, hd]` rows; the first
-    /// `latent` dims of each row are normed with `gain`, the rope tail is
-    /// left raw) — the MLA KV latent norm.
+    /// In-place latent-prefix RMSNorm of `kv` (`[rows, hd]` rows; the first `latent` dims of each row are normed with `gain`, the rope tail is left raw) — the MLA KV latent norm.
     pub fn rmsnorm_latent(
         &self,
         kv: &Buffer,
@@ -404,19 +289,12 @@ impl Kernels {
             rows,
             256,
             0,
-            KernelArgs::new()
-                .ptr(kv)
-                .ptr(gain)
-                .i32(rows as i32)
-                .i32(hd as i32)
-                .i32(latent as i32)
-                .f32(eps),
+            KernelArgs::new().ptr(kv).ptr(gain).i32(rows as i32).i32(hd as i32).i32(latent as i32).f32(eps),
             stream,
         )
     }
 
-    /// Batched row append `dst[row0 + i] = src[i]` for `i in [0, rows)`
-    /// (row stride `floats`).
+    /// Batched row append `dst[row0 + i] = src[i]` for `i in [0, rows)` (row stride `floats`).
     pub fn append_rows(
         &self,
         src: &Buffer,
@@ -426,22 +304,13 @@ impl Kernels {
         floats: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            rows > 0 && floats > 0,
-            InvalidArgument,
-            "append_rows needs rows/floats > 0"
-        );
+        ensure!(rows > 0 && floats > 0, InvalidArgument, "append_rows needs rows/floats > 0");
         self.launch1d(
             "di_append_rows_kernel",
             rows * floats,
             256,
             0,
-            KernelArgs::new()
-                .ptr(src)
-                .ptr(dst)
-                .i32(row0 as i32)
-                .i32(rows as i32)
-                .i32(floats as i32),
+            KernelArgs::new().ptr(src).ptr(dst).i32(row0 as i32).i32(rows as i32).i32(floats as i32),
             stream,
         )
     }
@@ -457,29 +326,18 @@ impl Kernels {
         hd: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            rows > 0 && nh > 0 && hd > 0,
-            InvalidArgument,
-            "append_norm_rows needs positive dims"
-        );
+        ensure!(rows > 0 && nh > 0 && hd > 0, InvalidArgument, "append_norm_rows needs positive dims");
         self.launch1d(
             "di_append_norm_rows_kernel",
             rows * nh,
             256,
             0,
-            KernelArgs::new()
-                .ptr(src)
-                .ptr(dst)
-                .i32(row0 as i32)
-                .i32(rows as i32)
-                .i32(nh as i32)
-                .i32(hd as i32),
+            KernelArgs::new().ptr(src).ptr(dst).i32(row0 as i32).i32(rows as i32).i32(nh as i32).i32(hd as i32),
             stream,
         )
     }
 
-    /// Strided column-block copy
-    /// `dst[i][dst_col0 + c] = src[i][src_col0 + c]` (strides in floats).
+    /// Strided column-block copy `dst[i][dst_col0 + c] = src[i][src_col0 + c]` (strides in floats).
     #[allow(clippy::too_many_arguments)]
     pub fn copy_cols(
         &self,
@@ -493,11 +351,7 @@ impl Kernels {
         cols: usize,
         stream: &Stream,
     ) -> Result<()> {
-        ensure!(
-            rows > 0 && cols > 0,
-            InvalidArgument,
-            "copy_cols needs rows/cols > 0"
-        );
+        ensure!(rows > 0 && cols > 0, InvalidArgument, "copy_cols needs rows/cols > 0");
         self.launch1d(
             "di_copy_cols_kernel",
             rows * cols,
@@ -518,10 +372,7 @@ impl Kernels {
 }
 
 impl Kernels {
-    /// Indexed row gather `dst[i] = src[idx[i]]` for `i in [0, rows)`
-    /// (whole rows of `row_bytes`; host-built index lists uploaded by the
-    /// caller). Used for the embedding table gather and the EP send-buffer
-    /// packing.
+    /// Indexed row gather `dst[i] = src[idx[i]]` for `i in [0, rows)` (whole rows of `row_bytes`; host-built index lists uploaded by the caller). Used for the embedding table gather and the EP send-buffer packing.
     pub fn gather_indexed(
         &self,
         src: &Buffer,
@@ -537,12 +388,7 @@ impl Kernels {
             rows * row_bytes,
             256,
             0,
-            KernelArgs::new()
-                .ptr(src)
-                .ptr(dst)
-                .ptr(idx)
-                .i32(row_bytes as i32)
-                .u64(rows as u64),
+            KernelArgs::new().ptr(src).ptr(dst).ptr(idx).i32(row_bytes as i32).u64(rows as u64),
             stream,
         )
     }

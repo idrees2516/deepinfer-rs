@@ -1,17 +1,8 @@
-//! Tokenization: a trait plus a deterministic byte-fallback tokenizer (with
-//! optional special tokens) and a GPT-2-style byte-level BPE loader for
-//! `tokenizer.json`.
+//! Tokenization: a trait plus a deterministic byte-fallback tokenizer (with optional special tokens) and a GPT-2-style byte-level BPE loader for `tokenizer.json`.
 //!
-//! DeepInfer's reference runtime uses the HF tokenizer of the model card;
-//! this CPU port provides equivalent coverage with zero external
-//! dependencies. The BPE implementation covers the standard
-//! `tokenizer.json` "model" section (vocab + merges) with the GPT-2
-//! pre-tokenization pattern approximated by a hand-rolled scanner.
+//! DeepInfer's reference runtime uses the HF tokenizer of the model card; this CPU port provides equivalent coverage with zero external dependencies. The BPE implementation covers the standard `tokenizer.json` "model" section (vocab + merges) with the GPT-2 pre-tokenization pattern approximated by a hand-rolled scanner.
 //!
-//! The [`ByteTokenizer`] is the **universal fallback**: it tokenizes any
-//! input, round-trips exactly, and — with [`ByteTokenizer::chat_specials`]
-//! — carries the DeepSeek conversation control pieces as single tokens so
-//! the chat template stays compact even without a `tokenizer.json`.
+//! The [`ByteTokenizer`] is the **universal fallback**: it tokenizes any input, round-trips exactly, and — with [`ByteTokenizer::chat_specials`] — carries the DeepSeek conversation control pieces as single tokens so the chat template stays compact even without a `tokenizer.json`.
 use crate::ensure;
 
 use crate::error::{Error, Result};
@@ -26,11 +17,7 @@ pub trait Tokenizer: Send + Sync {
     fn encode(&self, text: &str) -> Result<Vec<u32>>;
     /// Decodes token ids back to text (lossy where the ids demand it).
     fn decode(&self, ids: &[u32]) -> Result<String>;
-    /// The exact UTF-8 bytes of the single token `id` — unlike
-    /// [`Tokenizer::decode`], never lossy and never a replacement
-    /// character. Used to build the vocabulary byte table that
-    /// structured-output masking consumes: a byte-level token holding
-    /// `0xFF` must mask as the byte `0xFF`, not as U+FFFD.
+    /// The exact UTF-8 bytes of the single token `id` — unlike [`Tokenizer::decode`], never lossy and never a replacement character. Used to build the vocabulary byte table that structured-output masking consumes: a byte-level token holding `0xFF` must mask as the byte `0xFF`, not as U+FFFD.
     ///
     /// # Errors
     /// [`Error::OutOfRange`] when `id` is outside the vocabulary.
@@ -46,8 +33,7 @@ pub trait Tokenizer: Send + Sync {
     }
 }
 
-/// One special (control) piece of a [`ByteTokenizer`]: a literal string
-/// with a dedicated id at or above 256.
+/// One special (control) piece of a [`ByteTokenizer`]: a literal string with a dedicated id at or above 256.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpecialPiece {
     /// The piece as a string (must be non-empty UTF-8).
@@ -58,21 +44,12 @@ struct SpecialPiece {
     id: u32,
 }
 
-/// Byte-fallback tokenizer: 256 tokens, one per byte, plus optional
-/// special control pieces with dedicated ids at or above 256. Infallible
-/// and perfectly round-tripping — used as the default for tests, for
-/// `--tiny` self-checks, and as the serving fallback when a checkpoint
-/// ships no (or an unreadable) `tokenizer.json`.
+/// Byte-fallback tokenizer: 256 tokens, one per byte, plus optional special control pieces with dedicated ids at or above 256. Infallible and perfectly round-tripping — used as the default for tests, for `--tiny` self-checks, and as the serving fallback when a checkpoint ships no (or an unreadable) `tokenizer.json`.
 ///
-/// With [`ByteTokenizer::chat_specials`] the DeepSeek conversation
-/// pieces (`<｜begin▁of▁sentence｜>`, `<｜end▁of▁sentence｜>`,
-/// `<｜User｜>`, `<｜Assistant｜>`) become single tokens (ids 256-259),
-/// so the chat template costs four tokens instead of ~64 bytes — the
-/// single-process serving default.
+/// With [`ByteTokenizer::chat_specials`] the DeepSeek conversation pieces (`<｜begin▁of▁sentence｜>`, `<｜end▁of▁sentence｜>`, `<｜User｜>`, `<｜Assistant｜>`) become single tokens (ids 256-259), so the chat template costs four tokens instead of ~64 bytes — the single-process serving default.
 #[derive(Debug, Clone)]
 pub struct ByteTokenizer {
-    /// Special pieces sorted by descending byte length (greedy
-    /// longest-match on encode).
+    /// Special pieces sorted by descending byte length (greedy longest-match on encode).
     specials: Vec<SpecialPiece>,
     /// Special lookup by id (decode).
     by_id: HashMap<u32, String>,
@@ -81,55 +58,27 @@ pub struct ByteTokenizer {
 }
 
 impl ByteTokenizer {
-    /// Creates a plain byte tokenizer (no special pieces); `eos` must
-    /// be < 256.
+    /// Creates a plain byte tokenizer (no special pieces); `eos` must be < 256.
     pub fn new(eos: u32) -> Result<ByteTokenizer> {
-        ensure!(
-            eos < 256,
-            InvalidArgument,
-            "byte tokenizer eos must be < 256, got {eos}"
-        );
-        Ok(ByteTokenizer {
-            specials: Vec::new(),
-            by_id: HashMap::new(),
-            eos,
-            bos: None,
-        })
+        ensure!(eos < 256, InvalidArgument, "byte tokenizer eos must be < 256, got {eos}");
+        Ok(ByteTokenizer { specials: Vec::new(), by_id: HashMap::new(), eos, bos: None })
     }
 
-    /// Creates a byte tokenizer with the given special pieces. Every
-    /// id must be `>= 256` and unique; pieces must be non-empty; `eos`
-    /// must either be a special id or `< 256`.
+    /// Creates a byte tokenizer with the given special pieces. Every id must be `>= 256` and unique; pieces must be non-empty; `eos` must either be a special id or `< 256`.
     pub fn with_specials(specials: &[(&str, u32)], eos: u32) -> Result<ByteTokenizer> {
         let mut pieces: Vec<SpecialPiece> = Vec::with_capacity(specials.len());
         let mut by_id = HashMap::with_capacity(specials.len());
         for (piece, id) in specials {
-            ensure!(
-                !piece.is_empty(),
-                InvalidArgument,
-                "special piece must be non-empty"
-            );
-            ensure!(
-                *id >= 256,
-                InvalidArgument,
-                "special piece {piece:?} id {id} must be >= 256"
-            );
-            ensure!(
-                !by_id.contains_key(id),
-                InvalidArgument,
-                "duplicate special id {id}"
-            );
+            ensure!(!piece.is_empty(), InvalidArgument, "special piece must be non-empty");
+            ensure!(*id >= 256, InvalidArgument, "special piece {piece:?} id {id} must be >= 256");
+            ensure!(!by_id.contains_key(id), InvalidArgument, "duplicate special id {id}");
             ensure!(
                 !pieces.iter().any(|p| p.bytes == piece.as_bytes()),
                 InvalidArgument,
                 "duplicate special piece {piece:?}"
             );
             by_id.insert(*id, (*piece).to_string());
-            pieces.push(SpecialPiece {
-                piece: (*piece).to_string(),
-                bytes: piece.as_bytes().to_vec(),
-                id: *id,
-            });
+            pieces.push(SpecialPiece { piece: (*piece).to_string(), bytes: piece.as_bytes().to_vec(), id: *id });
         }
         // Greedy longest match: longest pieces first.
         pieces.sort_by(|a, b| b.bytes.len().cmp(&a.bytes.len()).then(a.id.cmp(&b.id)));
@@ -142,24 +91,12 @@ impl ByteTokenizer {
         if !has_specials {
             // No specials: `by_id` is empty, so the check above reduced to
             // the plain-byte rule.
-            ensure!(
-                eos < 256,
-                InvalidArgument,
-                "byte tokenizer eos must be < 256, got {eos}"
-            );
+            ensure!(eos < 256, InvalidArgument, "byte tokenizer eos must be < 256, got {eos}");
         }
-        Ok(ByteTokenizer {
-            specials: pieces,
-            by_id,
-            eos,
-            bos: None,
-        })
+        Ok(ByteTokenizer { specials: pieces, by_id, eos, bos: None })
     }
 
-    /// The DeepSeek conversation layout as special pieces (the pieces
-    /// the server's chat template renders): BOS = 256, EOS = 257,
-    /// `<｜User｜>` = 258, `<｜Assistant｜>` = 259. The returned
-    /// tokenizer's `eos_token_id()` is 257 and `bos_token_id()` is 256.
+    /// The DeepSeek conversation layout as special pieces (the pieces the server's chat template renders): BOS = 256, EOS = 257, `<｜User｜>` = 258, `<｜Assistant｜>` = 259. The returned tokenizer's `eos_token_id()` is 257 and `bos_token_id()` is 256.
     pub fn chat_specials() -> Result<ByteTokenizer> {
         let t = ByteTokenizer::with_specials(
             &[
@@ -170,25 +107,17 @@ impl ByteTokenizer {
             ],
             257,
         )?;
-        Ok(ByteTokenizer {
-            bos: Some(256),
-            ..t
-        })
+        Ok(ByteTokenizer { bos: Some(256), ..t })
     }
 
     /// The declared special pieces `(piece, id)` in id order.
     pub fn special_pieces(&self) -> Vec<(&str, u32)> {
-        let mut v: Vec<(&str, u32)> = self
-            .specials
-            .iter()
-            .map(|p| (p.piece.as_str(), p.id))
-            .collect();
+        let mut v: Vec<(&str, u32)> = self.specials.iter().map(|p| (p.piece.as_str(), p.id)).collect();
         v.sort_by_key(|(_, id)| *id);
         v
     }
 
-    /// Looks up the special piece starting at byte offset `i` (greedy
-    /// longest match); returns its id and byte length.
+    /// Looks up the special piece starting at byte offset `i` (greedy longest match); returns its id and byte length.
     fn match_special_at(&self, bytes: &[u8], i: usize) -> Option<(u32, usize)> {
         for p in &self.specials {
             let n = p.bytes.len();
@@ -225,11 +154,7 @@ impl Tokenizer for ByteTokenizer {
             match self.by_id.get(&id) {
                 Some(piece) => bytes.extend_from_slice(piece.as_bytes()),
                 None => {
-                    ensure!(
-                        id < 256,
-                        OutOfRange,
-                        "byte tokenizer id {id} is not a byte or a special"
-                    );
+                    ensure!(id < 256, OutOfRange, "byte tokenizer id {id} is not a byte or a special");
                     bytes.push(id as u8);
                 }
             }
@@ -240,11 +165,7 @@ impl Tokenizer for ByteTokenizer {
         if let Some(piece) = self.by_id.get(&id) {
             return Ok(piece.as_bytes().to_vec());
         }
-        ensure!(
-            id < 256,
-            OutOfRange,
-            "byte tokenizer id {id} is not a byte or a special"
-        );
+        ensure!(id < 256, OutOfRange, "byte tokenizer id {id} is not a byte or a special");
         Ok(vec![id as u8])
     }
     fn eos_token_id(&self) -> u32 {
@@ -297,22 +218,13 @@ pub struct BpeTokenizer {
 impl BpeTokenizer {
     /// Builds from the `Json` value of a `tokenizer.json` file.
     pub fn from_tokenizer_json(json: &Json) -> Result<BpeTokenizer> {
-        let model = json
-            .get("model")
-            .ok_or_else(|| Error::Checkpoint("tokenizer.json missing 'model'".into()))?;
-        let vocab_obj = model
-            .get("vocab")
-            .ok_or_else(|| Error::Checkpoint("tokenizer.json missing 'model.vocab'".into()))?;
+        let model = json.get("model").ok_or_else(|| Error::Checkpoint("tokenizer.json missing 'model'".into()))?;
+        let vocab_obj =
+            model.get("vocab").ok_or_else(|| Error::Checkpoint("tokenizer.json missing 'model.vocab'".into()))?;
         let mut vocab = HashMap::new();
         for (token, id) in vocab_obj.entries() {
-            let id = id
-                .as_u64()
-                .ok_or_else(|| Error::Checkpoint(format!("bad vocab id for {token:?}")))?;
-            ensure!(
-                id <= u32::MAX as u64,
-                Checkpoint,
-                "vocab id {id} exceeds u32"
-            );
+            let id = id.as_u64().ok_or_else(|| Error::Checkpoint(format!("bad vocab id for {token:?}")))?;
+            ensure!(id <= u32::MAX as u64, Checkpoint, "vocab id {id} exceeds u32");
             vocab.insert(token.clone(), id as u32);
         }
         let max_id = vocab.values().copied().max().unwrap_or(0) as usize;
@@ -322,18 +234,12 @@ impl BpeTokenizer {
             id_to_token[id as usize] = token.clone();
             used[id as usize] = true;
         }
-        ensure!(
-            used.iter().all(|u| *u),
-            Checkpoint,
-            "tokenizer vocab has holes"
-        );
+        ensure!(used.iter().all(|u| *u), Checkpoint, "tokenizer vocab has holes");
 
         let mut merges = HashMap::new();
         if let Some(merges_arr) = model.get("merges").and_then(Json::as_arr) {
             for (rank, m) in merges_arr.iter().enumerate() {
-                let s = m
-                    .as_str()
-                    .ok_or_else(|| Error::Checkpoint("non-string merge entry".into()))?;
+                let s = m.as_str().ok_or_else(|| Error::Checkpoint("non-string merge entry".into()))?;
                 if let Some((a, b)) = s.split_once(' ') {
                     merges.insert((a.to_string(), b.to_string()), rank);
                 }
@@ -346,8 +252,7 @@ impl BpeTokenizer {
             .and_then(|arr| {
                 arr.iter()
                     .find(|t| {
-                        t.str_field("special") == Some("true")
-                            && t.str_field("content") == Some("<|end_of_text|>")
+                        t.str_field("special") == Some("true") && t.str_field("content") == Some("<|end_of_text|>")
                     })
                     .and_then(|t| t.u64_field("id"))
             })
@@ -359,47 +264,25 @@ impl BpeTokenizer {
             .and_then(|arr| {
                 arr.iter()
                     .find(|t| {
-                        t.str_field("special") == Some("true")
-                            && t.str_field("content") == Some("<|begin_of_text|>")
+                        t.str_field("special") == Some("true") && t.str_field("content") == Some("<|begin_of_text|>")
                     })
                     .and_then(|t| t.u64_field("id"))
             })
             .map(|v| v as u32);
 
-        Ok(BpeTokenizer {
-            vocab,
-            id_to_token,
-            merges,
-            u2b: unicode_to_bytes(),
-            b2u: bytes_to_unicode(),
-            eos,
-            bos,
-        })
+        Ok(BpeTokenizer { vocab, id_to_token, merges, u2b: unicode_to_bytes(), b2u: bytes_to_unicode(), eos, bos })
     }
 
-    /// GPT-2 pre-tokenization, approximated without a regex engine:
-    /// `'x` contractions, runs of letters, runs of digits, runs of other
-    /// non-space, trailing spaces handling — each chunk keeps its leading
-    /// space when preceded by whitespace.
+    /// GPT-2 pre-tokenization, approximated without a regex engine: `'x` contractions, runs of letters, runs of digits, runs of other non-space, trailing spaces handling — each chunk keeps its leading space when preceded by whitespace.
     fn pretokenize(text: &str) -> Vec<&str> {
         let bytes = text.as_bytes();
         let mut out = Vec::new();
         let mut i = 0;
         let is_apostrophe_contraction = |b: &[u8], j: usize| -> bool {
-            b.get(j) == Some(&b'\'')
-                && matches!(
-                    b.get(j + 1),
-                    Some(b's') | Some(b't') | Some(b'm') | Some(b'd')
-                )
-                || (b.get(j) == Some(&b'\'')
-                    && b.get(j + 1) == Some(&b'r')
-                    && b.get(j + 2) == Some(&b'e'))
-                || (b.get(j) == Some(&b'\'')
-                    && b.get(j + 1) == Some(&b'v')
-                    && b.get(j + 2) == Some(&b'e'))
-                || (b.get(j) == Some(&b'\'')
-                    && b.get(j + 1) == Some(&b'l')
-                    && b.get(j + 2) == Some(&b'l'))
+            b.get(j) == Some(&b'\'') && matches!(b.get(j + 1), Some(b's') | Some(b't') | Some(b'm') | Some(b'd'))
+                || (b.get(j) == Some(&b'\'') && b.get(j + 1) == Some(&b'r') && b.get(j + 2) == Some(&b'e'))
+                || (b.get(j) == Some(&b'\'') && b.get(j + 1) == Some(&b'v') && b.get(j + 2) == Some(&b'e'))
+                || (b.get(j) == Some(&b'\'') && b.get(j + 1) == Some(&b'l') && b.get(j + 2) == Some(&b'l'))
         };
         while i < bytes.len() {
             let start = i;
@@ -409,14 +292,7 @@ impl BpeTokenizer {
             }
             let c = *bytes.get(i).unwrap_or(&b' ');
             if is_apostrophe_contraction(bytes, i) {
-                i += if matches!(
-                    bytes.get(i + 1),
-                    Some(b's') | Some(b't') | Some(b'm') | Some(b'd')
-                ) {
-                    2
-                } else {
-                    3
-                };
+                i += if matches!(bytes.get(i + 1), Some(b's') | Some(b't') | Some(b'm') | Some(b'd')) { 2 } else { 3 };
             } else if c.is_ascii_alphabetic() {
                 while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                     i += 1;
@@ -480,10 +356,7 @@ impl BpeTokenizer {
     }
 
     fn decode_token(&self, token: &str) -> Vec<u8> {
-        token
-            .chars()
-            .filter_map(|c| self.u2b.get(&c).copied())
-            .collect()
+        token.chars().filter_map(|c| self.u2b.get(&c).copied()).collect()
     }
 }
 
@@ -495,11 +368,7 @@ impl Tokenizer for BpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
         for chunk in Self::pretokenize(text) {
-            let chars: Vec<String> = chunk
-                .as_bytes()
-                .iter()
-                .map(|&b| self.b2u[b as usize].to_string())
-                .collect();
+            let chars: Vec<String> = chunk.as_bytes().iter().map(|&b| self.b2u[b as usize].to_string()).collect();
             for piece in self.bpe_merge(&chars) {
                 match self.token_to_id(&piece) {
                     Some(id) => ids.push(id),
@@ -512,9 +381,7 @@ impl Tokenizer for BpeTokenizer {
                                 None => {
                                     let bytes = self.decode_token(&c.to_string());
                                     if bytes.is_empty() {
-                                        return Err(Error::InvalidArgument(format!(
-                                            "cannot tokenize character {c:?}"
-                                        )));
+                                        return Err(Error::InvalidArgument(format!("cannot tokenize character {c:?}")));
                                     }
                                     ids.push(bytes[0] as u32);
                                 }
@@ -593,10 +460,7 @@ mod tests {
         // Round trip is exact (including the multi-byte pieces).
         assert_eq!(t.decode(&ids).unwrap(), text);
         // Token bytes of a special are its exact UTF-8.
-        assert_eq!(
-            t.decode_token_bytes(257).unwrap(),
-            "<｜end▁of▁sentence｜>".as_bytes()
-        );
+        assert_eq!(t.decode_token_bytes(257).unwrap(), "<｜end▁of▁sentence｜>".as_bytes());
         assert!(t.decode(&[260]).is_err());
         assert!(t.decode_token_bytes(260).is_err());
     }

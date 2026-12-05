@@ -1,21 +1,12 @@
-//! Chat-layer pieces: OpenAI-style messages, the DeepSeek chat
-//! template, and the streaming UTF-8 delta decoder.
+//! Chat-layer pieces: OpenAI-style messages, the DeepSeek chat template, and the streaming UTF-8 delta decoder.
 //!
-//! The template follows the official DeepSeek-V3/V4 conversation
-//! format (the one shipped in `tokenizer_config.json` of the model
-//! cards, minus its Jinja scaffolding):
+//! The template follows the official DeepSeek-V3/V4 conversation format (the one shipped in `tokenizer_config.json` of the model cards, minus its Jinja scaffolding):
 //!
 //! ```text
-//! <｜begin▁of▁sentence｜>{system}
-//! <｜User｜>{user message}
-//! <｜Assistant｜>{assistant message}<｜end▁of▁sentence｜>
-//! <｜Assistant｜>          <- generation prompt
+//! <｜begin▁of▁sentence｜>{system} <｜User｜>{user message} <｜Assistant｜>{assistant message}<｜end▁of▁sentence｜> <｜Assistant｜>          <- generation prompt
 //! ```
 //!
-//! System messages concatenate directly after the BOS (joined by
-//! newlines when several appear, matching the reference template's
-//! `{%- set ns = ... %}` join), and the generation prompt appends
-//! `<｜Assistant｜>` so the model continues as the assistant.
+//! System messages concatenate directly after the BOS (joined by newlines when several appear, matching the reference template's `{%- set ns = ... %}` join), and the generation prompt appends `<｜Assistant｜>` so the model continues as the assistant.
 
 use deepinfer_core::{ensure, Result};
 
@@ -37,8 +28,7 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-/// A validated chat request body (streaming flag and sampling knobs are
-/// held by the caller; this is just the conversation).
+/// A validated chat request body (streaming flag and sampling knobs are held by the caller; this is just the conversation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
     /// The messages, in order.
@@ -51,11 +41,7 @@ impl Conversation {
     /// # Errors
     /// [`Error::InvalidArgument`] describing the first violation.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.messages.is_empty(),
-            InvalidArgument,
-            "messages must contain at least one message"
-        );
+        ensure!(!self.messages.is_empty(), InvalidArgument, "messages must contain at least one message");
         for (i, m) in self.messages.iter().enumerate() {
             ensure!(
                 matches!(m.role.as_str(), "system" | "user" | "assistant"),
@@ -63,30 +49,20 @@ impl Conversation {
                 "messages[{i}]: unsupported role {:?} (system|user|assistant)",
                 m.role
             );
-            ensure!(
-                !m.content.is_empty(),
-                InvalidArgument,
-                "messages[{i}]: content must be non-empty"
-            );
+            ensure!(!m.content.is_empty(), InvalidArgument, "messages[{i}]: content must be non-empty");
         }
         Ok(())
     }
 
-    /// Whether the last message is from the user (the natural
-    /// continuation point).
+    /// Whether the last message is from the user (the natural continuation point).
     pub fn ends_with_user(&self) -> bool {
-        self.messages
-            .last()
-            .map(|m| m.role == "user")
-            .unwrap_or(false)
+        self.messages.last().map(|m| m.role == "user").unwrap_or(false)
     }
 }
 
 /// Renders the DeepSeek chat template for `messages`.
 ///
-/// `add_generation_prompt` appends the assistant opener so generation
-/// continues the conversation as the assistant (OpenAI semantics: always
-/// true for completion requests).
+/// `add_generation_prompt` appends the assistant opener so generation continues the conversation as the assistant (OpenAI semantics: always true for completion requests).
 pub fn render_chat_template(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
     let mut out = String::with_capacity(128);
     out.push_str(BOS_PIECE);
@@ -117,14 +93,9 @@ pub fn render_chat_template(messages: &[ChatMessage], add_generation_prompt: boo
     out
 }
 
-/// Buffers token bytes and flushes only complete UTF-8 sequences, so a
-/// multi-byte character split across streamed tokens is emitted whole.
+/// Buffers token bytes and flushes only complete UTF-8 sequences, so a multi-byte character split across streamed tokens is emitted whole.
 ///
-/// This is the standard "detokenize as you go" trick (vLLM/SGLang do
-/// the same with `bytefy`): the model emits UTF-8 pieces; JSON
-/// responses and SSE deltas must carry valid strings, so a partial
-/// trailing sequence is held back until its continuation arrives (or
-/// replaced with U+FFFD at end of stream).
+/// This is the standard "detokenize as you go" trick (vLLM/SGLang do the same with `bytefy`): the model emits UTF-8 pieces; JSON responses and SSE deltas must carry valid strings, so a partial trailing sequence is held back until its continuation arrives (or replaced with U+FFFD at end of stream).
 #[derive(Debug, Default)]
 pub struct DeltaDecoder {
     pending: Vec<u8>,
@@ -136,8 +107,7 @@ impl DeltaDecoder {
         DeltaDecoder::default()
     }
 
-    /// Feeds one token's bytes; returns the text that became
-    /// renderable (possibly empty).
+    /// Feeds one token's bytes; returns the text that became renderable (possibly empty).
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         let complete = utf8_complete_prefix_len(&self.pending);
@@ -188,20 +158,13 @@ mod tests {
     use super::*;
 
     fn msg(role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.to_string(),
-            content: content.to_string(),
-        }
+        ChatMessage { role: role.to_string(), content: content.to_string() }
     }
 
     #[test]
     fn template_matches_deepseek_layout() {
-        let convo = vec![
-            msg("system", "You are helpful."),
-            msg("user", "Hi"),
-            msg("assistant", "Hello!"),
-            msg("user", "Bye"),
-        ];
+        let convo =
+            vec![msg("system", "You are helpful."), msg("user", "Hi"), msg("assistant", "Hello!"), msg("user", "Bye")];
         let s = render_chat_template(&convo, true);
         assert!(s.starts_with(BOS_PIECE));
         assert!(s.starts_with("<｜begin▁of▁sentence｜>You are helpful.<｜User｜>Hi"));
@@ -214,14 +177,10 @@ mod tests {
 
     #[test]
     fn conversation_validation() {
-        let c = Conversation {
-            messages: vec![msg("user", "hi")],
-        };
+        let c = Conversation { messages: vec![msg("user", "hi")] };
         c.validate().unwrap();
         assert!(c.ends_with_user());
-        let bad = Conversation {
-            messages: vec![msg("tool", "x")],
-        };
+        let bad = Conversation { messages: vec![msg("tool", "x")] };
         assert!(bad.validate().is_err());
         let empty = Conversation { messages: vec![] };
         assert!(empty.validate().is_err());

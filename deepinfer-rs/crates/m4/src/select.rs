@@ -1,42 +1,20 @@
-//! MSA2 block selection — the FP16 packed-u32 TopK (§2.1 Eq. 5,
-//! §3.1 "KV block size").
+//! MSA2 block selection — the FP16 packed-u32 TopK (§2.1 Eq. 5, §3.1 "KV block size").
 //!
-//! MSA2 accelerates TopK with FP16 selection scores: at the 1M-token
-//! context, 16-token blocks yield 65,536 candidates whose block IDs
-//! fit in 16 bits. Each score's **order-preserving 16-bit encoding**
-//! is packed together with its block ID into a single 32-bit key, so
-//! scores and IDs are compared jointly with native 32-bit
-//! comparisons (§3.1).
+//! MSA2 accelerates TopK with FP16 selection scores: at the 1M-token context, 16-token blocks yield 65,536 candidates whose block IDs fit in 16 bits. Each score's **order-preserving 16-bit encoding** is packed together with its block ID into a single 32-bit key, so scores and IDs are compared jointly with native 32-bit comparisons (§3.1).
 //!
 //! ## The packed key
 //!
-//! A score is rounded to FP16 (RNE) and mapped to an order-preserving
-//! `u16` (sign bit flipped: negatives inverted, positives
-//! `| 0x8000`), so **unsigned `u16` order = float order** across
-//! `-inf … 0 … 65504 … +inf` (values beyond the FP16 finite range
-//! saturate to `+inf`, grouping as ties — broken by block ID). The
-//! descending-selection key is
+//! A score is rounded to FP16 (RNE) and mapped to an order-preserving `u16` (sign bit flipped: negatives inverted, positives `| 0x8000`), so **unsigned `u16` order = float order** across `-inf … 0 … 65504 … +inf` (values beyond the FP16 finite range saturate to `+inf`, grouping as ties — broken by block ID). The descending-selection key is
 //!
 //! `key = (!score_u16 << 16) | block_id`
 //!
-//! so the **k smallest `u32` keys** are the top-k blocks in
-//! descending FP16 score order, ties broken by ascending block ID —
-//! a total order over candidates, hence a deterministic selection.
+//! so the **k smallest `u32` keys** are the top-k blocks in descending FP16 score order, ties broken by ascending block ID — a total order over candidates, hence a deterministic selection.
 //!
 //! ## Forced blocks
 //!
-//! Per Eq. 5 the first block of the sequence (the sink,
-//! `sink_blocks`) and the local blocks of the query
-//! (`local_blocks`, the query's own block and the preceding ones)
-//! are **always** in `A_i`, inside the `topk_blocks` budget; the
-//! TopK fills the remaining slots. `-inf` (causally masked) blocks
-//! are never selected by the TopK fill and surface as `-1` padding.
+//! Per Eq. 5 the first block of the sequence (the sink, `sink_blocks`) and the local blocks of the query (`local_blocks`, the query's own block and the preceding ones) are **always** in `A_i`, inside the `topk_blocks` budget; the TopK fills the remaining slots. `-inf` (causally masked) blocks are never selected by the TopK fill and surface as `-1` padding.
 //!
-//! The selection is returned twice: `blocks` (ascending block ID —
-//! the position-ordered form the reference softmax consumes) and
-//! `order_desc` (descending FP16 score — the traversal order the
-//! speculative online-softmax kernel consumes, §3.3.1: "TopK emits
-//! selected KV blocks in descending order of indexer score").
+//! The selection is returned twice: `blocks` (ascending block ID — the position-ordered form the reference softmax consumes) and `order_desc` (descending FP16 score — the traversal order the speculative online-softmax kernel consumes, §3.3.1: "TopK emits selected KV blocks in descending order of indexer score").
 
 use crate::config::Msa2Config;
 use crate::{checked_dim, ensure_scores_valid};
@@ -45,17 +23,13 @@ use deepinfer_core::{ensure, Result};
 /// The per-query block selection `A_i`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockSelection {
-    /// Selected block IDs ascending (position-ordered form), padded
-    /// with `-1` to exactly `min(topk_blocks, n_blocks)` entries.
+    /// Selected block IDs ascending (position-ordered form), padded with `-1` to exactly `min(topk_blocks, n_blocks)` entries.
     pub blocks: Vec<i32>,
-    /// The traversal order: forced blocks (sink, then local —
-    /// ascending), then the TopK fill in descending FP16 score,
-    /// ties by ascending block ID. Same set as `blocks`.
+    /// The traversal order: forced blocks (sink, then local — ascending), then the TopK fill in descending FP16 score, ties by ascending block ID. Same set as `blocks`.
     pub order_desc: Vec<i32>,
 }
 
-/// Maps an FP16 bit pattern to its order-preserving `u16` key
-/// (negatives inverted, positives `| 0x8000`).
+/// Maps an FP16 bit pattern to its order-preserving `u16` key (negatives inverted, positives `| 0x8000`).
 #[inline]
 fn order_preserving(f16_bits: u16) -> u16 {
     if f16_bits & 0x8000 != 0 {
@@ -65,20 +39,15 @@ fn order_preserving(f16_bits: u16) -> u16 {
     }
 }
 
-/// The order-preserving 16-bit encoding of a selection score: the
-/// FP16 (RNE) rounding of `score`, mapped so that unsigned `u16`
-/// comparisons agree with float comparisons.
+/// The order-preserving 16-bit encoding of a selection score: the FP16 (RNE) rounding of `score`, mapped so that unsigned `u16` comparisons agree with float comparisons.
 ///
-/// Values beyond the FP16 finite range saturate to `+inf` (they tie;
-/// the block ID breaks the tie). `-inf` maps to the minimum key.
+/// Values beyond the FP16 finite range saturate to `+inf` (they tie; the block ID breaks the tie). `-inf` maps to the minimum key.
 #[inline]
 pub fn score_to_u16(score: f32) -> u16 {
     order_preserving(deepinfer_core::format::f32_to_f16_rne(score))
 }
 
-/// Packs the DESCENDING-selection key: `(!score_u16 << 16) |
-/// block_id` — the `k` smallest `u32` keys are the top-k blocks
-/// (descending score, ascending block ID on FP16 ties).
+/// Packs the DESCENDING-selection key: `(!score_u16 << 16) | block_id` — the `k` smallest `u32` keys are the top-k blocks (descending score, ascending block ID on FP16 ties).
 #[inline]
 pub fn pack_desc(score_u16: u16, block: u32) -> u32 {
     (((!score_u16) as u32) << 16) | (block & 0xFFFF)
@@ -96,21 +65,12 @@ pub fn unpack_score_u16(key: u32) -> u16 {
     (!(key >> 16) as u16 as u32) as u16
 }
 
-/// Selects the per-query block sets `A_i` from the `[s_q, n_blocks]`
-/// score matrix (Eq. 5 scores; `-inf` = causally masked), applying
-/// the sink/local forcing and the FP16 packed-u32 TopK.
+/// Selects the per-query block sets `A_i` from the `[s_q, n_blocks]` score matrix (Eq. 5 scores; `-inf` = causally masked), applying the sink/local forcing and the FP16 packed-u32 TopK.
 ///
-/// Returns one [`BlockSelection`] per query (see the struct docs for
-/// the two orderings).
+/// Returns one [`BlockSelection`] per query (see the struct docs for the two orderings).
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::InvalidArgument`] /
-/// [`deepinfer_core::Error::OutOfRange`] on a query position outside
-/// `[0, n_blocks·B_k)`; [`deepinfer_core::Error::CapacityExceeded`]
-/// when `n_blocks` exceeds the 16-bit block-ID capacity
-/// ([`Msa2Config::max_blocks`]) or the sizes overflow;
-/// [`deepinfer_core::Error::Numerical`] on `NaN` scores.
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::InvalidArgument`] / [`deepinfer_core::Error::OutOfRange`] on a query position outside `[0, n_blocks·B_k)`; [`deepinfer_core::Error::CapacityExceeded`] when `n_blocks` exceeds the 16-bit block-ID capacity ([`Msa2Config::max_blocks`]) or the sizes overflow; [`deepinfer_core::Error::Numerical`] on `NaN` scores.
 pub fn select_blocks(
     scores: &[f32],
     s_q: usize,
@@ -247,20 +207,8 @@ mod tests {
 
     #[test]
     fn score_to_u16_preserves_order() {
-        let edges = [
-            f32::NEG_INFINITY,
-            -65520.0,
-            -65504.0,
-            -1.0,
-            -1e-8,
-            -0.0,
-            0.0,
-            1e-8,
-            1.0,
-            65504.0,
-            65520.0,
-            f32::INFINITY,
-        ];
+        let edges =
+            [f32::NEG_INFINITY, -65520.0, -65504.0, -1.0, -1e-8, -0.0, 0.0, 1e-8, 1.0, 65504.0, 65520.0, f32::INFINITY];
         for w in edges.windows(2) {
             assert!(
                 score_to_u16(w[0]) <= score_to_u16(w[1]),
@@ -278,12 +226,7 @@ mod tests {
             let a = rng.next_f32() * 100.0 - 50.0;
             let b = a + rng.next_f32() * 10.0;
             if a < b {
-                assert!(
-                    score_to_u16(a) <= score_to_u16(b),
-                    "a={a} b={b}: {} vs {}",
-                    score_to_u16(a),
-                    score_to_u16(b)
-                );
+                assert!(score_to_u16(a) <= score_to_u16(b), "a={a} b={b}: {} vs {}", score_to_u16(a), score_to_u16(b));
             }
         }
         // -inf maps below every finite score (values beyond the
@@ -370,11 +313,7 @@ mod tests {
             let mut scores = Vec::with_capacity(s_q * n_blocks);
             for _ in 0..s_q * n_blocks {
                 let s = rng.next_f32() * 20.0 - 10.0;
-                scores.push(if rng.next_f32() < 0.2 {
-                    f32::NEG_INFINITY
-                } else {
-                    s
-                });
+                scores.push(if rng.next_f32() < 0.2 { f32::NEG_INFINITY } else { s });
             }
             let positions: Vec<u32> = (0..s_q)
                 .map(|i| {

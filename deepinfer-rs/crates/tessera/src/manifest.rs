@@ -1,16 +1,8 @@
-//! The weights binding manifest: which checkpoint tensor (by our
-//! HF-style candidate names, as accepted by
-//! `deepinfer_runtime::loader`) feeds which tessera description path
-//! (the dotted `PathSeg` form `tessera-graph` serializes weights by),
-//! at what shape, and with what binding rule.
+//! The weights binding manifest: which checkpoint tensor (by our HF-style candidate names, as accepted by `deepinfer_runtime::loader`) feeds which tessera description path (the dotted `PathSeg` form `tessera-graph` serializes weights by), at what shape, and with what binding rule.
 //!
-//! The manifest is the second half of the model bridge (the first is
-//! [`crate::config_map`]): the tessera tracer consumes the
+//! The manifest is the second half of the model bridge (the first is [`crate::config_map`]): the tessera tracer consumes the
 //! *description*, the checkpoint loader binds *weights by path*, and
-//! this manifest is the checked table in between. The standalone
-//! bridge (`scripts/tessera-bridge`) takes both JSON forms as input, so
-//! a checkpoint that cannot be bound fails at the bridge with the
-//! offending path instead of binding garbage.
+//! this manifest is the checked table in between. The standalone bridge (`scripts/tessera-bridge`) takes both JSON forms as input, so a checkpoint that cannot be bound fails at the bridge with the offending path instead of binding garbage.
 //!
 //! Binding rules:
 //!
@@ -71,19 +63,16 @@ impl Binding {
     }
 }
 
-/// One binding: the tessera description path, our candidate tensor
-/// names, the shapes on both sides, and the rule.
+/// One binding: the tessera description path, our candidate tensor names, the shapes on both sides, and the rule.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeightBinding {
     /// Dotted tessera description path (e.g. `body.attn.3.q_b`).
     pub tessera: String,
-    /// Our checkpoint candidate names, tried in order (the primary
-    /// HF-style name first).
+    /// Our checkpoint candidate names, tried in order (the primary HF-style name first).
     pub deepinfer: Vec<String>,
     /// Our tensor shape, row-major `[out, in]` (HF convention).
     pub shape: Vec<usize>,
-    /// The tessera-declared shape, `[in, out]` (description macro
-    /// convention; `Binding`'s variants say how the two relate).
+    /// The tessera-declared shape, `[in, out]` (description macro convention; `Binding`'s variants say how the two relate).
     pub tessera_shape: Vec<usize>,
     /// How it binds.
     pub binding: Binding,
@@ -96,40 +85,16 @@ impl WeightBinding {
     pub fn to_json(&self) -> Json {
         Json::Obj(vec![
             ("tessera".to_string(), Json::Str(self.tessera.clone())),
-            (
-                "deepinfer".to_string(),
-                Json::Arr(
-                    self.deepinfer
-                        .iter()
-                        .map(|n| Json::Str(n.clone()))
-                        .collect(),
-                ),
-            ),
-            (
-                "shape".to_string(),
-                Json::Arr(self.shape.iter().map(|&d| Json::U64(d as u64)).collect()),
-            ),
-            (
-                "tessera_shape".to_string(),
-                Json::Arr(
-                    self.tessera_shape
-                        .iter()
-                        .map(|&d| Json::U64(d as u64))
-                        .collect(),
-                ),
-            ),
-            (
-                "binding".to_string(),
-                Json::Str(self.binding.as_str().into()),
-            ),
+            ("deepinfer".to_string(), Json::Arr(self.deepinfer.iter().map(|n| Json::Str(n.clone())).collect())),
+            ("shape".to_string(), Json::Arr(self.shape.iter().map(|&d| Json::U64(d as u64)).collect())),
+            ("tessera_shape".to_string(), Json::Arr(self.tessera_shape.iter().map(|&d| Json::U64(d as u64)).collect())),
+            ("binding".to_string(), Json::Str(self.binding.as_str().into())),
             ("note".to_string(), Json::Str(self.note.clone())),
         ])
     }
 }
 
-/// The full manifest for one model: one binding per tessera-side
-/// tensor of the mapped (self-decoder) description, in description
-/// order, plus the global embedding/head rows.
+/// The full manifest for one model: one binding per tessera-side tensor of the mapped (self-decoder) description, in description order, plus the global embedding/head rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeightManifest {
     /// Bindings in description order (embed, per-layer, global).
@@ -137,20 +102,15 @@ pub struct WeightManifest {
 }
 
 impl WeightManifest {
-    /// The manifest as JSON (an object of `manifest_version` and
-    /// `entries`, consumed by the standalone bridge).
+    /// The manifest as JSON (an object of `manifest_version` and `entries`, consumed by the standalone bridge).
     pub fn to_json(&self) -> Json {
         Json::Obj(vec![
             ("manifest_version".to_string(), Json::U64(1)),
-            (
-                "entries".to_string(),
-                Json::Arr(self.entries.iter().map(|e| e.to_json()).collect()),
-            ),
+            ("entries".to_string(), Json::Arr(self.entries.iter().map(|e| e.to_json()).collect())),
         ])
     }
 
-    /// Parses the manifest JSON form (round trip with
-    /// [`WeightManifest::to_json`]).
+    /// Parses the manifest JSON form (round trip with [`WeightManifest::to_json`]).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] on malformed entries.
@@ -161,10 +121,8 @@ impl WeightManifest {
             .ok_or_else(|| Error::invalid("manifest: missing entries array"))?;
         let mut out = Vec::with_capacity(entries.len());
         for e in entries {
-            let tessera = e
-                .str_field("tessera")
-                .ok_or_else(|| Error::invalid("manifest entry: tessera path"))?
-                .to_string();
+            let tessera =
+                e.str_field("tessera").ok_or_else(|| Error::invalid("manifest entry: tessera path"))?.to_string();
             let names = e
                 .get("deepinfer")
                 .and_then(|d| d.as_arr())
@@ -172,9 +130,7 @@ impl WeightManifest {
             let deepinfer = names
                 .iter()
                 .map(|n| {
-                    n.as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| Error::invalid("manifest entry: name not a string"))
+                    n.as_str().map(str::to_string).ok_or_else(|| Error::invalid("manifest entry: name not a string"))
                 })
                 .collect::<Result<Vec<String>>>()?;
             let dims = |key: &str| -> Result<Vec<usize>> {
@@ -191,29 +147,16 @@ impl WeightManifest {
             };
             let shape = dims("shape")?;
             let tessera_shape = dims("tessera_shape")?;
-            let binding = Binding::parse(
-                e.str_field("binding")
-                    .ok_or_else(|| Error::invalid("manifest entry: binding"))?,
-            )
-            .ok_or_else(|| Error::invalid("manifest entry: unknown binding rule"))?;
-            let note = e
-                .str_field("note")
-                .ok_or_else(|| Error::invalid("manifest entry: note"))?
-                .to_string();
-            out.push(WeightBinding {
-                tessera,
-                deepinfer,
-                shape,
-                tessera_shape,
-                binding,
-                note,
-            });
+            let binding =
+                Binding::parse(e.str_field("binding").ok_or_else(|| Error::invalid("manifest entry: binding"))?)
+                    .ok_or_else(|| Error::invalid("manifest entry: unknown binding rule"))?;
+            let note = e.str_field("note").ok_or_else(|| Error::invalid("manifest entry: note"))?.to_string();
+            out.push(WeightBinding { tessera, deepinfer, shape, tessera_shape, binding, note });
         }
         Ok(WeightManifest { entries: out })
     }
 
-    /// Counts entries by binding rule (the coverage of the checkpoint
-    /// side of the bridge).
+    /// Counts entries by binding rule (the coverage of the checkpoint side of the bridge).
     pub fn count(&self, binding: Binding) -> usize {
         self.entries.iter().filter(|e| e.binding == binding).count()
     }
@@ -227,25 +170,12 @@ fn entry(
     binding: Binding,
     note: String,
 ) -> WeightBinding {
-    WeightBinding {
-        tessera: tessera.to_string(),
-        deepinfer,
-        shape,
-        tessera_shape,
-        binding,
-        note,
-    }
+    WeightBinding { tessera: tessera.to_string(), deepinfer, shape, tessera_shape, binding, note }
 }
 
-/// Builds the manifest for `cfg` (the mapped self-decoder stack of
-/// [`crate::config_map::map_model_config`]).
+/// Builds the manifest for `cfg` (the mapped self-decoder stack of [`crate::config_map::map_model_config`]).
 ///
-/// Layer indexing follows our loader's global convention: self-decoder
-/// layers occupy `model.layers.0..n_self`. Candidate names list the
-/// primary HF-style name first and the unprefixed local variant
-/// second; the runtime loader accepts both spellings (plus the
-/// `self.layers.{i}.` form, which the bridge does not need spelled
-/// out).
+/// Layer indexing follows our loader's global convention: self-decoder layers occupy `model.layers.0..n_self`. Candidate names list the primary HF-style name first and the unprefixed local variant second; the runtime loader accepts both spellings (plus the `self.layers.{i}.` form, which the bridge does not need spelled out).
 pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
     let mut entries = Vec::new();
     let hidden = cfg.hidden_size;
@@ -266,10 +196,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
     }
     entries.push(entry(
         "embed",
-        vec![
-            "model.embed_tokens.weight".to_string(),
-            "embed_tokens.weight".to_string(),
-        ],
+        vec!["model.embed_tokens.weight".to_string(), "embed_tokens.weight".to_string()],
         vec![cfg.vocab_size, hidden],
         vec![hidden, cfg.vocab_size],
         Binding::Direct,
@@ -302,10 +229,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         // MLA input path: every projection binds transposed.
         entries.push(entry(
             &format!("{attn}norm"),
-            vec![
-                format!("{p}input_layernorm.weight"),
-                format!("{alt}input_layernorm.weight"),
-            ],
+            vec![format!("{p}input_layernorm.weight"), format!("{alt}input_layernorm.weight")],
             vec![hidden],
             vec![hidden],
             Binding::Direct,
@@ -313,10 +237,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{attn}q_a"),
-            vec![
-                format!("{p}mla.q_a_proj.weight"),
-                format!("{alt}mla.q_a_proj.weight"),
-            ],
+            vec![format!("{p}mla.q_a_proj.weight"), format!("{alt}mla.q_a_proj.weight")],
             vec![q_rank, hidden],
             vec![hidden, q_rank],
             Binding::Direct,
@@ -332,10 +253,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{attn}q_b"),
-            vec![
-                format!("{p}mla.q_b_proj.weight"),
-                format!("{alt}mla.q_b_proj.weight"),
-            ],
+            vec![format!("{p}mla.q_b_proj.weight"), format!("{alt}mla.q_b_proj.weight")],
             vec![heads * row, q_rank],
             vec![q_rank, heads * row],
             Binding::Direct,
@@ -343,10 +261,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{attn}kv_a"),
-            vec![
-                format!("{p}mla.kv_a_proj.weight"),
-                format!("{alt}mla.kv_a_proj.weight"),
-            ],
+            vec![format!("{p}mla.kv_a_proj.weight"), format!("{alt}mla.kv_a_proj.weight")],
             vec![row, hidden],
             vec![hidden, row],
             Binding::Direct,
@@ -354,10 +269,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{attn}kv_norm"),
-            vec![
-                format!("{p}mla.kv_norm.weight"),
-                format!("{alt}mla.kv_norm.weight"),
-            ],
+            vec![format!("{p}mla.kv_norm.weight"), format!("{alt}mla.kv_norm.weight")],
             vec![latent],
             vec![latent],
             Binding::Direct,
@@ -366,10 +278,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         entries.push(entry(
             &format!("{attn}kv_b"),
             vec![format!("{p}mla.wv_proj.weight")],
-            vec![
-                cfg.o_groups * cfg.o_lora_rank,
-                heads * latent / cfg.o_groups,
-            ],
+            vec![cfg.o_groups * cfg.o_lora_rank, heads * latent / cfg.o_groups],
             vec![latent, heads * (latent + latent)],
             Binding::Fold,
             format!(
@@ -386,10 +295,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{attn}o"),
-            vec![
-                format!("{p}mla.wo_proj.weight"),
-                format!("{alt}mla.wo_proj.weight"),
-            ],
+            vec![format!("{p}mla.wo_proj.weight"), format!("{alt}mla.wo_proj.weight")],
             vec![hidden, cfg.o_groups * cfg.o_lora_rank],
             vec![heads * latent, hidden],
             Binding::Fold,
@@ -404,10 +310,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         // and theirs reads the q-LoRA latent — different bases.
         entries.push(entry(
             &format!("{indexer}wq"),
-            vec![
-                format!("{p}indexer.wq.weight"),
-                format!("{alt}indexer.wq.weight"),
-            ],
+            vec![format!("{p}indexer.wq.weight"), format!("{alt}indexer.wq.weight")],
             vec![ix_heads * ix_dim, hidden],
             vec![q_rank, ix_heads * ix_dim],
             Binding::Blocked,
@@ -417,10 +320,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{indexer}wk"),
-            vec![
-                format!("{p}indexer.wk.weight"),
-                format!("{alt}indexer.wk.weight"),
-            ],
+            vec![format!("{p}indexer.wk.weight"), format!("{alt}indexer.wk.weight")],
             vec![ix_heads * ix_dim, hidden],
             vec![hidden, ix_dim],
             Binding::Blocked,
@@ -448,10 +348,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{indexer}weights"),
-            vec![
-                format!("{p}indexer.weights_proj.weight"),
-                format!("{alt}indexer.weights_proj.weight"),
-            ],
+            vec![format!("{p}indexer.weights_proj.weight"), format!("{alt}indexer.weights_proj.weight")],
             vec![ix_heads, ix_heads * ix_dim],
             vec![hidden, ix_heads],
             Binding::Blocked,
@@ -463,10 +360,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         // FFN norms and MoE.
         entries.push(entry(
             &mlp,
-            vec![
-                format!("{p}post_attention_layernorm.weight"),
-                format!("{alt}post_attention_layernorm.weight"),
-            ],
+            vec![format!("{p}post_attention_layernorm.weight"), format!("{alt}post_attention_layernorm.weight")],
             vec![hidden],
             vec![hidden],
             Binding::Direct,
@@ -474,10 +368,7 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
         ));
         entries.push(entry(
             &format!("{moe}router"),
-            vec![
-                format!("{p}mlp.gate.weight"),
-                format!("{alt}mlp.gate.weight"),
-            ],
+            vec![format!("{p}mlp.gate.weight"), format!("{alt}mlp.gate.weight")],
             vec![routed, hidden],
             vec![hidden, routed],
             Binding::Direct,
@@ -549,19 +440,12 @@ pub fn build_manifest(cfg: &ModelConfig) -> WeightManifest {
     WeightManifest { entries }
 }
 
-/// Validates a manifest against a model configuration: every entry
-/// that is not [`Binding::Blocked`] must have candidate names, and the
-/// per-layer binding sets must be complete (every layer carries the
-/// same description paths).
+/// Validates a manifest against a model configuration: every entry that is not [`Binding::Blocked`] must have candidate names, and the per-layer binding sets must be complete (every layer carries the same description paths).
 ///
 /// # Errors
 /// [`Error::InvalidArgument`] on incomplete or inconsistent manifests.
 pub fn validate_manifest(manifest: &WeightManifest, cfg: &ModelConfig) -> Result<()> {
-    ensure!(
-        !manifest.entries.is_empty(),
-        InvalidArgument,
-        "manifest: no entries"
-    );
+    ensure!(!manifest.entries.is_empty(), InvalidArgument, "manifest: no entries");
     for e in &manifest.entries {
         ensure!(
             !e.deepinfer.is_empty() || e.binding == Binding::Ones,
@@ -569,19 +453,9 @@ pub fn validate_manifest(manifest: &WeightManifest, cfg: &ModelConfig) -> Result
             "manifest entry {}: no candidate names",
             e.tessera
         );
-        ensure!(
-            !e.shape.is_empty(),
-            InvalidArgument,
-            "manifest entry {}: empty shape",
-            e.tessera
-        );
+        ensure!(!e.shape.is_empty(), InvalidArgument, "manifest entry {}: empty shape", e.tessera);
         for d in e.shape.iter().chain(e.tessera_shape.iter()) {
-            ensure!(
-                *d > 0,
-                InvalidArgument,
-                "manifest entry {}: zero dimension",
-                e.tessera
-            );
+            ensure!(*d > 0, InvalidArgument, "manifest entry {}: zero dimension", e.tessera);
         }
     }
     // Completeness: one router, one mlp_norm and the full expert
@@ -589,48 +463,18 @@ pub fn validate_manifest(manifest: &WeightManifest, cfg: &ModelConfig) -> Result
     // matchers are anchored so `router` does not also count
     // `router_bias` and `mlp_norm` does not count anything else.
     let layers = cfg.n_self_layers;
-    let ends_with = |needle: &str| {
-        manifest
-            .entries
-            .iter()
-            .filter(|e| e.tessera.ends_with(needle))
-            .count()
-    };
-    let starts_with = |needle: &str| {
-        manifest
-            .entries
-            .iter()
-            .filter(|e| e.tessera.starts_with(needle))
-            .count()
-    };
-    let contains = |needle: &str| {
-        manifest
-            .entries
-            .iter()
-            .filter(|e| e.tessera.contains(needle))
-            .count()
-    };
-    ensure!(
-        ends_with(".router") == layers,
-        InvalidArgument,
-        "manifest: expected {layers} router bindings"
-    );
-    ensure!(
-        starts_with("body.mlp_norm.") == layers,
-        InvalidArgument,
-        "manifest: expected {layers} mlp_norm bindings"
-    );
+    let ends_with = |needle: &str| manifest.entries.iter().filter(|e| e.tessera.ends_with(needle)).count();
+    let starts_with = |needle: &str| manifest.entries.iter().filter(|e| e.tessera.starts_with(needle)).count();
+    let contains = |needle: &str| manifest.entries.iter().filter(|e| e.tessera.contains(needle)).count();
+    ensure!(ends_with(".router") == layers, InvalidArgument, "manifest: expected {layers} router bindings");
+    ensure!(starts_with("body.mlp_norm.") == layers, InvalidArgument, "manifest: expected {layers} mlp_norm bindings");
     ensure!(
         contains(".experts.down.") == layers * cfg.moe.num_routed,
         InvalidArgument,
         "manifest: expected {} routed-expert down bindings",
         layers * cfg.moe.num_routed
     );
-    ensure!(
-        ends_with(".q_b") == layers,
-        InvalidArgument,
-        "manifest: expected {layers} q_b bindings"
-    );
+    ensure!(ends_with(".q_b") == layers, InvalidArgument, "manifest: expected {layers} q_b bindings");
     Ok(())
 }
 
@@ -660,18 +504,10 @@ mod tests {
     fn fused_experts_split_with_row_ranges() {
         let cfg = v41();
         let manifest = build_manifest(&cfg);
-        let gate = manifest
-            .entries
-            .iter()
-            .find(|e| e.tessera.ends_with("experts.gate.0"))
-            .unwrap();
+        let gate = manifest.entries.iter().find(|e| e.tessera.ends_with("experts.gate.0")).unwrap();
         assert_eq!(gate.binding, Binding::Split);
         assert!(gate.note.contains("[0,"), "{}", gate.note);
-        let up = manifest
-            .entries
-            .iter()
-            .find(|e| e.tessera.ends_with("experts.up.0"))
-            .unwrap();
+        let up = manifest.entries.iter().find(|e| e.tessera.ends_with("experts.up.0")).unwrap();
         assert!(up.note.contains(&format!("[{},", cfg.moe.intermediate)));
     }
 
@@ -679,11 +515,7 @@ mod tests {
     fn indexer_bindings_name_the_block_reason() {
         let cfg = v41();
         let manifest = build_manifest(&cfg);
-        let wq = manifest
-            .entries
-            .iter()
-            .find(|e| e.tessera.ends_with("indexers.0.wq"))
-            .unwrap();
+        let wq = manifest.entries.iter().find(|e| e.tessera.ends_with("indexers.0.wq")).unwrap();
         assert_eq!(wq.binding, Binding::Blocked);
         assert!(wq.note.contains("residual"), "{}", wq.note);
     }
@@ -692,11 +524,7 @@ mod tests {
     fn q_norm_binds_ones_for_v41() {
         let cfg = v41();
         let manifest = build_manifest(&cfg);
-        let q_norm = manifest
-            .entries
-            .iter()
-            .find(|e| e.tessera.ends_with("attn.0.q_norm"))
-            .unwrap();
+        let q_norm = manifest.entries.iter().find(|e| e.tessera.ends_with("attn.0.q_norm")).unwrap();
         assert_eq!(q_norm.binding, Binding::Ones);
         assert!(q_norm.note.contains("identity"));
     }

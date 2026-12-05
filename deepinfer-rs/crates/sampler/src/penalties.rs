@@ -1,25 +1,12 @@
 //! OpenAI-style sampling penalties and logit bias (the host reference).
 //!
-//! The pipeline filters (`temperature` / `top-k` / `top-p` / `min-p`) are
-//! pure functions of one logits row; the penalties are **not** — they
-//! depend on the request's full prompt+output token history. This module
-//! owns that history and rewrites the logits row **before** the
-//! [`crate::pipeline::Sampler`] runs:
+//! The pipeline filters (`temperature` / `top-k` / `top-p` / `min-p`) are pure functions of one logits row; the penalties are **not** — they depend on the request's full prompt+output token history. This module owns that history and rewrites the logits row **before** the [`crate::pipeline::Sampler`] runs:
 //!
 //! `logit_bias -> repetition -> presence -> frequency`
 //!
-//! (bias first, the OpenAI order; then the multiplicative HuggingFace
-//! repetition penalty; then the two additive OpenAI penalties). Every
-//! transformation is per-element scalar arithmetic over the same `f32`
-//! values in token-id order, so the result is a pure function of
-//! `(logits, params, history)` — batch-invariant by construction, exactly
-//! like the sampler itself.
+//! (bias first, the OpenAI order; then the multiplicative HuggingFace repetition penalty; then the two additive OpenAI penalties). Every transformation is per-element scalar arithmetic over the same `f32` values in token-id order, so the result is a pure function of `(logits, params, history)` — batch-invariant by construction, exactly like the sampler itself.
 //!
-//! The engine applies the tracker on the host logits path; the device
-//! sampling path (which never materializes logits on the host) routes
-//! penalized requests through that host path — the same split grammar
-//! masks use. A device-side penalty kernel is the tracked follow-up
-//! (see `docs/NEXT-UPGRADES.md`).
+//! The engine applies the tracker on the host logits path; the device sampling path (which never materializes logits on the host) routes penalized requests through that host path — the same split grammar masks use. A device-side penalty kernel is the tracked follow-up (see `docs/NEXT-UPGRADES.md`).
 
 use std::collections::HashMap;
 
@@ -27,10 +14,7 @@ use crate::params::SamplingParams;
 
 /// Per-request token history for the sampling penalties.
 ///
-/// Counts cover the prompt **and** every emitted output token (the vLLM
-/// default); a speculative-decoding rollback truncates the history so
-/// rejected tails stop being penalized — deterministically, because the
-/// history is rebuilt from the truncated token list (never decremented).
+/// Counts cover the prompt **and** every emitted output token (the vLLM default); a speculative-decoding rollback truncates the history so rejected tails stop being penalized — deterministically, because the history is rebuilt from the truncated token list (never decremented).
 #[derive(Debug, Clone)]
 pub struct PenaltyTracker {
     /// Full token history (prompt followed by output tokens).
@@ -40,13 +24,9 @@ pub struct PenaltyTracker {
 }
 
 impl PenaltyTracker {
-    /// A fresh tracker (no history). `vocab` is reserved for size
-    /// hinting only.
+    /// A fresh tracker (no history). `vocab` is reserved for size hinting only.
     pub fn new(_vocab: usize) -> PenaltyTracker {
-        PenaltyTracker {
-            history: Vec::new(),
-            counts: HashMap::new(),
-        }
+        PenaltyTracker { history: Vec::new(), counts: HashMap::new() }
     }
 
     /// Records the request's prompt (call once, before generation).
@@ -62,9 +42,7 @@ impl PenaltyTracker {
         *self.counts.entry(tok).or_insert(0) += 1;
     }
 
-    /// Truncates the history to its first `len` tokens (a
-    /// speculative-decoding rollback) and rebuilds the histogram —
-    /// rejection is exact, never incremental.
+    /// Truncates the history to its first `len` tokens (a speculative-decoding rollback) and rebuilds the histogram — rejection is exact, never incremental.
     pub fn rollback_to(&mut self, len: usize) {
         let len = len.min(self.history.len());
         self.history.truncate(len);
@@ -90,9 +68,7 @@ impl PenaltyTracker {
         self.counts.get(&tok).copied().unwrap_or(0)
     }
 
-    /// Applies `params`' penalties and logit bias to `logits` in place,
-    /// in the fixed documented order. Tokens the request never emitted
-    /// are untouched. Idempotent per (logits, params, history) pair.
+    /// Applies `params`' penalties and logit bias to `logits` in place, in the fixed documented order. Tokens the request never emitted are untouched. Idempotent per (logits, params, history) pair.
     pub fn apply(&self, params: &SamplingParams, logits: &mut [f32]) {
         // 1. logit_bias (OpenAI order: bias the raw logits first).
         for &(id, bias) in &params.logit_bias {
@@ -152,17 +128,11 @@ mod tests {
     #[test]
     fn logit_bias_applies_first() {
         let mut lg = vec![1.0f32; 4];
-        let p = SamplingParams {
-            logit_bias: vec![(1, 2.0), (3, -0.5)],
-            ..params()
-        };
+        let p = SamplingParams { logit_bias: vec![(1, 2.0), (3, -0.5)], ..params() };
         PenaltyTracker::new(4).apply(&p, &mut lg);
         assert_eq!(lg, vec![1.0, 3.0, 1.0, 0.5]);
         // Out-of-range ids are skipped (validation rejects them anyway).
-        let p = SamplingParams {
-            logit_bias: vec![(99, 5.0), (0, 1.0)],
-            ..params()
-        };
+        let p = SamplingParams { logit_bias: vec![(99, 5.0), (0, 1.0)], ..params() };
         let mut lg = vec![0.0f32; 2];
         PenaltyTracker::new(2).apply(&p, &mut lg);
         assert_eq!(lg, vec![1.0, 0.0]);
@@ -173,11 +143,7 @@ mod tests {
         let mut t = PenaltyTracker::new(8);
         t.observe_prompt(&[0, 1, 1]); // token 1 seen twice
         t.observe(2);
-        let p = SamplingParams {
-            presence_penalty: 0.5,
-            frequency_penalty: 0.25,
-            ..params()
-        };
+        let p = SamplingParams { presence_penalty: 0.5, frequency_penalty: 0.25, ..params() };
         let mut lg = vec![1.0f32; 4];
         t.apply(&p, &mut lg);
         // unseen: 1.0; token0 (1x): 1.0 - 0.5 - 0.25;
@@ -189,10 +155,7 @@ mod tests {
     fn repetition_penalty_sign_rule() {
         let mut t = PenaltyTracker::new(4);
         t.observe_prompt(&[0, 1]);
-        let p = SamplingParams {
-            repetition_penalty: 2.0,
-            ..params()
-        };
+        let p = SamplingParams { repetition_penalty: 2.0, ..params() };
         let mut lg = vec![4.0f32, -4.0, 5.0, -5.0];
         t.apply(&p, &mut lg);
         // positive seen -> divide; negative seen -> multiply; unseen raw.

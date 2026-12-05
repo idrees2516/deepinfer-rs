@@ -19,10 +19,8 @@ pub mod add_bf16_module {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let row = pid.0;
         let col = pid.1;
-        let lhs_part: Partition<bf16, { [1, BLOCK_SIZE] }> =
-            lhs.partition(const_shape![1, BLOCK_SIZE]);
-        let rhs_part: Partition<bf16, { [1, BLOCK_SIZE] }> =
-            rhs.partition(const_shape![1, BLOCK_SIZE]);
+        let lhs_part: Partition<bf16, { [1, BLOCK_SIZE] }> = lhs.partition(const_shape![1, BLOCK_SIZE]);
+        let rhs_part: Partition<bf16, { [1, BLOCK_SIZE] }> = rhs.partition(const_shape![1, BLOCK_SIZE]);
         let lhs_tile: Tile<bf16, { [1, BLOCK_SIZE] }> = lhs_part.load([row, col]);
         let rhs_tile: Tile<bf16, { [1, BLOCK_SIZE] }> = rhs_part.load([row, col]);
         out.store(lhs_tile + rhs_tile);
@@ -50,10 +48,8 @@ pub mod silu_mul_bf16_module {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let row = pid.0;
         let col = pid.1;
-        let gate_part: Partition<bf16, { [1, BLOCK_SIZE] }> =
-            gate.partition(const_shape![1, BLOCK_SIZE]);
-        let up_part: Partition<bf16, { [1, BLOCK_SIZE] }> =
-            up.partition(const_shape![1, BLOCK_SIZE]);
+        let gate_part: Partition<bf16, { [1, BLOCK_SIZE] }> = gate.partition(const_shape![1, BLOCK_SIZE]);
+        let up_part: Partition<bf16, { [1, BLOCK_SIZE] }> = up.partition(const_shape![1, BLOCK_SIZE]);
         let gate_bf: Tile<bf16, { [1, BLOCK_SIZE] }> = gate_part.load([row, col]);
         let up_bf: Tile<bf16, { [1, BLOCK_SIZE] }> = up_part.load([row, col]);
         let gate_f: Tile<f32, { [1, BLOCK_SIZE] }> = convert_tile(gate_bf);
@@ -101,15 +97,12 @@ pub mod sigmoid_mul_f32_module {
 
 pub use sigmoid_mul_f32_module::sigmoid_mul_f32;
 
-/// Row gather: `out[i, :] = src[indices[i], :]` over BF16 `[rows, cols]`
-/// (invalid indices gather row 0 and the caller masks them away).
+/// Row gather: `out[i, :] = src[indices[i], :]` over BF16 `[rows, cols]` (invalid indices gather row 0 and the caller masks them away).
 #[cutile::module]
 pub mod gather_rows_bf16_module {
     use cutile::core::*;
 
-    /// Gathers `indices.len()` rows from `src` into `out`. Invalid
-    /// (negative) indices gather a zero row: the caller passes
-    /// `indices` pre-sanitized to `0` for invalid lanes.
+    /// Gathers `indices.len()` rows from `src` into `out`. Invalid (negative) indices gather a zero row: the caller passes `indices` pre-sanitized to `0` for invalid lanes.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -126,8 +119,7 @@ pub mod gather_rows_bf16_module {
         let col = pid.1;
         let idx_part = indices.partition(const_shape![1]);
         let idx: i32 = tile_to_scalar(idx_part.load([row]).reshape(const_shape![]));
-        let src_part: Partition<bf16, { [1, BLOCK_SIZE] }> =
-            src.partition(const_shape![1, BLOCK_SIZE]);
+        let src_part: Partition<bf16, { [1, BLOCK_SIZE] }> = src.partition(const_shape![1, BLOCK_SIZE]);
         let tile: Tile<bf16, { [1, BLOCK_SIZE] }> = src_part.load([idx, col]);
         out.store(tile);
     }

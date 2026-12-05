@@ -1,11 +1,6 @@
 //! Rotary position embeddings with YaRN scaling.
 //!
-//! Matches the RoPE used by DeepSeek models (HF `transformers`
-//! implementation): interleaved ("non-neox" / GPT-J style, used by
-//! DeepSeek-V4.1) and half-split ("neox" / rotate-half) layouts, optional
-//! YaRN frequency scaling with the standard `beta_fast`/`beta_slow`
-//! correction range and `_get_mscale` attention factor, plus the
-//! attention-conjugate rotation used by FlashMLA's fused kernel.
+//! Matches the RoPE used by DeepSeek models (HF `transformers` implementation): interleaved ("non-neox" / GPT-J style, used by DeepSeek-V4.1) and half-split ("neox" / rotate-half) layouts, optional YaRN frequency scaling with the standard `beta_fast`/`beta_slow` correction range and `_get_mscale` attention factor, plus the attention-conjugate rotation used by FlashMLA's fused kernel.
 use crate::ensure;
 
 use crate::error::Result;
@@ -13,8 +8,7 @@ use crate::error::Result;
 /// Pairing layout of the RoPE dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RopeStyle {
-    /// Interleaved pairs `(x0,x1), (x2,x3), ...` — "non-neox", the
-    /// DeepSeek-V4.1 / FlashMLA fused-kernel convention.
+    /// Interleaved pairs `(x0,x1), (x2,x3), ...` — "non-neox", the DeepSeek-V4.1 / FlashMLA fused-kernel convention.
     Interleaved,
     /// Half-split `(x[i], x[i + dim/2])` — "neox" / rotate-half.
     HalfSplit,
@@ -60,8 +54,7 @@ fn get_mscale(scale: f64) -> f64 {
 }
 
 fn yarn_correction_dim(num_rotations: f64, dim: usize, base: f64, max_pos: usize) -> f64 {
-    (dim as f64 * (max_pos as f64 / (num_rotations * 2.0 * std::f64::consts::PI)).ln())
-        / (2.0 * base.ln())
+    (dim as f64 * (max_pos as f64 / (num_rotations * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
 }
 
 /// A precomputed RoPE table.
@@ -89,16 +82,8 @@ impl Rope {
         scaling: Option<YarnConfig>,
         max_position: usize,
     ) -> Result<Rope> {
-        ensure!(
-            dim % 2 == 0 && dim > 0,
-            InvalidArgument,
-            "rope dim must be even and positive, got {dim}"
-        );
-        ensure!(
-            max_position > 0,
-            InvalidArgument,
-            "max_position must be positive"
-        );
+        ensure!(dim % 2 == 0 && dim > 0, InvalidArgument, "rope dim must be even and positive, got {dim}");
+        ensure!(max_position > 0, InvalidArgument, "max_position must be positive");
         ensure!(base > 1.0, InvalidArgument, "rope base must exceed 1.0");
         let half = dim / 2;
 
@@ -109,16 +94,14 @@ impl Rope {
             *f = base.powf(-e);
         }
         if let Some(y) = &scaling {
-            let low =
-                yarn_correction_dim(y.beta_fast, dim, base, y.original_max_position_embeddings)
-                    .floor()
-                    .max(0.0)
-                    .min(half as f64);
-            let high =
-                yarn_correction_dim(y.beta_slow, dim, base, y.original_max_position_embeddings)
-                    .ceil()
-                    .max(low + 1e-3)
-                    .min(half as f64);
+            let low = yarn_correction_dim(y.beta_fast, dim, base, y.original_max_position_embeddings)
+                .floor()
+                .max(0.0)
+                .min(half as f64);
+            let high = yarn_correction_dim(y.beta_slow, dim, base, y.original_max_position_embeddings)
+                .ceil()
+                .max(low + 1e-3)
+                .min(half as f64);
             let denom = (high - low).max(1e-9);
             for (j, f) in inv_freq.iter_mut().enumerate() {
                 let jf = j as f64;
@@ -138,14 +121,7 @@ impl Rope {
                 cos_sin.push(ang.sin() as f32);
             }
         }
-        Ok(Rope {
-            dim,
-            style,
-            base,
-            scaling,
-            cos_sin,
-            max_pos: max_position,
-        })
+        Ok(Rope { dim, style, base, scaling, cos_sin, max_pos: max_position })
     }
 
     /// Maximum cached position (exclusive).
@@ -153,10 +129,7 @@ impl Rope {
         self.max_pos
     }
 
-    /// Read-only access to the flat cos/sin table
-    /// `[max_pos][dim/2][2]` (cos first). Used by GPU launchers to upload
-    /// the precomputed table to a device — the YaRN math itself never runs
-    /// on the device.
+    /// Read-only access to the flat cos/sin table `[max_pos][dim/2][2]` (cos first). Used by GPU launchers to upload the precomputed table to a device — the YaRN math itself never runs on the device.
     pub fn cos_sin_table(&self) -> &[f32] {
         &self.cos_sin
     }
@@ -175,16 +148,8 @@ impl Rope {
         (self.cos_sin[idx], self.cos_sin[idx + 1])
     }
 
-    /// Applies RoPE in-place to `x`, viewed as `rows` rows of length
-    /// `row_len`, rotating the slice `[offset, offset + dim)` of each row,
-    /// with per-row positions from `positions`.
-    pub fn apply_at(
-        &self,
-        positions: &[u32],
-        x: &mut [f32],
-        row_len: usize,
-        offset: usize,
-    ) -> Result<()> {
+    /// Applies RoPE in-place to `x`, viewed as `rows` rows of length `row_len`, rotating the slice `[offset, offset + dim)` of each row, with per-row positions from `positions`.
+    pub fn apply_at(&self, positions: &[u32], x: &mut [f32], row_len: usize, offset: usize) -> Result<()> {
         ensure!(
             positions.len().saturating_mul(row_len) <= x.len(),
             DimensionMismatch,
@@ -200,12 +165,7 @@ impl Rope {
         );
         let half = self.dim / 2;
         for (r, &p) in positions.iter().enumerate() {
-            ensure!(
-                p < self.max_pos as u32,
-                OutOfRange,
-                "position {p} >= cached max {}",
-                self.max_pos
-            );
+            ensure!(p < self.max_pos as u32, OutOfRange, "position {p} >= cached max {}", self.max_pos);
             let pos = p as usize;
             let row = &mut x[r * row_len..(r + 1) * row_len];
             match self.style {
@@ -239,29 +199,12 @@ impl Rope {
         self.apply_at(positions, x, row_len, 0)
     }
 
-    /// Applies the **conjugate** rotation (rotation by `-position`), used by
-    /// FlashMLA's fused kernel on attention outputs (O-RoPE) so that the
-    /// output latents live in the query's relative frame.
-    pub fn apply_conjugate_at(
-        &self,
-        positions: &[u32],
-        x: &mut [f32],
-        row_len: usize,
-        offset: usize,
-    ) -> Result<()> {
-        ensure!(
-            offset + self.dim <= row_len,
-            InvalidArgument,
-            "rope window exceeds row length"
-        );
+    /// Applies the **conjugate** rotation (rotation by `-position`), used by FlashMLA's fused kernel on attention outputs (O-RoPE) so that the output latents live in the query's relative frame.
+    pub fn apply_conjugate_at(&self, positions: &[u32], x: &mut [f32], row_len: usize, offset: usize) -> Result<()> {
+        ensure!(offset + self.dim <= row_len, InvalidArgument, "rope window exceeds row length");
         let half = self.dim / 2;
         for (r, &p) in positions.iter().enumerate() {
-            ensure!(
-                p < self.max_pos as u32,
-                OutOfRange,
-                "position {p} >= cached max {}",
-                self.max_pos
-            );
+            ensure!(p < self.max_pos as u32, OutOfRange, "position {p} >= cached max {}", self.max_pos);
             let pos = p as usize;
             let row = &mut x[r * row_len..(r + 1) * row_len];
             match self.style {
@@ -311,10 +254,7 @@ mod tests {
             let positions: Vec<u32> = (0..64).map(|i| (i * 3) % 64).collect();
             rope.apply(&positions, &mut x, 16).unwrap();
             let after = norm(&x[..16]);
-            assert!(
-                (before - after).abs() < 1e-4,
-                "style {style:?}: {before} vs {after}"
-            );
+            assert!((before - after).abs() < 1e-4, "style {style:?}: {before} vs {after}");
         }
     }
 

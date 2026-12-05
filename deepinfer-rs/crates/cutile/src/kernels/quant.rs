@@ -1,18 +1,12 @@
-//! Quantization kernels: DeepGEMM's 1×128 activation recipe for
-//! block-scaled MMA, and the V4.1 KV-cache formats (per-32 UE8M0 FP8,
-//! per-16 E4M3 FP4).
+//! Quantization kernels: DeepGEMM's 1×128 activation recipe for block-scaled MMA, and the V4.1 KV-cache formats (per-32 UE8M0 FP8, per-16 E4M3 FP4).
 
-/// BF16 → FP8 E4M3 with per-1×128 UE8M0 scales, emitted at 32-lane
-/// granularity (each 128-block's scale byte replicated ×4) so the output
-/// feeds `mmaf_scaled` directly.
+/// BF16 → FP8 E4M3 with per-1×128 UE8M0 scales, emitted at 32-lane granularity (each 128-block's scale byte replicated ×4) so the output feeds `mmaf_scaled` directly.
 #[cutile::module]
 pub mod quant_fp8_block128_module {
     use crate::kernels::helpers::scale_helpers;
     use cutile::core::*;
 
-    /// Quantizes one `[1, 128]` block: scale `2^ceil(log2(amax/448))`,
-    /// `data = e4m3(x / scale)`, scale byte stored into four consecutive
-    /// 32-lane slots.
+    /// Quantizes one `[1, 128]` block: scale `2^ceil(log2(amax/448))`, `data = e4m3(x / scale)`, scale byte stored into four consecutive 32-lane slots.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -49,15 +43,13 @@ pub mod quant_fp8_block128_module {
 
 pub use quant_fp8_block128_module::quant_fp8_block128;
 
-/// BF16 → the V4.1 FP8 KV-cache layout: E4M3 data with one UE8M0 scale per
-/// 32 dims (`2^ceil(log2(amax/448))`, byte 0 for all-zero groups).
+/// BF16 → the V4.1 FP8 KV-cache layout: E4M3 data with one UE8M0 scale per 32 dims (`2^ceil(log2(amax/448))`, byte 0 for all-zero groups).
 #[cutile::module]
 pub mod quant_fp8_group32_module {
     use crate::kernels::helpers::scale_helpers;
     use cutile::core::*;
 
-    /// Quantizes `[tokens, D]` into `q[tokens, D]` E4M3 plus
-    /// `scales[tokens, D/32]` UE8M0, one CTA tile per (token, group).
+    /// Quantizes `[tokens, D]` into `q[tokens, D]` E4M3 plus `scales[tokens, D/32]` UE8M0, one CTA tile per (token, group).
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -92,16 +84,13 @@ pub mod quant_fp8_group32_module {
 
 pub use quant_fp8_group32_module::quant_fp8_group32;
 
-/// BF16 → the V4.1 FP4 KV-cache layout: packed E2M1 (two values per byte,
-/// even index in the low nibble) with one E4M3 scale per 16 dims
-/// (`amax/6` rounded to E4M3, floored at the smallest positive normal).
+/// BF16 → the V4.1 FP4 KV-cache layout: packed E2M1 (two values per byte, even index in the low nibble) with one E4M3 scale per 16 dims (`amax/6` rounded to E4M3, floored at the smallest positive normal).
 #[cutile::module]
 pub mod quant_fp4_group16_module {
     use crate::kernels::helpers::scale_helpers;
     use cutile::core::*;
 
-    /// Quantizes `[tokens, D]` into packed `q[tokens, D/2]` E2M1 plus
-    /// `scales[tokens, D/16]` E4M3.
+    /// Quantizes `[tokens, D]` into packed `q[tokens, D/2]` E2M1 plus `scales[tokens, D/16]` E4M3.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -145,8 +134,7 @@ pub use quant_fp4_group16_module::quant_fp4_group16;
 pub mod dequant_fp8_group32_module {
     use cutile::core::*;
 
-    /// Multiplies E4M3 data by its per-32 UE8M0 scale value, emitting BF16
-    /// rows of `[tokens, D]`.
+    /// Multiplies E4M3 data by its per-32 UE8M0 scale value, emitting BF16 rows of `[tokens, D]`.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (

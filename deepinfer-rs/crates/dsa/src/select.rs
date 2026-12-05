@@ -1,9 +1,6 @@
 //! DSA top-k token selection and the V3.2 `mscale` constant.
 //!
-//! DeepSeek Sparse Attention (arXiv:2509.07152) keeps only the
-//! `topk_tokens` highest-scoring keys per query. The efficient two-stage
-//! selection of the V3.2 config (selection block 64, 8 pre-selected
-//! survivors per block, global top-k 2048):
+//! DeepSeek Sparse Attention (arXiv:2509.07152) keeps only the `topk_tokens` highest-scoring keys per query. The efficient two-stage selection of the V3.2 config (selection block 64, 8 pre-selected survivors per block, global top-k 2048):
 //!
 //! 1. split the key positions `[0, s_kv)` into blocks of `block_size`;
 //! 2. keep the top `preselect_per_block` entries per block (ties: higher
@@ -13,62 +10,30 @@
 //! 4. return positions sorted ascending, padded with `-1` to exactly `K`
 //!    entries per query.
 //!
-//! Entries with the `-inf` causal-mask sentinel are never selected (they
-//! surface as `-1` padding instead), and the context-extrapolation window
-//! (`extrapolation_window = Some(w)`) restricts the candidates of query
-//! `i` to the last `w` positions ending at `i` (inclusive) before
-//! selection.
+//! Entries with the `-inf` causal-mask sentinel are never selected (they surface as `-1` padding instead), and the context-extrapolation window (`extrapolation_window = Some(w)`) restricts the candidates of query `i` to the last `w` positions ending at `i` (inclusive) before selection.
 //!
 //! ## Exactness of the two-stage selection
 //!
-//! The two-stage result equals the true global top-K iff no single block
-//! contains more than `preselect_per_block` members of the true top-K. A
-//! necessary condition is
-//! `preselect_per_block * ceil(s_kv / block_size) >= K`; it becomes
-//! (probabilistically) sufficient for uncorrelated scores when the
-//! expected number of true-top-K members per block,
-//! `K * block_size / s_kv`, sits well below `preselect_per_block`. For the
-//! V3.2 defaults (block 64, preselect 8, topk 2048) at
-//! `s_kv = 262144` this expectation is `0.5 << 8` and equality holds
-//! (verified by a fixed-seed test below); near the boundary
-//! (`s_kv = 16384`, expectation 8) the pre-selection is intentionally
-//! lossy — the algorithm trades exact top-K for a spatially spread token
-//! budget, which is the upstream behaviour.
+//! The two-stage result equals the true global top-K iff no single block contains more than `preselect_per_block` members of the true top-K. A necessary condition is `preselect_per_block * ceil(s_kv / block_size) >= K`; it becomes (probabilistically) sufficient for uncorrelated scores when the expected number of true-top-K members per block, `K * block_size / s_kv`, sits well below `preselect_per_block`. For the V3.2 defaults (block 64, preselect 8, topk 2048) at `s_kv = 262144` this expectation is `0.5 << 8` and equality holds (verified by a fixed-seed test below); near the boundary (`s_kv = 16384`, expectation 8) the pre-selection is intentionally lossy — the algorithm trades exact top-K for a spatially spread token budget, which is the upstream behaviour.
 
 use crate::config::LightningIndexerConfig;
 use crate::mode::LayerMode;
 use crate::{checked_dim, ensure_scores_valid};
 use deepinfer_core::{ensure, Result};
 
-/// DSA mscale for sparse attention: `0.1 * ln(topk_tokens) + 1`
-/// (the V3.2 "msacle" constant used to rescale sparse-attention logits).
+/// DSA mscale for sparse attention: `0.1 * ln(topk_tokens) + 1` (the V3.2 "msacle" constant used to rescale sparse-attention logits).
 ///
 /// `topk_tokens == 0` yields `-inf` (`ln 0`); callers pass `>= 1`.
 pub fn mscale(topk_tokens: usize) -> f32 {
     (0.1 * (topk_tokens as f64).ln() + 1.0) as f32
 }
 
-/// Selects the top-k key positions per query from a `[s_q, s_kv]` score
-/// matrix, using the two-stage block pre-selection described in the module
-/// docs.
+/// Selects the top-k key positions per query from a `[s_q, s_kv]` score matrix, using the two-stage block pre-selection described in the module docs.
 ///
-/// Returns `[s_q, K]` with `K = min(topk_tokens, s_kv)`: per query, the
-/// selected positions sorted ascending, padded with `-1` to exactly `K`
-/// entries. Scores must be finite or exactly `-inf` (the causal-mask
-/// sentinel; masked entries are never selected). When
-/// `cfg.extrapolation_window == Some(w)`, the candidate keys of the query
-/// at absolute position `p_i = s_kv - s_q + i` are restricted to
-/// `[p_i + 1 - w, p_i]`.
+/// Returns `[s_q, K]` with `K = min(topk_tokens, s_kv)`: per query, the selected positions sorted ascending, padded with `-1` to exactly `K` entries. Scores must be finite or exactly `-inf` (the causal-mask sentinel; masked entries are never selected). When `cfg.extrapolation_window == Some(w)`, the candidate keys of the query at absolute position `p_i = s_kv - s_q + i` are restricted to `[p_i + 1 - w, p_i]`.
 ///
-/// Determinism: ties are broken by the total order
-/// `(score desc, position asc)` and the output is position-sorted, so the
-/// result is a pure function of the inputs.
-pub fn select_top_k(
-    scores: &[f32],
-    s_q: usize,
-    s_kv: usize,
-    cfg: &LightningIndexerConfig,
-) -> Result<Vec<i32>> {
+/// Determinism: ties are broken by the total order `(score desc, position asc)` and the output is position-sorted, so the result is a pure function of the inputs.
+pub fn select_top_k(scores: &[f32], s_q: usize, s_kv: usize, cfg: &LightningIndexerConfig) -> Result<Vec<i32>> {
     let total = checked_dim(s_q, s_kv, "scores length")?;
     ensure!(
         scores.len() == total,
@@ -76,30 +41,16 @@ pub fn select_top_k(
         "scores has {} elements, expected s_q*s_kv = {total}",
         scores.len()
     );
-    ensure!(
-        cfg.block_size >= 1,
-        InvalidArgument,
-        "block_size must be >= 1 (got {})",
-        cfg.block_size
-    );
+    ensure!(cfg.block_size >= 1, InvalidArgument, "block_size must be >= 1 (got {})", cfg.block_size);
     ensure!(
         cfg.preselect_per_block >= 1,
         InvalidArgument,
         "preselect_per_block must be >= 1 (got {})",
         cfg.preselect_per_block
     );
-    ensure!(
-        cfg.topk_tokens >= 1,
-        InvalidArgument,
-        "topk_tokens must be >= 1 (got {})",
-        cfg.topk_tokens
-    );
+    ensure!(cfg.topk_tokens >= 1, InvalidArgument, "topk_tokens must be >= 1 (got {})", cfg.topk_tokens);
     if let Some(w) = cfg.extrapolation_window {
-        ensure!(
-            w >= 1,
-            InvalidArgument,
-            "extrapolation_window must be >= 1 (got {w})"
-        );
+        ensure!(w >= 1, InvalidArgument, "extrapolation_window must be >= 1 (got {w})");
     }
     ensure!(
         s_q <= s_kv,
@@ -161,11 +112,7 @@ pub fn select_top_k(
     Ok(out)
 }
 
-/// Inserts `cand` into `buf`, kept sorted best-first under the total
-/// order `(score desc, position asc)`, bounded to the top `m` — the set
-/// the historical `sort_by(..).truncate(m)` produced (the order is
-/// total, so the top-m set is unique; this only removes the full sort
-/// and the per-call allocation).
+/// Inserts `cand` into `buf`, kept sorted best-first under the total order `(score desc, position asc)`, bounded to the top `m` — the set the historical `sort_by(..).truncate(m)` produced (the order is total, so the top-m set is unique; this only removes the full sort and the per-call allocation).
 fn push_bounded(buf: &mut Vec<(f32, u32)>, m: usize, cand: (f32, u32)) {
     if m == 0 {
         return;
@@ -175,24 +122,18 @@ fn push_bounded(buf: &mut Vec<(f32, u32)>, m: usize, cand: (f32, u32)) {
         // not beat it (strictly better OR equal-with-lower-position is
         // impossible for an existing pair — positions are unique).
         let worst = &buf[m - 1];
-        if !(cand.0.total_cmp(&worst.0) == std::cmp::Ordering::Greater
-            || (cand.0 == worst.0 && cand.1 < worst.1))
-        {
+        if !(cand.0.total_cmp(&worst.0) == std::cmp::Ordering::Greater || (cand.0 == worst.0 && cand.1 < worst.1)) {
             return;
         }
         buf.pop();
     }
     // Insertion point: the prefix of entries strictly better than cand.
-    let idx = buf.partition_point(|e| {
-        e.0.total_cmp(&cand.0) == std::cmp::Ordering::Greater || (e.0 == cand.0 && e.1 < cand.1)
-    });
+    let idx = buf
+        .partition_point(|e| e.0.total_cmp(&cand.0) == std::cmp::Ordering::Greater || (e.0 == cand.0 && e.1 < cand.1));
     buf.insert(idx, cand);
 }
 
-/// Candidate key range `[lo, hi]` (inclusive) for the query at absolute
-/// position `p`: the whole key axis by default, or the last `w`
-/// positions ending at `p` (clamped to the sequence start) under context
-/// extrapolation.
+/// Candidate key range `[lo, hi]` (inclusive) for the query at absolute position `p`: the whole key axis by default, or the last `w` positions ending at `p` (clamped to the sequence start) under context extrapolation.
 fn candidate_window(p: usize, s_kv: usize, extrapolation: Option<usize>) -> (usize, usize) {
     let hi = if s_kv == 0 { 0 } else { s_kv - 1 };
     match extrapolation {
@@ -201,11 +142,7 @@ fn candidate_window(p: usize, s_kv: usize, extrapolation: Option<usize>) -> (usi
     }
 }
 
-/// CSA2 layer-mode selection dispatch (A1): the single entry the runtime
-/// calls per layer. `scores` is the gate-blended `[s_q, s_kv]` score
-/// matrix produced by [`crate::indexer_scores`] (with the `-inf` causal
-/// sentinel); it is read by the selection modes only (`Dsa`/`Cascade`/
-/// `Moba`) and may be empty for `Full`/`Swa`.
+/// CSA2 layer-mode selection dispatch (A1): the single entry the runtime calls per layer. `scores` is the gate-blended `[s_q, s_kv]` score matrix produced by [`crate::indexer_scores`] (with the `-inf` causal sentinel); it is read by the selection modes only (`Dsa`/`Cascade`/ `Moba`) and may be empty for `Full`/`Swa`.
 ///
 /// Per mode:
 /// * [`LayerMode::Dsa`] / [`LayerMode::Cascade`] —
@@ -218,11 +155,7 @@ fn candidate_window(p: usize, s_kv: usize, extrapolation: Option<usize>) -> (usi
 /// * [`LayerMode::Swa`] — the trailing `window` causal positions per
 ///   query, padded to `min(window, s_kv)`.
 ///
-/// Queries are the **suffix** of the KV sequence (query `i` sits at
-/// absolute position `s_kv - s_q + i`), matching the runtime convention
-/// of [`crate::indexer_forward`]. Output shape and determinism contract
-/// match [`select_top_k`]: `[s_q, K]`, positions ascending then `-1`
-/// padding, ties by `(score desc, position asc)`.
+/// Queries are the **suffix** of the KV sequence (query `i` sits at absolute position `s_kv - s_q + i`), matching the runtime convention of [`crate::indexer_forward`]. Output shape and determinism contract match [`select_top_k`]: `[s_q, K]`, positions ascending then `-1` padding, ties by `(score desc, position asc)`.
 ///
 /// # Errors
 /// Same as [`select_top_k`] plus the Moba validations.
@@ -280,28 +213,15 @@ pub fn mode_select(
     }
 }
 
-/// MoBA-style gated block selection (arXiv:2502.13189, study mode — the
-/// [`LayerMode::Moba`] arm of [`mode_select`]): split the key axis into
-/// `blocks` contiguous blocks, score each block for a query by the
+/// MoBA-style gated block selection (arXiv:2502.13189, study mode — the [`LayerMode::Moba`] arm of [`mode_select`]): split the key axis into `blocks` contiguous blocks, score each block for a query by the
 /// **max** finite blended score of its members (the block affinity; the
-/// `-inf` causal sentinel excludes non-causal members), keep the top
-/// `keep` blocks (ties: higher score, then lower block index), and select
-/// the finite-score members of the kept blocks.
+/// `-inf` causal sentinel excludes non-causal members), keep the top `keep` blocks (ties: higher score, then lower block index), and select the finite-score members of the kept blocks.
 ///
-/// Output width `K = min(s_kv, keep * ceil(s_kv / blocks))` — an upper
-/// bound on one row's selection, padded with `-1` as usual.
+/// Output width `K = min(s_kv, keep * ceil(s_kv / blocks))` — an upper bound on one row's selection, padded with `-1` as usual.
 ///
 /// # Errors
-/// [`Error::InvalidArgument`] / [`Error::DimensionMismatch`] /
-/// [`Error::OutOfRange`] on shape or parameter violations;
-/// [`Error::Numerical`] on non-finite-or-`-inf` scores.
-pub fn block_gate_indices(
-    scores: &[f32],
-    s_q: usize,
-    s_kv: usize,
-    blocks: usize,
-    keep: usize,
-) -> Result<Vec<i32>> {
+/// [`Error::InvalidArgument`] / [`Error::DimensionMismatch`] / [`Error::OutOfRange`] on shape or parameter violations; [`Error::Numerical`] on non-finite-or-`-inf` scores.
+pub fn block_gate_indices(scores: &[f32], s_q: usize, s_kv: usize, blocks: usize, keep: usize) -> Result<Vec<i32>> {
     let total = checked_dim(s_q, s_kv, "scores length")?;
     ensure!(
         scores.len() == total,
@@ -309,17 +229,9 @@ pub fn block_gate_indices(
         "scores has {} elements, expected s_q*s_kv = {total}",
         scores.len()
     );
-    ensure!(
-        blocks >= 1,
-        InvalidArgument,
-        "blocks must be >= 1 (got {blocks})"
-    );
+    ensure!(blocks >= 1, InvalidArgument, "blocks must be >= 1 (got {blocks})");
     ensure!(keep >= 1, InvalidArgument, "keep must be >= 1 (got {keep})");
-    ensure!(
-        keep <= blocks,
-        InvalidArgument,
-        "keep ({keep}) must be <= blocks ({blocks})"
-    );
+    ensure!(keep <= blocks, InvalidArgument, "keep ({keep}) must be <= blocks ({blocks})");
     ensure!(
         s_kv <= i32::MAX as usize,
         CapacityExceeded,
@@ -374,10 +286,8 @@ mod tests {
 
     /// Reference: full-sort top-K over the finite candidates of one row.
     fn full_sort_topk(scores: &[f32], s_kv: usize, i: usize, k: usize) -> Vec<i32> {
-        let mut cands: Vec<(f32, u32)> = (0..s_kv)
-            .filter(|&j| scores[i * s_kv + j].is_finite())
-            .map(|j| (scores[i * s_kv + j], j as u32))
-            .collect();
+        let mut cands: Vec<(f32, u32)> =
+            (0..s_kv).filter(|&j| scores[i * s_kv + j].is_finite()).map(|j| (scores[i * s_kv + j], j as u32)).collect();
         cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         cands.truncate(k);
         let mut pos: Vec<i32> = cands.into_iter().map(|(_, j)| j as i32).collect();
@@ -385,8 +295,7 @@ mod tests {
         pos
     }
 
-    /// Causally-clipped random scores with the `-inf` sentinel, the shape
-    /// every branch of the runtime produces.
+    /// Causally-clipped random scores with the `-inf` sentinel, the shape every branch of the runtime produces.
     fn causal_scores(rng: &mut Philox, s_q: usize, s_kv: usize) -> Vec<f32> {
         let mut scores = random_vec(rng, s_q * s_kv, 10.0);
         for i in 0..s_q {
@@ -438,16 +347,10 @@ mod tests {
         let narrow = mode_select(&LayerMode::Dsa { topk: 4 }, &scores, 3, 6, &cfg).unwrap();
         assert_eq!(narrow.len(), 3 * 4);
         for i in 0..3 {
-            let a: std::collections::BTreeSet<i32> = sel[i * 6..(i + 1) * 6]
-                .iter()
-                .copied()
-                .filter(|v| *v >= 0)
-                .collect();
-            let b: std::collections::BTreeSet<i32> = narrow[i * 4..(i + 1) * 4]
-                .iter()
-                .copied()
-                .filter(|v| *v >= 0)
-                .collect();
+            let a: std::collections::BTreeSet<i32> =
+                sel[i * 6..(i + 1) * 6].iter().copied().filter(|v| *v >= 0).collect();
+            let b: std::collections::BTreeSet<i32> =
+                narrow[i * 4..(i + 1) * 4].iter().copied().filter(|v| *v >= 0).collect();
             assert!(b.is_subset(&a), "row {i}: narrow must subset the wide k");
         }
     }
@@ -476,11 +379,7 @@ mod tests {
         for i in 0..3 {
             let p = 8 - 3 + i;
             let row = &sel[i * 4..(i + 1) * 4];
-            let mut want: Vec<i32> = [0usize, 1, 4, 5]
-                .into_iter()
-                .filter(|&j| j <= p)
-                .map(|j| j as i32)
-                .collect();
+            let mut want: Vec<i32> = [0usize, 1, 4, 5].into_iter().filter(|&j| j <= p).map(|j| j as i32).collect();
             want.resize(4, -1);
             assert_eq!(row, &want[..], "row {i}");
         }
@@ -496,14 +395,7 @@ mod tests {
         let cfg = small_cfg(8, 8, 8, None);
         let mut rng = Philox::new(0x50BA, 3);
         let scores = causal_scores(&mut rng, 4, 12);
-        let sel = mode_select(
-            &LayerMode::Moba { blocks: 3, keep: 2 },
-            &scores,
-            4,
-            12,
-            &cfg,
-        )
-        .unwrap();
+        let sel = mode_select(&LayerMode::Moba { blocks: 3, keep: 2 }, &scores, 4, 12, &cfg).unwrap();
         let k_out = 2 * 4;
         assert_eq!(sel.len(), 4 * k_out);
         for i in 0..4 {
@@ -531,19 +423,10 @@ mod tests {
             let cfg = small_cfg(4, 6, 2, None);
             let modes = [
                 LayerMode::Full,
-                LayerMode::Swa {
-                    window: rng.uniform_usize(1, 12),
-                },
-                LayerMode::Dsa {
-                    topk: rng.uniform_usize(1, 6),
-                },
-                LayerMode::Cascade {
-                    topk: rng.uniform_usize(1, 6),
-                },
-                LayerMode::Moba {
-                    blocks: rng.uniform_usize(1, 5),
-                    keep: 1,
-                },
+                LayerMode::Swa { window: rng.uniform_usize(1, 12) },
+                LayerMode::Dsa { topk: rng.uniform_usize(1, 6) },
+                LayerMode::Cascade { topk: rng.uniform_usize(1, 6) },
+                LayerMode::Moba { blocks: rng.uniform_usize(1, 5), keep: 1 },
             ];
             for mode in &modes {
                 if let LayerMode::Moba { blocks, .. } = mode {
@@ -566,11 +449,7 @@ mod tests {
                     let p = s_kv - s_q + i;
                     let row = &sel[i * k_out..(i + 1) * k_out];
                     let split = row.iter().position(|&v| v == -1).unwrap_or(row.len());
-                    ensure!(
-                        row[..split].windows(2).all(|w| w[0] < w[1]),
-                        Internal,
-                        "row {i} not ascending ({mode:?})"
-                    );
+                    ensure!(row[..split].windows(2).all(|w| w[0] < w[1]), Internal, "row {i} not ascending ({mode:?})");
                     ensure!(row[split..].iter().all(|&v| v == -1), Internal, "pad");
                     for &v in &row[..split] {
                         ensure!(v >= 0 && (v as usize) < s_kv, Internal, "range");
@@ -578,11 +457,7 @@ mod tests {
                     }
                 }
                 // Determinism.
-                ensure!(
-                    mode_select(mode, &scores, s_q, s_kv, &cfg)? == sel,
-                    Internal,
-                    "non-deterministic ({mode:?})"
-                );
+                ensure!(mode_select(mode, &scores, s_q, s_kv, &cfg)? == sel, Internal, "non-deterministic ({mode:?})");
             }
             Ok(())
         });
@@ -610,11 +485,7 @@ mod tests {
     #[test]
     fn mscale_values() {
         // 0.1 * ln(2048) + 1 = 1.7624619...
-        assert!(
-            (mscale(2048) - 1.762_461_9).abs() < 1e-6,
-            "{}",
-            mscale(2048)
-        );
+        assert!((mscale(2048) - 1.762_461_9).abs() < 1e-6, "{}", mscale(2048));
         assert_eq!(mscale(1), 1.0); // ln(1) = 0
         assert!((mscale(2) - (1.0 + 0.1 * 2f64.ln() as f32)).abs() < 1e-7);
     }
@@ -623,18 +494,7 @@ mod tests {
     fn hand_case_two_stage_selection() {
         // blocks of 4, preselect 2, topk 3 over 10 keys.
         let cfg = small_cfg(4, 3, 2, None);
-        let scores = [
-            5.0f32,
-            1.0,
-            1.0,
-            1.0,
-            9.0,
-            8.0,
-            0.0,
-            0.0,
-            7.0,
-            f32::NEG_INFINITY,
-        ];
+        let scores = [5.0f32, 1.0, 1.0, 1.0, 9.0, 8.0, 0.0, 0.0, 7.0, f32::NEG_INFINITY];
         let sel = select_top_k(&scores, 1, 10, &cfg).unwrap();
         // Block [0,4): 5@0, 1@1 (ties -> lower positions).
         // Block [4,8): 9@4, 8@5. Block [8,10): 7@8 (-inf never selected).
@@ -789,11 +649,7 @@ mod tests {
             let block = rng.uniform_usize(1, 9);
             let preselect = rng.uniform_usize(1, 9);
             let topk = rng.uniform_usize(1, 12);
-            let extrapolation = if rng.next_f32() < 0.5 {
-                Some(rng.uniform_usize(1, 10))
-            } else {
-                None
-            };
+            let extrapolation = if rng.next_f32() < 0.5 { Some(rng.uniform_usize(1, 10)) } else { None };
             let cfg = small_cfg(block, topk, preselect, extrapolation);
             let s_q = rng.uniform_usize(1, 5);
             let s_kv = s_q + rng.uniform_usize(0, 55);
@@ -813,11 +669,7 @@ mod tests {
                 let split = row.iter().position(|&v| v == -1).unwrap_or(row.len());
                 let (valid, pad) = (&row[..split], &row[split..]);
                 ensure!(pad.iter().all(|&v| v == -1), Internal, "pad not all -1");
-                ensure!(
-                    valid.windows(2).all(|w| w[0] < w[1]),
-                    Internal,
-                    "row {i} not ascending: {valid:?}"
-                );
+                ensure!(valid.windows(2).all(|w| w[0] < w[1]), Internal, "row {i} not ascending: {valid:?}");
                 for &p in valid {
                     let p = p as usize;
                     ensure!(p < s_kv, Internal, "position {p} out of range");

@@ -1,9 +1,6 @@
 //! Bit-exact codecs for low-precision floating point formats.
 //!
-//! These are *reference* codecs: every conversion is bit-exact and
-//! deterministic (round-to-nearest-even), matching the semantics of the
-//! formats used by DeepSeek's kernels (DeepGEMM FP8 GEMMs, FlashMLA V4.1
-//! FP8/FP4 KV caches, MX-style UE8M0 scales).
+//! These are *reference* codecs: every conversion is bit-exact and deterministic (round-to-nearest-even), matching the semantics of the formats used by DeepSeek's kernels (DeepGEMM FP8 GEMMs, FlashMLA V4.1 FP8/FP4 KV caches, MX-style UE8M0 scales).
 //!
 //! * `BF16` / `F16` — standard IEEE truncations with RNE.
 //! * `E4M3` — OCP E4M3FN (no ±inf, max finite 448).
@@ -121,9 +118,7 @@ pub fn e4m3_to_f32(v: u8) -> f32 {
 
 /// Converts `f32` to OCP E4M3FN with round-to-nearest-even.
 ///
-/// `saturate` controls out-of-range behaviour: `true` clamps to ±448
-/// (the quantization policy used by DeepSeek's FP8 kernels), `false`
-/// maps overflow to the NaN encoding.
+/// `saturate` controls out-of-range behaviour: `true` clamps to ±448 (the quantization policy used by DeepSeek's FP8 kernels), `false` maps overflow to the NaN encoding.
 #[inline]
 pub fn f32_to_e4m3_rne(x: f32, saturate: bool) -> u8 {
     let sign = if x.is_sign_negative() { 1u8 } else { 0 };
@@ -133,11 +128,7 @@ pub fn f32_to_e4m3_rne(x: f32, saturate: bool) -> u8 {
     let a = x.abs();
     if a >= 448.0 {
         // Anything that would round to 512 (the NaN slot) is clamped.
-        return if saturate {
-            (sign << 7) | 0x7E
-        } else {
-            (sign << 7) | 0x7F
-        };
+        return if saturate { (sign << 7) | 0x7E } else { (sign << 7) | 0x7F };
     }
     if a < 0.015_625 {
         // 2^-6: subnormal region, step 2^-9.
@@ -163,17 +154,12 @@ pub fn f32_to_e4m3_rne(x: f32, saturate: bool) -> u8 {
         e4 += 1;
     }
     if e4 > 15 {
-        return if saturate {
-            (sign << 7) | 0x7E
-        } else {
-            (sign << 7) | 0x7F
-        };
+        return if saturate { (sign << 7) | 0x7E } else { (sign << 7) | 0x7F };
     }
     (sign << 7) | ((e4 as u8) << 3) | (m as u8)
 }
 
-/// Converts an OCP E5M2 byte to `f32` (exact). Layout: 1 sign, 5
-/// exponent (bias 15), 2 mantissa bits; subnormal step `2^-16`.
+/// Converts an OCP E5M2 byte to `f32` (exact). Layout: 1 sign, 5 exponent (bias 15), 2 mantissa bits; subnormal step `2^-16`.
 #[inline]
 pub fn e5m2_to_f32(v: u8) -> f32 {
     let sign = ((v >> 7) & 1) as u32;
@@ -191,9 +177,7 @@ pub fn e5m2_to_f32(v: u8) -> f32 {
 
 /// Converts `f32` to OCP E5M2 with round-to-nearest-even.
 ///
-/// Values beyond the RNE overflow threshold (61440, midpoint of 57344 and
-/// 65536) become ±inf unless `saturate` is set, in which case they clamp to
-/// ±57344.
+/// Values beyond the RNE overflow threshold (61440, midpoint of 57344 and 65536) become ±inf unless `saturate` is set, in which case they clamp to ±57344.
 #[inline]
 pub fn f32_to_e5m2_rne(x: f32, saturate: bool) -> u8 {
     let sign = if x.is_sign_negative() { 1u8 } else { 0 };
@@ -205,11 +189,7 @@ pub fn f32_to_e5m2_rne(x: f32, saturate: bool) -> u8 {
     }
     let a = x.abs();
     if a >= 61440.0 {
-        return if saturate {
-            (sign << 7) | 0x7B
-        } else {
-            (sign << 7) | 0x7C
-        };
+        return if saturate { (sign << 7) | 0x7B } else { (sign << 7) | 0x7C };
     }
     if a < 6.103_515_6e-5 {
         // 2^-14: subnormal region, step 2^-16 (2-bit mantissa).
@@ -233,19 +213,14 @@ pub fn f32_to_e5m2_rne(x: f32, saturate: bool) -> u8 {
         e5 += 1;
     }
     if e5 > 30 {
-        return if saturate {
-            (sign << 7) | 0x7B
-        } else {
-            (sign << 7) | 0x7C
-        };
+        return if saturate { (sign << 7) | 0x7B } else { (sign << 7) | 0x7C };
     }
     (sign << 7) | ((e5 as u8) << 2) | (m as u8)
 }
 
 /// Converts an E8M0 byte to `f32`: `2^(v-127)`, with `0xFF` mapping to NaN.
 ///
-/// E8M0 has no zero and no negative values — it exists purely as a
-/// power-of-two scale factor in MX / DeepGEMM recipes.
+/// E8M0 has no zero and no negative values — it exists purely as a power-of-two scale factor in MX / DeepGEMM recipes.
 #[inline]
 pub fn e8m0_to_f32(v: u8) -> f32 {
     if v == 0xFF {
@@ -264,21 +239,16 @@ pub fn e8m0_to_f32(v: u8) -> f32 {
 pub enum E8M0Round {
     /// Round down (towards zero) — may under-cover the value.
     Floor,
-    /// Round up (away from zero) — guarantees the quantized value stays
-    /// inside the E4M3 representable range. This is the policy used by
-    /// DeepSeek's "round_sf" scale selection.
+    /// Round up (away from zero) — guarantees the quantized value stays inside the E4M3 representable range. This is the policy used by DeepSeek's "round_sf" scale selection.
     Ceil,
 }
 
 /// Converts a strictly positive, finite `f32` scale to an E8M0 byte.
 ///
-/// Returns an error for NaN / non-positive inputs (E8M0 cannot represent
-/// them — callers should clamp first, e.g. `amax.max(tiny)`).
+/// Returns an error for NaN / non-positive inputs (E8M0 cannot represent them — callers should clamp first, e.g. `amax.max(tiny)`).
 pub fn f32_to_e8m0(x: f32, round: E8M0Round) -> Result<u8, crate::Error> {
     if !x.is_finite() || x <= 0.0 {
-        return Err(crate::Error::Numerical(format!(
-            "e8m0 scale must be finite and positive, got {x}"
-        )));
+        return Err(crate::Error::Numerical(format!("e8m0 scale must be finite and positive, got {x}")));
     }
     let l2 = (x as f64).log2();
     let e = match round {

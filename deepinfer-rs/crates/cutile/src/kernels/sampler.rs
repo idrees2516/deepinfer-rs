@@ -1,13 +1,11 @@
-//! Sampling kernels: two-stage exact argmax with ties → lowest index,
-//! mirroring `deepinfer-sampler`'s greedy semantics.
+//! Sampling kernels: two-stage exact argmax with ties → lowest index, mirroring `deepinfer-sampler`'s greedy semantics.
 
 /// Stage 1: per-block argmax over BF16 logits.
 #[cutile::module]
 pub mod argmax_blocks_bf16_module {
     use cutile::core::*;
 
-    /// Per CTA (block of `BLOCK_SIZE` logits): writes the block max and the
-    /// lowest matching index. Out-of-range lanes score `-inf`.
+    /// Per CTA (block of `BLOCK_SIZE` logits): writes the block max and the lowest matching index. Out-of-range lanes score `-inf`.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -23,25 +21,21 @@ pub mod argmax_blocks_bf16_module {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let block = pid.0;
 
-        let lg_bf: Tile<bf16, { [BLOCK_SIZE] }> =
-            logits.partition(const_shape![BLOCK_SIZE]).load([block]);
+        let lg_bf: Tile<bf16, { [BLOCK_SIZE] }> = logits.partition(const_shape![BLOCK_SIZE]).load([block]);
         let lg: Tile<f32, { [BLOCK_SIZE] }> = convert_tile(lg_bf);
 
         let base: i32 = block * BLOCK_SIZE;
         let indices: Tile<i32, { [BLOCK_SIZE] }> =
             iota(const_shape![BLOCK_SIZE]) + broadcast_scalar(base, const_shape![BLOCK_SIZE]);
-        let valid: Tile<bool, { [BLOCK_SIZE] }> =
-            lt_tile(indices, broadcast_scalar(len, const_shape![BLOCK_SIZE]));
-        let neg_inf: Tile<f32, { [BLOCK_SIZE] }> = constant(0.0f32, const_shape![BLOCK_SIZE])
-            - constant(1.0e30f32, const_shape![BLOCK_SIZE]);
+        let valid: Tile<bool, { [BLOCK_SIZE] }> = lt_tile(indices, broadcast_scalar(len, const_shape![BLOCK_SIZE]));
+        let neg_inf: Tile<f32, { [BLOCK_SIZE] }> =
+            constant(0.0f32, const_shape![BLOCK_SIZE]) - constant(1.0e30f32, const_shape![BLOCK_SIZE]);
         let masked: Tile<f32, { [BLOCK_SIZE] }> = select(valid, lg, neg_inf);
 
         let m: Tile<f32, { [1] }> = reduce_max(masked, 0i32);
         let m_s: f32 = tile_to_scalar(m.reshape(const_shape![]));
-        let is_max: Tile<bool, { [BLOCK_SIZE] }> =
-            eq_tile(masked, broadcast_scalar(m_s, const_shape![BLOCK_SIZE]));
-        let int_max: Tile<i32, { [BLOCK_SIZE] }> =
-            broadcast_scalar(2147483647i32, const_shape![BLOCK_SIZE]);
+        let is_max: Tile<bool, { [BLOCK_SIZE] }> = eq_tile(masked, broadcast_scalar(m_s, const_shape![BLOCK_SIZE]));
+        let int_max: Tile<i32, { [BLOCK_SIZE] }> = broadcast_scalar(2147483647i32, const_shape![BLOCK_SIZE]);
         let cand: Tile<i32, { [BLOCK_SIZE] }> = select(is_max, indices, int_max);
         let idx: Tile<i32, { [1] }> = reduce_min(cand, 0i32);
         let idx_s: i32 = tile_to_scalar(idx.reshape(const_shape![]));
@@ -58,8 +52,7 @@ pub use argmax_blocks_bf16_module::argmax_blocks_bf16;
 pub mod argmax_final_module {
     use cutile::core::*;
 
-    /// Reduces `NB` `(block_max, block_idx)` pairs into the global argmax;
-    /// ties resolve to the lowest index. Launch grid `(1, 1, 1)`.
+    /// Reduces `NB` `(block_max, block_idx)` pairs into the global argmax; ties resolve to the lowest index. Launch grid `(1, 1, 1)`.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (

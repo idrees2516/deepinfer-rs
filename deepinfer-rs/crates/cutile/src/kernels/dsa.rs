@@ -1,9 +1,6 @@
-//! DSA (DeepSeek Sparse Attention) kernels: the "thunder" weighted-ReLU
-//! MQA indexer and the exact two-stage top-K selection.
+//! DSA (DeepSeek Sparse Attention) kernels: the "thunder" weighted-ReLU MQA indexer and the exact two-stage top-K selection.
 //!
-//! Selection order is `(score desc, position asc)` — bit-identical to the
-//! CPU reference — and the output positions are **ascending**, padded with
-//! `-1` to exactly `K = min(topk_tokens, s_kv)`:
+//! Selection order is `(score desc, position asc)` — bit-identical to the CPU reference — and the output positions are **ascending**, padded with `-1` to exactly `K = min(topk_tokens, s_kv)`:
 //!
 //! * Stage 1 ([`dsa_block_preselect`]) keeps the top `P` entries per 64-key
 //!   block, written *position-sorted* within each block's `P` slots, so the
@@ -19,9 +16,7 @@
 pub mod thunder_logits_module {
     use cutile::core::*;
 
-    /// Weighted-ReLU MQA scoring over `q_flat: [s, H*D]`,
-    /// `k_flat: [n, H*D]`, `w: [s, H]` (BF16 data, F32 weights).
-    /// Accumulates in F32; `out: [s, n]` F32.
+    /// Weighted-ReLU MQA scoring over `q_flat: [s, H*D]`, `k_flat: [n, H*D]`, `w: [s, H]` (BF16 data, F32 weights). Accumulates in F32; `out: [s, n]` F32.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -63,10 +58,7 @@ pub use thunder_logits_module::thunder_logits;
 pub mod dsa_block_preselect_module {
     use cutile::core::*;
 
-    /// Per CTA `(query, block)`: keeps the top `P` scores of the block by
-    /// `(score desc, pos asc)`, then writes them to
-    /// `surv_s[q, block*P .. block*P+P]` / `surv_i[...]` in ascending
-    /// position order (missing entries: score `-inf`, index `-1`).
+    /// Per CTA `(query, block)`: keeps the top `P` scores of the block by `(score desc, pos asc)`, then writes them to `surv_s[q, block*P .. block*P+P]` / `surv_i[...]` in ascending position order (missing entries: score `-inf`, index `-1`).
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -84,13 +76,12 @@ pub mod dsa_block_preselect_module {
         let block = pid.1;
 
         let sc: Tile<f32, { [1, 64] }> = scores.partition(const_shape![1, 64]).load([q, block]);
-        let pos: Tile<i32, { [1, 64] }> = iota(const_shape![64]).reshape(const_shape![1, 64])
-            + broadcast_scalar(block * 64, const_shape![1, 64]);
+        let pos: Tile<i32, { [1, 64] }> =
+            iota(const_shape![64]).reshape(const_shape![1, 64]) + broadcast_scalar(block * 64, const_shape![1, 64]);
         // Out-of-window lanes score -inf.
         let neg_inf: Tile<f32, { [1, 64] }> =
             constant(0.0f32, const_shape![1, 64]) - constant(1.0e30f32, const_shape![1, 64]);
-        let lane_ok: Tile<bool, { [1, 64] }> =
-            lt_tile(pos, broadcast_scalar(s_kv, const_shape![1, 64]));
+        let lane_ok: Tile<bool, { [1, 64] }> = lt_tile(pos, broadcast_scalar(s_kv, const_shape![1, 64]));
         let sc: Tile<f32, { [1, 64] }> = select(lane_ok, sc, neg_inf);
 
         // Mark the top-P lanes (ties: lowest position wins — the eq-mark
@@ -100,9 +91,8 @@ pub mod dsa_block_preselect_module {
             let masked: Tile<f32, { [1, 64] }> = select(taken, neg_inf, sc);
             let m: Tile<f32, { [1] }> = reduce_max(masked, 1i32);
             let m_s: f32 = tile_to_scalar(m.reshape(const_shape![]));
-            let is_top: Tile<bool, { [1, 64] }> =
-                eq_tile(masked, broadcast_scalar(m_s, const_shape![1, 64]))
-                    & eq_tile(taken, constant(false, const_shape![1, 64]));
+            let is_top: Tile<bool, { [1, 64] }> = eq_tile(masked, broadcast_scalar(m_s, const_shape![1, 64]))
+                & eq_tile(taken, constant(false, const_shape![1, 64]));
             taken = taken | is_top;
         }
 
@@ -114,24 +104,18 @@ pub mod dsa_block_preselect_module {
         let ss_base: PointerTile<*mut f32, { [] }> = pointer_to_tile(cast_mut(surv_s.as_ptr()));
         let si_base: PointerTile<*mut i32, { [] }> = pointer_to_tile(cast_mut(surv_i.as_ptr()));
         let p_idx: Tile<i32, { [P] }> = iota(const_shape![P]);
-        let ss_ptrs: PointerTile<*mut f32, { [P] }> = ss_base
-            .reshape(const_shape![1])
-            .broadcast(const_shape![P])
-            .offset_tile(p_idx);
-        let si_ptrs: PointerTile<*mut i32, { [P] }> = si_base
-            .reshape(const_shape![1])
-            .broadcast(const_shape![P])
-            .offset_tile(p_idx);
+        let ss_ptrs: PointerTile<*mut f32, { [P] }> =
+            ss_base.reshape(const_shape![1]).broadcast(const_shape![P]).offset_tile(p_idx);
+        let si_ptrs: PointerTile<*mut i32, { [P] }> =
+            si_base.reshape(const_shape![1]).broadcast(const_shape![P]).offset_tile(p_idx);
 
         let mut sel_pos: Tile<i32, { [P] }> = broadcast_scalar(-1i32, const_shape![P]);
         let mut sel_sc: Tile<f32, { [P] }> = broadcast_scalar(-1.0e30f32, const_shape![P]);
         for j in 0i32..P {
-            let cand: Tile<i32, { [1, 64] }> =
-                select(taken & eq_tile(written, false_t), pos, int_max);
+            let cand: Tile<i32, { [1, 64] }> = select(taken & eq_tile(written, false_t), pos, int_max);
             let mp: Tile<i32, { [1] }> = reduce_min(cand, 1i32);
             let mp_s: i32 = tile_to_scalar(mp.reshape(const_shape![]));
-            let is_min: Tile<bool, { [1, 64] }> =
-                eq_tile(cand, broadcast_scalar(mp_s, const_shape![1, 64]));
+            let is_min: Tile<bool, { [1, 64] }> = eq_tile(cand, broadcast_scalar(mp_s, const_shape![1, 64]));
             written = written | is_min;
             let sc_here: Tile<f32, { [1, 64] }> = select(is_min, sc, neg_inf);
             let sv: Tile<f32, { [1] }> = reduce_max(sc_here, 1i32);
@@ -143,34 +127,17 @@ pub mod dsa_block_preselect_module {
             sel_sc = select(one_hot, broadcast_scalar(sv_s, const_shape![P]), sel_sc);
         }
         let _: Token = unsafe {
-            store_ptr_tko(
-                ss_ptrs,
-                sel_sc,
-                ordering::Weak,
-                None::<scope::TileBlock>,
-                None,
-                None::<Token>,
-                Latency::<0>,
-            )
+            store_ptr_tko(ss_ptrs, sel_sc, ordering::Weak, None::<scope::TileBlock>, None, None::<Token>, Latency::<0>)
         };
         let _: Token = unsafe {
-            store_ptr_tko(
-                si_ptrs,
-                sel_pos,
-                ordering::Weak,
-                None::<scope::TileBlock>,
-                None,
-                None::<Token>,
-                Latency::<0>,
-            )
+            store_ptr_tko(si_ptrs, sel_pos, ordering::Weak, None::<scope::TileBlock>, None, None::<Token>, Latency::<0>)
         };
     }
 }
 
 pub use dsa_block_preselect_module::dsa_block_preselect;
 
-/// Stage 2: exact top-K over the survivor stream (bit-constructed
-/// threshold), compacted in stream order (= ascending positions).
+/// Stage 2: exact top-K over the survivor stream (bit-constructed threshold), compacted in stream order (= ascending positions).
 #[cutile::module]
 pub mod dsa_topk_select_module {
     use cutile::core::*;
@@ -180,17 +147,12 @@ pub mod dsa_topk_select_module {
         let bits: Tile<u32, { [1, ST] }> = bitcast(sc);
         let sign_hi: Tile<u32, { [1, ST] }> = broadcast_scalar(2147483648u32, const_shape![1, ST]);
         let neg: Tile<bool, { [1, ST] }> = cmpi(bits, sign_hi, predicate::GreaterThanOrEqual);
-        let flipped: Tile<u32, { [1, ST] }> =
-            xori(bits, broadcast_scalar(4294967295u32, const_shape![1, ST]));
+        let flipped: Tile<u32, { [1, ST] }> = xori(bits, broadcast_scalar(4294967295u32, const_shape![1, ST]));
         let positive: Tile<u32, { [1, ST] }> = ori(bits, sign_hi);
         select(neg, flipped, positive)
     }
 
-    /// Per CTA (query): finds the k-th largest survivor score, then writes
-    /// the selected positions to `out[q, 0..K]` in ascending order
-    /// (`-1` padding when fewer than `K` keys exist; `out` is pre-filled
-    /// with `-1` by the caller). Grid `(queries,)` via the `[1, K]` output
-    /// partition.
+    /// Per CTA (query): finds the k-th largest survivor score, then writes the selected positions to `out[q, 0..K]` in ascending order (`-1` padding when fewer than `K` keys exist; `out` is pre-filled with `-1` by the caller). Grid `(queries,)` via the `[1, K]` output partition.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -255,39 +217,29 @@ pub mod dsa_topk_select_module {
         for t in 0i32..n_tiles {
             let sc: Tile<f32, { [1, ST] }> = surv_s.partition(const_shape![1, ST]).load([q, t]);
             let pos: Tile<i32, { [1, ST] }> = surv_i.partition(const_shape![1, ST]).load([q, t]);
-            let lane: Tile<i32, { [1, ST] }> = iota(const_shape![ST]).reshape(const_shape![1, ST])
-                + broadcast_scalar(t * ST, const_shape![1, ST]);
-            let lane_ok: Tile<bool, { [1, ST] }> =
-                lt_tile(lane, broadcast_scalar(nslots, const_shape![1, ST]));
+            let lane: Tile<i32, { [1, ST] }> =
+                iota(const_shape![ST]).reshape(const_shape![1, ST]) + broadcast_scalar(t * ST, const_shape![1, ST]);
+            let lane_ok: Tile<bool, { [1, ST] }> = lt_tile(lane, broadcast_scalar(nslots, const_shape![1, ST]));
 
             // Tail lanes: key 0 (below everything real) and position -1,
             // so they only ever fill padding slots.
             let key: Tile<u32, { [1, ST] }> = key_of::<ST>(sc);
             let zero_u: Tile<u32, { [1, ST] }> = broadcast_scalar(0u32, const_shape![1, ST]);
             let key: Tile<u32, { [1, ST] }> = select(lane_ok, key, zero_u);
-            let pos: Tile<i32, { [1, ST] }> =
-                select(lane_ok, pos, broadcast_scalar(-1i32, const_shape![1, ST]));
+            let pos: Tile<i32, { [1, ST] }> = select(lane_ok, pos, broadcast_scalar(-1i32, const_shape![1, ST]));
 
             let th_t: Tile<u32, { [1, ST] }> = broadcast_scalar(thresh, const_shape![1, ST]);
             let gt: Tile<bool, { [1, ST] }> = cmpi(key, th_t, predicate::GreaterThan);
             let eq: Tile<bool, { [1, ST] }> = eq_tile(key, th_t) & lane_ok;
-            let eq_rank: Tile<i32, { [1, ST] }> =
-                scan_sum(select(eq, one_i, zero_i), 1i32, reverse::Forward, 0i32);
-            let eq_ok: Tile<bool, { [1, ST] }> = eq
-                & lt_tile(
-                    eq_rank,
-                    broadcast_scalar(need_eq - eq_taken + 1, const_shape![1, ST]),
-                );
+            let eq_rank: Tile<i32, { [1, ST] }> = scan_sum(select(eq, one_i, zero_i), 1i32, reverse::Forward, 0i32);
+            let eq_ok: Tile<bool, { [1, ST] }> =
+                eq & lt_tile(eq_rank, broadcast_scalar(need_eq - eq_taken + 1, const_shape![1, ST]));
             let sel: Tile<bool, { [1, ST] }> = gt | eq_ok;
 
-            let rank: Tile<i32, { [1, ST] }> =
-                scan_sum(select(sel, one_i, zero_i), 1i32, reverse::Forward, 0i32);
-            let dst: Tile<i32, { [1, ST] }> =
-                rank + broadcast_scalar(base - 1, const_shape![1, ST]);
-            let out_ptrs: PointerTile<*mut i32, { [1, ST] }> = ob
-                .reshape(const_shape![1, 1])
-                .broadcast(const_shape![1, ST])
-                .offset_tile(dst);
+            let rank: Tile<i32, { [1, ST] }> = scan_sum(select(sel, one_i, zero_i), 1i32, reverse::Forward, 0i32);
+            let dst: Tile<i32, { [1, ST] }> = rank + broadcast_scalar(base - 1, const_shape![1, ST]);
+            let out_ptrs: PointerTile<*mut i32, { [1, ST] }> =
+                ob.reshape(const_shape![1, 1]).broadcast(const_shape![1, ST]).offset_tile(dst);
             let _: Token = unsafe {
                 store_ptr_tko(
                     out_ptrs,

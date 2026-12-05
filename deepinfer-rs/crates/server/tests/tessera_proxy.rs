@@ -1,8 +1,4 @@
-//! Tessera proxy route tests: boot the real server with a configured
-//! tessera sidecar (the zero-model mock binary from
-//! `deepinfer-tessera`, built on demand) and drive the proxying rules
-//! end-to-end — model-matched routing, native passthrough, streaming
-//! relay and startup failure.
+//! Tessera proxy route tests: boot the real server with a configured tessera sidecar (the zero-model mock binary from `deepinfer-tessera`, built on demand) and drive the proxying rules end-to-end — model-matched routing, native passthrough, streaming relay and startup failure.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -17,22 +13,14 @@ use deepinfer_server::engine::CpuTokenEngine;
 use deepinfer_server::metrics;
 use deepinfer_server::Server;
 
-/// The mock sidecar binary, built on demand (dev environments run
-/// under cargo; the `CARGO` env var carries its path).
+/// The mock sidecar binary, built on demand (dev environments run under cargo; the `CARGO` env var carries its path).
 fn mock_binary() -> Option<PathBuf> {
-    let bin =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-tessera-serve");
+    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-tessera-serve");
     if bin.exists() {
         return Some(bin);
     }
     let built = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "-p",
-            "deepinfer-tessera",
-            "--bin",
-            "mock-tessera-serve",
-        ])
+        .args(["build", "-p", "deepinfer-tessera", "--bin", "mock-tessera-serve"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -79,10 +67,7 @@ impl TestServer {
         )
         .expect("server start");
         let port = server.local_addr().port();
-        Some(TestServer {
-            server: Some(server),
-            port,
-        })
+        Some(TestServer { server: Some(server), port })
     }
 
     fn connect(&self) -> TcpStream {
@@ -112,15 +97,8 @@ fn post(ts: &TestServer, path: &str, body: &str) -> (u16, String) {
     .expect("write");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read");
-    let status = raw
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = raw
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
+    let status = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
 }
 
@@ -140,11 +118,8 @@ fn model_matched_requests_proxy_to_the_sidecar() {
         eprintln!("skipping: mock sidecar not buildable");
         return;
     };
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"qwen3-0.6b","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"qwen3-0.6b","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("mock completion from qwen3-0.6b"), "{body}");
     ts.stop();
@@ -156,11 +131,8 @@ fn native_model_requests_stay_native() {
         eprintln!("skipping: mock sidecar not buildable");
         return;
     };
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 200, "{body}");
     // The native tiny engine answers — not the mock's canned text.
     assert!(!body.contains("mock completion"), "{body}");
@@ -191,8 +163,7 @@ fn streamed_requests_relay_as_sse() {
         return;
     };
     let mut stream = ts.connect();
-    let body =
-        r#"{"model":"qwen3-0.6b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let body = r#"{"model":"qwen3-0.6b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         &mut stream,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -217,11 +188,7 @@ fn completions_route_proxies_too() {
         eprintln!("skipping: mock sidecar not buildable");
         return;
     };
-    let (status, body) = post(
-        &ts,
-        "/v1/completions",
-        r#"{"model":"qwen3-0.6b","prompt":"hi"}"#,
-    );
+    let (status, body) = post(&ts, "/v1/completions", r#"{"model":"qwen3-0.6b","prompt":"hi"}"#);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("mock completion"), "{body}");
     ts.stop();
@@ -234,11 +201,7 @@ fn health_stays_native_with_a_sidecar() {
         return;
     };
     let mut stream = ts.connect();
-    write!(
-        &mut stream,
-        "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
-    )
-    .expect("write");
+    write!(&mut stream, "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").expect("write");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read");
     assert!(raw.contains("200"), "{raw}");
@@ -269,16 +232,8 @@ fn a_sidecar_that_never_answers_fails_startup() {
         ..ServerConfig::default()
     };
     cfg.validate().unwrap();
-    let started = Server::start(
-        cfg,
-        Box::new(CpuTokenEngine::new(model)),
-        tok,
-        eos,
-        vocab_bytes,
-        metrics::shared(),
-        "cpu",
-        None,
-    );
+    let started =
+        Server::start(cfg, Box::new(CpuTokenEngine::new(model)), tok, eos, vocab_bytes, metrics::shared(), "cpu", None);
     match started {
         Err(e) => assert!(e.to_string().contains("tessera"), "{e}"),
         Ok(server) => {
@@ -308,16 +263,8 @@ fn dead_binary_fails_startup_fast() {
         ..ServerConfig::default()
     };
     cfg.validate().unwrap();
-    let started = Server::start(
-        cfg,
-        Box::new(CpuTokenEngine::new(model)),
-        tok,
-        eos,
-        vocab_bytes,
-        metrics::shared(),
-        "cpu",
-        None,
-    );
+    let started =
+        Server::start(cfg, Box::new(CpuTokenEngine::new(model)), tok, eos, vocab_bytes, metrics::shared(), "cpu", None);
     assert!(started.is_err());
     // Leave the harness time to observe children are gone.
     std::thread::sleep(Duration::from_millis(50));

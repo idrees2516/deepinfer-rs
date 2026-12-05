@@ -7,8 +7,7 @@
 //!   target taken from the device's own `gcnArchName` (e.g. `gfx942`,
 //!   `gfx950`), so the same binary serves whatever ROCm GPU it meets.
 //!
-//! All raw handles are owned types with `Drop`; contexts are process-lifetime
-//! (CUDA primary contexts are intentionally retained — see `Device` docs).
+//! All raw handles are owned types with `Drop`; contexts are process-lifetime (CUDA primary contexts are intentionally retained — see `Device` docs).
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -40,11 +39,9 @@ impl Backend {
 /// Detected device architecture (drives JIT flags).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuArch {
-    /// NVIDIA compute capability, e.g. (10, 0) for B200/GB200 NVL72 or
-    /// (10, 3) for B300/GB300 Blackwell Ultra.
+    /// NVIDIA compute capability, e.g. (10, 0) for B200/GB200 NVL72 or (10, 3) for B300/GB300 Blackwell Ultra.
     Sm(u32, u32),
-    /// AMD GCN arch name, e.g. `gfx942` (MI300X/MI325X class) or `gfx950`
-    /// (MI350 class). Suffixes after `:` are stripped.
+    /// AMD GCN arch name, e.g. `gfx942` (MI300X/MI325X class) or `gfx950` (MI350 class). Suffixes after `:` are stripped.
     Gfx(String),
 }
 
@@ -57,10 +54,7 @@ impl GpuArch {
         }
     }
 
-    /// NVRTC `--gpu-architecture` flag. We emit plain `sm_XXX` CUBIN targets:
-    /// our kernels use portable `mma.sync` (no arch-specific instructions),
-    /// so no `a`/`f` suffix is required. Switch to `sm_100a`-style targets
-    /// when the tcgen05 path lands (docs/GPU.md "Upgrade paths").
+    /// NVRTC `--gpu-architecture` flag. We emit plain `sm_XXX` CUBIN targets: our kernels use portable `mma.sync` (no arch-specific instructions), so no `a`/`f` suffix is required. Switch to `sm_100a`-style targets when the tcgen05 path lands (docs/GPU.md "Upgrade paths").
     pub fn nvrtc_flag(&self) -> String {
         match self {
             GpuArch::Sm(maj, min) => format!("--gpu-architecture=sm_{maj}{min}"),
@@ -68,9 +62,7 @@ impl GpuArch {
         }
     }
 
-    /// Fallback PTX flag when the local NVRTC is older than the device
-    /// (e.g. CUDA 12.8 NVRTC meeting a B300): compile `compute_XXX` PTX and
-    /// let the driver JIT it.
+    /// Fallback PTX flag when the local NVRTC is older than the device (e.g. CUDA 12.8 NVRTC meeting a B300): compile `compute_XXX` PTX and let the driver JIT it.
     pub fn nvrtc_ptx_flag(&self) -> Option<String> {
         match self {
             GpuArch::Sm(maj, min) => Some(format!("--gpu-architecture=compute_{maj}{min}")),
@@ -128,9 +120,7 @@ pub struct Gpu {
 
 impl std::fmt::Debug for Gpu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Gpu")
-            .field("backend", &self.inner.backend)
-            .finish()
+        f.debug_struct("Gpu").field("backend", &self.inner.backend).finish()
     }
 }
 
@@ -156,28 +146,12 @@ impl Gpu {
                 let r = unsafe { (c.init)(cuda::CU_INIT_FLAGS) };
                 ensure!(r == 0, Internal, "cuInit: {}", c.error_string(r));
                 let rtc = nvrtc::Nvrtc::load().ok();
-                Ok(Gpu {
-                    inner: Arc::new(GpuInner {
-                        backend,
-                        cuda: Some(c),
-                        hip: None,
-                        nvrtc: rtc,
-                        hiprtc: None,
-                    }),
-                })
+                Ok(Gpu { inner: Arc::new(GpuInner { backend, cuda: Some(c), hip: None, nvrtc: rtc, hiprtc: None }) })
             }
             Backend::Hip => {
                 let h = hip::Hip::load()?;
                 let rtc = hiprtc::HipRtc::load().ok();
-                Ok(Gpu {
-                    inner: Arc::new(GpuInner {
-                        backend,
-                        cuda: None,
-                        hip: Some(h),
-                        nvrtc: None,
-                        hiprtc: rtc,
-                    }),
-                })
+                Ok(Gpu { inner: Arc::new(GpuInner { backend, cuda: None, hip: Some(h), nvrtc: None, hiprtc: rtc }) })
             }
         }
     }
@@ -221,16 +195,10 @@ impl Gpu {
         Ok(n.max(0) as usize)
     }
 
-    /// Open a device by ordinal (retains its primary context on CUDA — kept
-    /// for the process lifetime, which is the right trade-off for an
-    /// inference server and removes a class of use-after-release bugs).
+    /// Open a device by ordinal (retains its primary context on CUDA — kept for the process lifetime, which is the right trade-off for an inference server and removes a class of use-after-release bugs).
     pub fn device(&self, ordinal: usize) -> Result<Device> {
         let count = self.device_count()?;
-        ensure!(
-            ordinal < count,
-            InvalidArgument,
-            "device ordinal out of range"
-        );
+        ensure!(ordinal < count, InvalidArgument, "device ordinal out of range");
         match (&self.inner.cuda, &self.inner.hip) {
             (Some(c), _) => {
                 let mut dev: i32 = 0;
@@ -246,12 +214,7 @@ impl Gpu {
                     let mut v: i32 = 0;
                     // SAFETY: valid out-pointer; valid device.
                     let r = unsafe { (c.device_get_attribute)(&mut v, a, dev) };
-                    ensure!(
-                        r == 0,
-                        Internal,
-                        "cuDeviceGetAttribute: {}",
-                        c.error_string(r)
-                    );
+                    ensure!(r == 0, Internal, "cuDeviceGetAttribute: {}", c.error_string(r));
                     Ok(v)
                 };
                 let maj = attr(cuda::ATTR_CC_MAJOR)? as u32;
@@ -263,12 +226,7 @@ impl Gpu {
                 let mut ctx: cuda::Handle = std::ptr::null_mut();
                 // SAFETY: valid out-pointer; retained for process lifetime.
                 let r = unsafe { (c.primary_ctx_retain)(&mut ctx, dev) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "cuDevicePrimaryCtxRetain: {}",
-                    c.error_string(r)
-                );
+                ensure!(r == 0, Internal, "cuDevicePrimaryCtxRetain: {}", c.error_string(r));
                 let props = DeviceProps {
                     backend: Backend::Cuda,
                     name,
@@ -276,15 +234,9 @@ impl Gpu {
                     sm_count: attr(cuda::ATTR_MULTIPROCESSOR_COUNT)?.max(1) as u32,
                     total_mem: total as u64,
                     max_threads_per_block: attr(cuda::ATTR_MAX_THREADS_PER_BLOCK)?.max(128) as u32,
-                    max_shared: attr(cuda::ATTR_SHARED_MEMORY_PER_BLOCK_OPTIN)?.max(16 * 1024)
-                        as u32,
+                    max_shared: attr(cuda::ATTR_SHARED_MEMORY_PER_BLOCK_OPTIN)?.max(16 * 1024) as u32,
                 };
-                Ok(Device {
-                    gpu: self.clone(),
-                    id: dev,
-                    ctx,
-                    props,
-                })
+                Ok(Device { gpu: self.clone(), id: dev, ctx, props })
             }
             (_, Some(h)) => {
                 // SAFETY: valid out-pointer.
@@ -292,9 +244,7 @@ impl Gpu {
                 ensure!(r == 0, Internal, "hipSetDevice: {}", h.error_string(r));
                 let mut name = [0i8; 256];
                 // SAFETY: name buffer valid.
-                let r = unsafe {
-                    (h.device_get_name)(name.as_mut_ptr(), name.len() as i32, ordinal as i32)
-                };
+                let r = unsafe { (h.device_get_name)(name.as_mut_ptr(), name.len() as i32, ordinal as i32) };
                 ensure!(r == 0, Internal, "hipDeviceGetName: {}", h.error_string(r));
                 let name = i8_to_string(&name);
                 let mut free = 0usize;
@@ -306,13 +256,9 @@ impl Gpu {
                 // back to a conservative default if the runtime declines.
                 let mut sm_attr: i32 = 0;
                 // SAFETY: valid out-pointer.
-                let sm_ok = unsafe {
-                    (h.device_get_attribute)(
-                        &mut sm_attr,
-                        hip::ATTR_MULTIPROCESSOR_COUNT,
-                        ordinal as i32,
-                    )
-                } == 0;
+                let sm_ok =
+                    unsafe { (h.device_get_attribute)(&mut sm_attr, hip::ATTR_MULTIPROCESSOR_COUNT, ordinal as i32) }
+                        == 0;
                 let sm = if sm_ok { sm_attr.max(1) as u32 } else { 120 };
                 let arch = amd_arch_from_env_or_scan(h, ordinal as i32);
                 let props = DeviceProps {
@@ -324,12 +270,7 @@ impl Gpu {
                     max_threads_per_block: 1024,
                     max_shared: 32 * 1024,
                 };
-                Ok(Device {
-                    gpu: self.clone(),
-                    id: ordinal as i32,
-                    ctx: std::ptr::null_mut(),
-                    props,
-                })
+                Ok(Device { gpu: self.clone(), id: ordinal as i32, ctx: std::ptr::null_mut(), props })
             }
             _ => unreachable!("one backend always loaded"),
         }
@@ -345,12 +286,7 @@ fn i8_to_string(buf: &[i8]) -> String {
 
 /// Determine the AMD compile target.
 ///
-/// `DEEPINFER_HIP_ARCH` (e.g. `gfx942`) wins if set; otherwise we call
-/// `hipGetDeviceProperties` with a generous zeroed buffer and scan for the
-/// `gcnArchName` string (`gfx<digits>`, stopping at `:`-suffixes or NUL).
-/// Scanning avoids depending on the exact `hipDeviceProp_t` layout, which has
-/// changed across ROCm releases — an ABI-resilience requirement for a
-/// dlopen-based stack.
+/// `DEEPINFER_HIP_ARCH` (e.g. `gfx942`) wins if set; otherwise we call `hipGetDeviceProperties` with a generous zeroed buffer and scan for the `gcnArchName` string (`gfx<digits>`, stopping at `:`-suffixes or NUL). Scanning avoids depending on the exact `hipDeviceProp_t` layout, which has changed across ROCm releases — an ABI-resilience requirement for a dlopen-based stack.
 fn amd_arch_from_env_or_scan(h: &hip::Hip, device: i32) -> GpuArch {
     if let Ok(v) = std::env::var("DEEPINFER_HIP_ARCH") {
         let v = v.trim().to_string();
@@ -387,8 +323,7 @@ fn amd_arch_from_env_or_scan(h: &hip::Hip, device: i32) -> GpuArch {
 
 /// An open device: owns (retains) its compute context.
 ///
-/// Cloning shares the same underlying (process-lifetime) context and is the
-/// intended way to hand the device to long-lived structures.
+/// Cloning shares the same underlying (process-lifetime) context and is the intended way to hand the device to long-lived structures.
 #[derive(Clone)]
 pub struct Device {
     gpu: Gpu,
@@ -405,10 +340,7 @@ unsafe impl Sync for Device {}
 
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Device")
-            .field("id", &self.id)
-            .field("props", &self.props)
-            .finish()
+        f.debug_struct("Device").field("id", &self.id).field("props", &self.props).finish()
     }
 }
 
@@ -443,8 +375,7 @@ impl Device {
         self.gpu.inner.hiprtc.as_ref()
     }
 
-    /// Make this device's context current on the calling thread (CUDA) or
-    /// select the device (HIP). Called internally before driver calls.
+    /// Make this device's context current on the calling thread (CUDA) or select the device (HIP). Called internally before driver calls.
     pub(crate) fn make_current(&self) -> Result<()> {
         match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
             (Some(c), _) => {
@@ -471,20 +402,14 @@ impl Device {
                 // SAFETY: out-pointer valid; flags 0 = default stream flags.
                 let r = unsafe { (c.stream_create)(&mut s, 0) };
                 ensure!(r == 0, Internal, "cuStreamCreate: {}", c.error_string(r));
-                Ok(Stream {
-                    gpu: self.gpu.clone(),
-                    handle: s,
-                })
+                Ok(Stream { gpu: self.gpu.clone(), handle: s })
             }
             (_, Some(h)) => {
                 let mut s: hip::Handle = std::ptr::null_mut();
                 // SAFETY: out-pointer valid.
                 let r = unsafe { (h.stream_create)(&mut s) };
                 ensure!(r == 0, Internal, "hipStreamCreate: {}", h.error_string(r));
-                Ok(Stream {
-                    gpu: self.gpu.clone(),
-                    handle: s,
-                })
+                Ok(Stream { gpu: self.gpu.clone(), handle: s })
             }
             _ => unreachable!(),
         }
@@ -499,35 +424,15 @@ impl Device {
                 let mut p: cuda::DevicePtr = 0;
                 // SAFETY: out-pointer valid; size checked above.
                 let r = unsafe { (c.mem_alloc)(&mut p, bytes) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "cuMemAlloc({bytes}): {}",
-                    c.error_string(r)
-                );
-                Ok(Buffer {
-                    gpu: self.gpu.clone(),
-                    ptr: p,
-                    len: bytes,
-                    owns: true,
-                })
+                ensure!(r == 0, Internal, "cuMemAlloc({bytes}): {}", c.error_string(r));
+                Ok(Buffer { gpu: self.gpu.clone(), ptr: p, len: bytes, owns: true })
             }
             (_, Some(h)) => {
                 let mut p: hip::Handle = std::ptr::null_mut();
                 // SAFETY: out-pointer valid; size checked above.
                 let r = unsafe { (h.malloc)(&mut p, bytes) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "hipMalloc({bytes}): {}",
-                    h.error_string(r)
-                );
-                Ok(Buffer {
-                    gpu: self.gpu.clone(),
-                    ptr: p as u64,
-                    len: bytes,
-                    owns: true,
-                })
+                ensure!(r == 0, Internal, "hipMalloc({bytes}): {}", h.error_string(r));
+                Ok(Buffer { gpu: self.gpu.clone(), ptr: p as u64, len: bytes, owns: true })
             }
             _ => unreachable!(),
         }
@@ -544,25 +449,13 @@ impl Device {
     /// Upload a host slice into an existing buffer (synchronous).
     pub fn write<T: Copy>(&self, buf: &Buffer, data: &[T]) -> Result<()> {
         let bytes = std::mem::size_of_val(data);
-        ensure!(
-            bytes <= buf.len,
-            InvalidArgument,
-            "host slice larger than buffer"
-        );
+        ensure!(bytes <= buf.len, InvalidArgument, "host slice larger than buffer");
         self.make_current()?;
         // SAFETY: data is a valid host buffer of `bytes` readable bytes; the
         // device pointer was allocated with `buf.len >= bytes`.
         let r = match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
-            (Some(c), _) => unsafe {
-                (c.memcpy_htod)(buf.ptr, data.as_ptr() as *const c_void, bytes)
-            },
-            (_, Some(h)) => unsafe {
-                (h.memcpy_htod)(
-                    buf.ptr as *mut c_void,
-                    data.as_ptr() as *const c_void,
-                    bytes,
-                )
-            },
+            (Some(c), _) => unsafe { (c.memcpy_htod)(buf.ptr, data.as_ptr() as *const c_void, bytes) },
+            (_, Some(h)) => unsafe { (h.memcpy_htod)(buf.ptr as *mut c_void, data.as_ptr() as *const c_void, bytes) },
             _ => unreachable!(),
         };
         ensure!(r == 0, Internal, "memcpy HtoD: {}", self.err_str(r));
@@ -572,24 +465,12 @@ impl Device {
     /// Download a buffer into a host slice (synchronous).
     pub fn read<T: Copy>(&self, buf: &Buffer, out: &mut [T]) -> Result<()> {
         let bytes = std::mem::size_of_val(out);
-        ensure!(
-            bytes <= buf.len,
-            InvalidArgument,
-            "host slice larger than buffer"
-        );
+        ensure!(bytes <= buf.len, InvalidArgument, "host slice larger than buffer");
         self.make_current()?;
         // SAFETY: out is a valid writable host buffer; device pointer valid.
         let r = match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
-            (Some(c), _) => unsafe {
-                (c.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, buf.ptr, bytes)
-            },
-            (_, Some(h)) => unsafe {
-                (h.memcpy_dtoh)(
-                    out.as_mut_ptr() as *mut c_void,
-                    buf.ptr as *mut c_void,
-                    bytes,
-                )
-            },
+            (Some(c), _) => unsafe { (c.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, buf.ptr, bytes) },
+            (_, Some(h)) => unsafe { (h.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, buf.ptr as *mut c_void, bytes) },
             _ => unreachable!(),
         };
         ensure!(r == 0, Internal, "memcpy DtoH: {}", self.err_str(r));
@@ -604,23 +485,16 @@ impl Device {
         // SAFETY: both pointers valid for `bytes` on the current device.
         let r = match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
             (Some(c), _) => unsafe { (c.memcpy_dtod)(dst.ptr, src.ptr, bytes) },
-            (_, Some(h)) => unsafe {
-                (h.memcpy_dtod)(dst.ptr as *mut c_void, src.ptr as *mut c_void, bytes)
-            },
+            (_, Some(h)) => unsafe { (h.memcpy_dtod)(dst.ptr as *mut c_void, src.ptr as *mut c_void, bytes) },
             _ => unreachable!(),
         };
         ensure!(r == 0, Internal, "memcpy DtoD: {}", self.err_str(r));
         Ok(())
     }
 
-    /// Enable peer access from this device to `peer` (both must be from the
-    /// same backend). Safe to call repeatedly; already-enabled is a no-op.
+    /// Enable peer access from this device to `peer` (both must be from the same backend). Safe to call repeatedly; already-enabled is a no-op.
     pub fn enable_peer_access(&self, peer: &Device) -> Result<()> {
-        ensure!(
-            self.backend() == peer.backend(),
-            InvalidArgument,
-            "peer devices must share a backend"
-        );
+        ensure!(self.backend() == peer.backend(), InvalidArgument, "peer devices must share a backend");
         if self.id == peer.id {
             return Ok(());
         }
@@ -630,83 +504,45 @@ impl Device {
                 let mut ok: i32 = 0;
                 // SAFETY: valid device handles.
                 let r = unsafe { (c.device_can_access_peer)(&mut ok, self.id, peer.id) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "cuDeviceCanAccessPeer: {}",
-                    c.error_string(r)
-                );
+                ensure!(r == 0, Internal, "cuDeviceCanAccessPeer: {}", c.error_string(r));
                 if ok == 0 {
                     return Err(Error::internal("peer access not supported between devices"));
                 }
                 // SAFETY: peer context is retained (Device creation).
                 let r = unsafe { (c.ctx_enable_peer_access)(peer.ctx, 0) };
                 // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 708
-                ensure!(
-                    r == 0 || r == 708,
-                    Internal,
-                    "cuCtxEnablePeerAccess: {}",
-                    c.error_string(r)
-                );
+                ensure!(r == 0 || r == 708, Internal, "cuCtxEnablePeerAccess: {}", c.error_string(r));
                 Ok(())
             }
             (_, Some(h)) => {
                 let mut ok: i32 = 0;
                 // SAFETY: valid ordinals.
                 let r = unsafe { (h.device_can_access_peer)(&mut ok, self.id, peer.id) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "hipDeviceCanAccessPeer: {}",
-                    h.error_string(r)
-                );
+                ensure!(r == 0, Internal, "hipDeviceCanAccessPeer: {}", h.error_string(r));
                 if ok == 0 {
                     return Err(Error::internal("peer access not supported between devices"));
                 }
                 // SAFETY: valid ordinal; flags 0.
                 let r = unsafe { (h.enable_peer_access)(peer.id, 0) };
                 // hipErrorPeerAccessAlreadyEnabled = 14? treat 0 and "already" as ok
-                ensure!(
-                    r == 0 || r == 14,
-                    Internal,
-                    "hipEnablePeerAccess: {}",
-                    h.error_string(r)
-                );
+                ensure!(r == 0 || r == 14, Internal, "hipEnablePeerAccess: {}", h.error_string(r));
                 Ok(())
             }
             _ => unreachable!(),
         }
     }
 
-    /// Asynchronous peer copy `src` (on `src_dev`) -> `dst` (on this device).
-    /// Both devices must have peer access enabled.
-    pub fn memcpy_peer_async(
-        &self,
-        dst: &Buffer,
-        src_dev: &Device,
-        src: &Buffer,
-        stream: &Stream,
-    ) -> Result<()> {
+    /// Asynchronous peer copy `src` (on `src_dev`) -> `dst` (on this device). Both devices must have peer access enabled.
+    pub fn memcpy_peer_async(&self, dst: &Buffer, src_dev: &Device, src: &Buffer, stream: &Stream) -> Result<()> {
         let bytes = dst.len.min(src.len);
         ensure!(bytes > 0, InvalidArgument, "empty peer copy");
-        ensure!(
-            self.backend() == src_dev.backend(),
-            InvalidArgument,
-            "peer copy across backends"
-        );
+        ensure!(self.backend() == src_dev.backend(), InvalidArgument, "peer copy across backends");
         self.make_current()?;
         // SAFETY: pointers valid on their devices for `bytes`; peer access
         // enabled by the caller via enable_peer_access.
         let r = match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
             (Some(c), _) => unsafe {
-                (c.memcpy_peer_async)(
-                    dst.ptr,
-                    src_dev.ctx,
-                    src.ptr,
-                    self.ctx,
-                    bytes,
-                    stream.handle,
-                )
+                (c.memcpy_peer_async)(dst.ptr, src_dev.ctx, src.ptr, self.ctx, bytes, stream.handle)
             },
             (_, Some(h)) => unsafe {
                 (h.memcpy_peer_async)(
@@ -724,8 +560,7 @@ impl Device {
         Ok(())
     }
 
-    /// Load a compiled code object (CUBIN/PTX on CUDA, HSACO on HIP) as a
-    /// module of kernels.
+    /// Load a compiled code object (CUBIN/PTX on CUDA, HSACO on HIP) as a module of kernels.
     pub fn load_module(&self, image: &[u8]) -> Result<Module> {
         self.make_current()?;
         // Keep the image alive for the duration of the load call by handing
@@ -737,10 +572,7 @@ impl Device {
                 // SAFETY: image is a valid CUBIN/PTX image of image.len bytes.
                 let r = unsafe { (c.module_load_data)(&mut m, image.as_ptr() as *const c_void) };
                 ensure!(r == 0, Internal, "cuModuleLoadData: {}", c.error_string(r));
-                Ok(Module {
-                    gpu: self.gpu.clone(),
-                    handle: m,
-                })
+                Ok(Module { gpu: self.gpu.clone(), handle: m })
             }
             (_, Some(h)) => {
                 let mut m: hip::Handle = std::ptr::null_mut();
@@ -754,16 +586,8 @@ impl Device {
                         std::ptr::null_mut(),
                     )
                 };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "hipModuleLoadDataEx: {}",
-                    h.error_string(r)
-                );
-                Ok(Module {
-                    gpu: self.gpu.clone(),
-                    handle: m,
-                })
+                ensure!(r == 0, Internal, "hipModuleLoadDataEx: {}", h.error_string(r));
+                Ok(Module { gpu: self.gpu.clone(), handle: m })
             }
             _ => unreachable!(),
         }
@@ -777,9 +601,7 @@ impl Device {
         }
     }
 
-    /// Asynchronous device-to-device copy `dst <- src` on `stream` (same
-    /// device). Used by the decode path to stage fixed-window caches inside
-    /// captured graphs (a kernel-free alternative to gather kernels).
+    /// Asynchronous device-to-device copy `dst <- src` on `stream` (same device). Used by the decode path to stage fixed-window caches inside captured graphs (a kernel-free alternative to gather kernels).
     pub fn memcpy_dtod_async(&self, dst: &Buffer, src: &Buffer, stream: &Stream) -> Result<()> {
         let bytes = dst.len.min(src.len);
         ensure!(bytes > 0, InvalidArgument, "empty copy");
@@ -791,14 +613,7 @@ impl Device {
                 None => return Err(no_async_copy_error()),
             },
             (_, Some(h)) => match h.memcpy_dtod_async {
-                Some(f) => unsafe {
-                    (f)(
-                        dst.ptr as *mut c_void,
-                        src.ptr as *const c_void,
-                        bytes,
-                        stream.handle,
-                    )
-                },
+                Some(f) => unsafe { (f)(dst.ptr as *mut c_void, src.ptr as *const c_void, bytes, stream.handle) },
                 None => return Err(no_async_copy_error()),
             },
             _ => unreachable!(),
@@ -809,18 +624,10 @@ impl Device {
 
     /// Encode a rank-2 tiled TMA descriptor over `buf` (CUDA >= 12.0).
     ///
-    /// The matrix is `rows x inner_elems` with the inner (fastest) dimension
-    /// contiguous; `box_inner`/`box_rows` select the tile the kernel copies
-    /// per `cp.async.bulk.tensor.2d`. With a swizzle mode other than `None`,
-    /// `box_inner * elem_bytes` must be <= the swizzle atom (32/64/128 B) —
-    /// use exactly the atom size for the tcgen05 fast path. `global_strides`
-    /// must be a multiple of 16 and the buffer 16-byte aligned (both are
-    /// guaranteed by `Device::alloc` and our K % 128 contracts).
+    /// The matrix is `rows x inner_elems` with the inner (fastest) dimension contiguous; `box_inner`/`box_rows` select the tile the kernel copies per `cp.async.bulk.tensor.2d`. With a swizzle mode other than `None`, `box_inner * elem_bytes` must be <= the swizzle atom (32/64/128 B) — use exactly the atom size for the tcgen05 fast path. `global_strides` must be a multiple of 16 and the buffer 16-byte aligned (both are guaranteed by `Device::alloc` and our K % 128 contracts).
     ///
     /// # Errors
-    /// [`Error::Internal`] on CUDA-only stacks without the entry point
-    /// (CUDA < 12.0) or driver-rejected parameters; [`Error::InvalidArgument`]
-    /// for degenerate dimensions.
+    /// [`Error::Internal`] on CUDA-only stacks without the entry point (CUDA < 12.0) or driver-rejected parameters; [`Error::InvalidArgument`] for degenerate dimensions.
     #[allow(clippy::too_many_arguments)] // the driver API arity, mirrored
     pub fn encode_tensor_map_2d(
         &self,
@@ -832,30 +639,17 @@ impl Device {
         box_rows: usize,
         swizzle: TensorMapSwizzle,
     ) -> Result<TensorMap> {
-        ensure!(
-            inner_elems > 0 && rows > 0,
-            InvalidArgument,
-            "tensor map dims must be > 0"
-        );
-        ensure!(
-            box_inner > 0 && box_rows > 0,
-            InvalidArgument,
-            "tensor map box must be > 0"
-        );
+        ensure!(inner_elems > 0 && rows > 0, InvalidArgument, "tensor map dims must be > 0");
+        ensure!(box_inner > 0 && box_rows > 0, InvalidArgument, "tensor map box must be > 0");
         ensure!(
             inner_elems % 16 == 0,
             InvalidArgument,
             "tensor map inner dim ({inner_elems}) must keep the 16-byte stride alignment"
         );
-        let c = self
-            .gpu
-            .inner
-            .cuda
-            .as_ref()
-            .ok_or_else(|| Error::internal("TMA tensor maps are CUDA-only"))?;
-        let f = c.tensor_map_encode_tiled.ok_or_else(|| {
-            Error::internal("driver does not expose cuTensorMapEncodeTiled (CUDA < 12.0)")
-        })?;
+        let c = self.gpu.inner.cuda.as_ref().ok_or_else(|| Error::internal("TMA tensor maps are CUDA-only"))?;
+        let f = c
+            .tensor_map_encode_tiled
+            .ok_or_else(|| Error::internal("driver does not expose cuTensorMapEncodeTiled (CUDA < 12.0)"))?;
         // Dim/stride order is reversed relative to the natural (row, col):
         // the FIRST entry is the fastest-changing dimension.
         let global_dim = [inner_elems as u64, rows as u64];
@@ -883,21 +677,11 @@ impl Device {
                 cuda::TMAP_OOB_NONE,
             )
         };
-        ensure!(
-            r == 0,
-            Internal,
-            "cuTensorMapEncodeTiled: {}",
-            c.error_string(r)
-        );
+        ensure!(r == 0, Internal, "cuTensorMapEncodeTiled: {}", c.error_string(r));
         Ok(map)
     }
 
-    /// Encode a rank-3 tiled TMA descriptor over `buf` — the grouped-GEMM
-    /// B operand (`[experts, rows, inner_elems]`, expert-major). The inner
-    /// (fastest) dimension is contiguous; `box_inner`/`box_rows` select the
-    /// tile copied per `cp.async.bulk.tensor.3d` with the expert index as
-    /// the third coordinate (box depth 1). Same swizzle/alignment contract
-    /// as [`Device::encode_tensor_map_2d`].
+    /// Encode a rank-3 tiled TMA descriptor over `buf` — the grouped-GEMM B operand (`[experts, rows, inner_elems]`, expert-major). The inner (fastest) dimension is contiguous; `box_inner`/`box_rows` select the tile copied per `cp.async.bulk.tensor.3d` with the expert index as the third coordinate (box depth 1). Same swizzle/alignment contract as [`Device::encode_tensor_map_2d`].
     ///
     /// # Errors
     /// Same as [`Device::encode_tensor_map_2d`].
@@ -913,36 +697,20 @@ impl Device {
         box_rows: usize,
         swizzle: TensorMapSwizzle,
     ) -> Result<TensorMap> {
-        ensure!(
-            inner_elems > 0 && rows > 0 && experts > 0,
-            InvalidArgument,
-            "tensor map dims must be > 0"
-        );
-        ensure!(
-            box_inner > 0 && box_rows > 0,
-            InvalidArgument,
-            "tensor map box must be > 0"
-        );
+        ensure!(inner_elems > 0 && rows > 0 && experts > 0, InvalidArgument, "tensor map dims must be > 0");
+        ensure!(box_inner > 0 && box_rows > 0, InvalidArgument, "tensor map box must be > 0");
         ensure!(
             inner_elems % 16 == 0,
             InvalidArgument,
             "tensor map inner dim ({inner_elems}) must keep the 16-byte stride alignment"
         );
-        let c = self
-            .gpu
-            .inner
-            .cuda
-            .as_ref()
-            .ok_or_else(|| Error::internal("TMA tensor maps are CUDA-only"))?;
-        let f = c.tensor_map_encode_tiled.ok_or_else(|| {
-            Error::internal("driver does not expose cuTensorMapEncodeTiled (CUDA < 12.0)")
-        })?;
+        let c = self.gpu.inner.cuda.as_ref().ok_or_else(|| Error::internal("TMA tensor maps are CUDA-only"))?;
+        let f = c
+            .tensor_map_encode_tiled
+            .ok_or_else(|| Error::internal("driver does not expose cuTensorMapEncodeTiled (CUDA < 12.0)"))?;
         let bytes = dtype_bytes(dtype) as u64;
         let global_dim = [inner_elems as u64, rows as u64, experts as u64];
-        let global_strides = [
-            inner_elems as u64 * bytes,
-            inner_elems as u64 * rows as u64 * bytes,
-        ];
+        let global_strides = [inner_elems as u64 * bytes, inner_elems as u64 * rows as u64 * bytes];
         let box_dim = [box_inner as u32, box_rows as u32, 1u32];
         let elem_strides = [1u32, 1u32, 1u32];
         let mut map = TensorMap { opaque: [0u8; 128] };
@@ -966,33 +734,19 @@ impl Device {
                 cuda::TMAP_OOB_NONE,
             )
         };
-        ensure!(
-            r == 0,
-            Internal,
-            "cuTensorMapEncodeTiled(3d): {}",
-            c.error_string(r)
-        );
+        ensure!(r == 0, Internal, "cuTensorMapEncodeTiled(3d): {}", c.error_string(r));
         Ok(map)
     }
 
     /// Export an allocation for use by other processes (CUDA IPC).
     ///
-    /// The returned 64-byte handle is process- and machine-stable; the peer
-    /// imports it with [`Device::ipc_open`]. The buffer must stay alive for
-    /// as long as any peer has it open.
+    /// The returned 64-byte handle is process- and machine-stable; the peer imports it with [`Device::ipc_open`]. The buffer must stay alive for as long as any peer has it open.
     ///
     /// # Errors
     /// [`Error::Internal`] on CUDA-only stacks without IPC or on rejection.
     pub fn ipc_export(&self, buf: &Buffer) -> Result<[u8; 64]> {
-        let c = self
-            .gpu
-            .inner
-            .cuda
-            .as_ref()
-            .ok_or_else(|| Error::internal("CUDA IPC is CUDA-only"))?;
-        let f = c
-            .ipc_get_mem_handle
-            .ok_or_else(|| Error::internal("driver does not expose cuIpcGetMemHandle"))?;
+        let c = self.gpu.inner.cuda.as_ref().ok_or_else(|| Error::internal("CUDA IPC is CUDA-only"))?;
+        let f = c.ipc_get_mem_handle.ok_or_else(|| Error::internal("driver does not expose cuIpcGetMemHandle"))?;
         self.make_current()?;
         let mut handle = [0u8; 64];
         // SAFETY: out-pointer valid for 64 bytes; device pointer owned by buf.
@@ -1001,40 +755,21 @@ impl Device {
         Ok(handle)
     }
 
-    /// Import a peer process's exported allocation (CUDA IPC) as a local
-    /// [`Buffer`]. Peer access over NVLink is enabled lazily by the driver
-    /// (`CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`).
+    /// Import a peer process's exported allocation (CUDA IPC) as a local [`Buffer`]. Peer access over NVLink is enabled lazily by the driver (`CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`).
     ///
     /// # Errors
-    /// [`Error::Internal`] on CUDA-only stacks without IPC or on rejection
-    /// (e.g. the exporting process exited).
+    /// [`Error::Internal`] on CUDA-only stacks without IPC or on rejection (e.g. the exporting process exited).
     pub fn ipc_open(&self, handle: &[u8; 64]) -> Result<Buffer> {
-        let c = self
-            .gpu
-            .inner
-            .cuda
-            .as_ref()
-            .ok_or_else(|| Error::internal("CUDA IPC is CUDA-only"))?;
-        let f = c
-            .ipc_open_mem_handle
-            .ok_or_else(|| Error::internal("driver does not expose cuIpcOpenMemHandle"))?;
+        let c = self.gpu.inner.cuda.as_ref().ok_or_else(|| Error::internal("CUDA IPC is CUDA-only"))?;
+        let f = c.ipc_open_mem_handle.ok_or_else(|| Error::internal("driver does not expose cuIpcOpenMemHandle"))?;
         self.make_current()?;
         let mut ptr: cuda::DevicePtr = 0;
         // SAFETY: out-pointer valid; handle bytes copied by value; the
         // driver returns a pointer valid in this context until freed.
         let r = unsafe {
-            (f)(
-                &mut ptr,
-                *handle.as_ptr().cast::<cuda::IpcMemHandle>(),
-                cuda::CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
-            )
+            (f)(&mut ptr, *handle.as_ptr().cast::<cuda::IpcMemHandle>(), cuda::CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
         };
-        ensure!(
-            r == 0,
-            Internal,
-            "cuIpcOpenMemHandle: {}",
-            c.error_string(r)
-        );
+        ensure!(r == 0, Internal, "cuIpcOpenMemHandle: {}", c.error_string(r));
         Ok(Buffer {
             gpu: self.gpu.clone(),
             ptr,
@@ -1053,24 +788,17 @@ fn dtype_bytes(dt: TensorMapDType) -> usize {
     }
 }
 
-/// The error returned when the optional event entry points are missing
-/// (kept for the HIP matrix where `sym_opt` may legitimately come up empty
-/// on old ROCm builds).
+/// The error returned when the optional event entry points are missing (kept for the HIP matrix where `sym_opt` may legitimately come up empty on old ROCm builds).
 pub(crate) fn no_events_error() -> deepinfer_core::Error {
-    deepinfer_core::Error::internal(
-        "driver does not expose the event entry points required for this operation",
-    )
+    deepinfer_core::Error::internal("driver does not expose the event entry points required for this operation")
 }
 
 /// The error returned when the optional async DtoD entry point is missing.
 pub(crate) fn no_async_copy_error() -> deepinfer_core::Error {
-    deepinfer_core::Error::internal(
-        "driver does not expose the async device-to-device copy entry point",
-    )
+    deepinfer_core::Error::internal("driver does not expose the async device-to-device copy entry point")
 }
 
-/// The error returned when the optional graph entry points are missing
-/// (CUDA < 11.4 or ROCm < 5.7).
+/// The error returned when the optional graph entry points are missing (CUDA < 11.4 or ROCm < 5.7).
 pub(crate) fn no_graphs_error() -> deepinfer_core::Error {
     deepinfer_core::Error::internal(
         "driver does not expose CUDA/HIP graph capture (needs CUDA >= 11.4 or ROCm >= 5.7); \
@@ -1101,22 +829,12 @@ impl Stream {
             (Some(c), _) => {
                 // SAFETY: stream handle valid.
                 let r = unsafe { (c.stream_synchronize)(self.handle) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "cuStreamSynchronize: {}",
-                    c.error_string(r)
-                );
+                ensure!(r == 0, Internal, "cuStreamSynchronize: {}", c.error_string(r));
             }
             (_, Some(h)) => {
                 // SAFETY: stream handle valid.
                 let r = unsafe { (h.stream_synchronize)(self.handle) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "hipStreamSynchronize: {}",
-                    h.error_string(r)
-                );
+                ensure!(r == 0, Internal, "hipStreamSynchronize: {}", h.error_string(r));
             }
             _ => unreachable!(),
         }
@@ -1126,11 +844,7 @@ impl Stream {
     /// Asynchronous H2D upload on this stream.
     pub fn write_async<T: Copy>(&self, dev: &Device, buf: &Buffer, data: &[T]) -> Result<()> {
         let bytes = std::mem::size_of_val(data);
-        ensure!(
-            bytes <= buf.len,
-            InvalidArgument,
-            "host slice larger than buffer"
-        );
+        ensure!(bytes <= buf.len, InvalidArgument, "host slice larger than buffer");
         dev.make_current()?;
         // SAFETY: host slice readable for `bytes`; device pointer valid.
         let r = match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
@@ -1138,12 +852,7 @@ impl Stream {
                 (c.memcpy_htod_async)(buf.ptr, data.as_ptr() as *const c_void, bytes, self.handle)
             },
             (_, Some(h)) => unsafe {
-                (h.memcpy_htod_async)(
-                    buf.ptr as *mut c_void,
-                    data.as_ptr() as *const c_void,
-                    bytes,
-                    self.handle,
-                )
+                (h.memcpy_htod_async)(buf.ptr as *mut c_void, data.as_ptr() as *const c_void, bytes, self.handle)
             },
             _ => unreachable!(),
         };
@@ -1154,11 +863,7 @@ impl Stream {
     /// Asynchronous D2H download on this stream.
     pub fn read_async<T: Copy>(&self, dev: &Device, buf: &Buffer, out: &mut [T]) -> Result<()> {
         let bytes = std::mem::size_of_val(out);
-        ensure!(
-            bytes <= buf.len,
-            InvalidArgument,
-            "host slice larger than buffer"
-        );
+        ensure!(bytes <= buf.len, InvalidArgument, "host slice larger than buffer");
         dev.make_current()?;
         // SAFETY: host slice writable for `bytes`; device pointer valid.
         let r = match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
@@ -1166,12 +871,7 @@ impl Stream {
                 (c.memcpy_dtoh_async)(out.as_mut_ptr() as *mut c_void, buf.ptr, bytes, self.handle)
             },
             (_, Some(h)) => unsafe {
-                (h.memcpy_dtoh_async)(
-                    out.as_mut_ptr() as *mut c_void,
-                    buf.ptr as *mut c_void,
-                    bytes,
-                    self.handle,
-                )
+                (h.memcpy_dtoh_async)(out.as_mut_ptr() as *mut c_void, buf.ptr as *mut c_void, bytes, self.handle)
             },
             _ => unreachable!(),
         };
@@ -1207,14 +907,12 @@ impl Drop for Stream {
     }
 }
 
-/// Device memory allocation. Freed on drop unless it is a non-owning
-/// view created via [`Buffer::slice`].
+/// Device memory allocation. Freed on drop unless it is a non-owning view created via [`Buffer::slice`].
 pub struct Buffer {
     gpu: Gpu,
     ptr: u64,
     len: usize,
-    /// Whether dropping this buffer frees the allocation; `false` for
-    /// `slice` views.
+    /// Whether dropping this buffer frees the allocation; `false` for `slice` views.
     owns: bool,
 }
 
@@ -1240,35 +938,20 @@ impl Buffer {
         self.len == 0
     }
 
-    /// A non-owning view of the bytes `[offset, offset + len)` of this
-    /// buffer.
+    /// A non-owning view of the bytes `[offset, offset + len)` of this buffer.
     ///
-    /// Views share the parent's device address space and are how the
-    /// arena caches hand "slice at row r" pointers to kernels without
-    /// extra copies (and how graph capture bakes row-window pointers).
+    /// Views share the parent's device address space and are how the arena caches hand "slice at row r" pointers to kernels without extra copies (and how graph capture bakes row-window pointers).
     /// **The view must be dropped before the parent buffer** — a
-    /// usage-discipline invariant; all call sites in this workspace keep
-    /// the parent alive in the same structure.
+    /// usage-discipline invariant; all call sites in this workspace keep the parent alive in the same structure.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] when the range is out of bounds or empty.
     pub fn slice(&self, offset: usize, len: usize) -> Result<Buffer> {
         ensure!(len > 0, InvalidArgument, "slice length must be > 0");
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| deepinfer_core::Error::invalid("slice range overflows usize"))?;
-        ensure!(
-            end <= self.len,
-            InvalidArgument,
-            "slice [{offset}, {end}) is outside the {}-byte buffer",
-            self.len
-        );
-        Ok(Buffer {
-            gpu: self.gpu.clone(),
-            ptr: self.ptr + offset as u64,
-            len,
-            owns: false,
-        })
+        let end =
+            offset.checked_add(len).ok_or_else(|| deepinfer_core::Error::invalid("slice range overflows usize"))?;
+        ensure!(end <= self.len, InvalidArgument, "slice [{offset}, {end}) is outside the {}-byte buffer", self.len);
+        Ok(Buffer { gpu: self.gpu.clone(), ptr: self.ptr + offset as u64, len, owns: false })
     }
 }
 
@@ -1306,38 +989,21 @@ unsafe impl Sync for Module {}
 impl Module {
     /// Look up a `extern "C"` kernel by name.
     pub fn function(&self, name: &str) -> Result<Function> {
-        let cname =
-            std::ffi::CString::new(name).map_err(|_| Error::internal("NUL in kernel name"))?;
+        let cname = std::ffi::CString::new(name).map_err(|_| Error::internal("NUL in kernel name"))?;
         match (&self.gpu.inner.cuda, &self.gpu.inner.hip) {
             (Some(c), _) => {
                 let mut f: cuda::Handle = std::ptr::null_mut();
                 // SAFETY: module handle valid; name NUL-terminated.
                 let r = unsafe { (c.module_get_function)(&mut f, self.handle, cname.as_ptr()) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "cuModuleGetFunction({name}): {}",
-                    c.error_string(r)
-                );
-                Ok(Function {
-                    gpu: self.gpu.clone(),
-                    handle: f,
-                })
+                ensure!(r == 0, Internal, "cuModuleGetFunction({name}): {}", c.error_string(r));
+                Ok(Function { gpu: self.gpu.clone(), handle: f })
             }
             (_, Some(h)) => {
                 let mut f: hip::Handle = std::ptr::null_mut();
                 // SAFETY: module handle valid; name NUL-terminated.
                 let r = unsafe { (h.module_get_function)(&mut f, self.handle, cname.as_ptr()) };
-                ensure!(
-                    r == 0,
-                    Internal,
-                    "hipModuleGetFunction({name}): {}",
-                    h.error_string(r)
-                );
-                Ok(Function {
-                    gpu: self.gpu.clone(),
-                    handle: f,
-                })
+                ensure!(r == 0, Internal, "hipModuleGetFunction({name}): {}", h.error_string(r));
+                Ok(Function { gpu: self.gpu.clone(), handle: f })
             }
             _ => unreachable!(),
         }
@@ -1376,10 +1042,7 @@ unsafe impl Sync for Function {}
 
 /// A host-encoded TMA descriptor (opaque 128-byte `CUtensorMap`).
 ///
-/// Built with [`Device::encode_tensor_map_2d`]; passed to kernels by value
-/// as a `__grid_constant__` parameter. The type is POD — cloneable and
-/// reusable across launches as long as the underlying allocation stays
-/// alive at the same address.
+/// Built with [`Device::encode_tensor_map_2d`]; passed to kernels by value as a `__grid_constant__` parameter. The type is POD — cloneable and reusable across launches as long as the underlying allocation stays alive at the same address.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 pub struct TensorMap {
@@ -1389,17 +1052,12 @@ pub struct TensorMap {
 impl std::fmt::Debug for TensorMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TensorMap")
-            .field(
-                "first_word",
-                &u64::from_le_bytes(self.opaque[0..8].try_into().unwrap_or([0; 8])),
-            )
+            .field("first_word", &u64::from_le_bytes(self.opaque[0..8].try_into().unwrap_or([0; 8])))
             .finish()
     }
 }
 
-/// Swizzle mode of a [`TensorMap`] (selects the shared-memory XOR pattern
-/// the TMA unit applies and that `tcgen05`/`wgmma` descriptors must agree
-/// with).
+/// Swizzle mode of a [`TensorMap`] (selects the shared-memory XOR pattern the TMA unit applies and that `tcgen05`/`wgmma` descriptors must agree with).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TensorMapSwizzle {
     /// No swizzling (linear shared layout).
@@ -1462,14 +1120,10 @@ pub struct Launch {
 }
 
 impl Function {
-    /// Raise the kernel's dynamic shared-memory ceiling above the 48 KiB
-    /// default (needed by the tcgen05 TMA pipelines, which request up to
-    /// ~200 KiB). Must be called before the first launch; the attribute is
-    /// sticky per `CUfunction`.
+    /// Raise the kernel's dynamic shared-memory ceiling above the 48 KiB default (needed by the tcgen05 TMA pipelines, which request up to ~200 KiB). Must be called before the first launch; the attribute is sticky per `CUfunction`.
     ///
     /// # Errors
-    /// [`Error::Internal`] when the driver rejects the attribute or the
-    /// entry point is missing (CUDA < 11.0).
+    /// [`Error::Internal`] when the driver rejects the attribute or the entry point is missing (CUDA < 11.0).
     pub fn set_max_dynamic_smem(&self, dev: &Device, bytes: u32) -> Result<()> {
         let c = dev
             .gpu
@@ -1477,35 +1131,18 @@ impl Function {
             .cuda
             .as_ref()
             .ok_or_else(|| Error::internal("dynamic shared memory attributes are CUDA-only"))?;
-        let f = c.func_set_attribute.ok_or_else(|| {
-            Error::internal("driver does not expose cuFuncSetAttribute (CUDA < 11.0)")
-        })?;
+        let f = c
+            .func_set_attribute
+            .ok_or_else(|| Error::internal("driver does not expose cuFuncSetAttribute (CUDA < 11.0)"))?;
         dev.make_current()?;
         // SAFETY: handle valid; attribute selector and value in range.
-        let r = unsafe {
-            (f)(
-                self.handle,
-                cuda::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                bytes as i32,
-            )
-        };
-        ensure!(
-            r == 0,
-            Internal,
-            "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES = {bytes}): {}",
-            c.error_string(r)
-        );
+        let r = unsafe { (f)(self.handle, cuda::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as i32) };
+        ensure!(r == 0, Internal, "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES = {bytes}): {}", c.error_string(r));
         Ok(())
     }
 
     /// Launch the kernel with packed arguments on `stream`.
-    pub fn launch(
-        &self,
-        dev: &Device,
-        launch: Launch,
-        args: &KernelArgs,
-        stream: &Stream,
-    ) -> Result<()> {
+    pub fn launch(&self, dev: &Device, launch: Launch, args: &KernelArgs, stream: &Stream) -> Result<()> {
         dev.make_current()?;
         let mut ptrs: Vec<*mut u8> = Vec::with_capacity(args.offsets.len());
         for &off in &args.offsets {
@@ -1566,9 +1203,7 @@ impl Function {
 
 /// Builder for kernel argument blobs (the `void** kernelParams` payload).
 ///
-/// Push order must match the kernel's C parameter order exactly. Scalars are
-/// naturally aligned inside the blob; device pointers are pushed as 8-byte
-/// addresses.
+/// Push order must match the kernel's C parameter order exactly. Scalars are naturally aligned inside the blob; device pointers are pushed as 8-byte addresses.
 #[derive(Default, Clone)]
 pub struct KernelArgs {
     blob: Vec<u8>,
@@ -1634,8 +1269,7 @@ impl KernelArgs {
         self.u64(p)
     }
 
-    /// A by-value `CUtensorMap` parameter (`const __grid_constant__
-    /// CUtensorMap` kernels). 128 bytes, 64-byte aligned per the ABI.
+    /// A by-value `CUtensorMap` parameter (`const __grid_constant__ CUtensorMap` kernels). 128 bytes, 64-byte aligned per the ABI.
     pub fn tensor_map(mut self, m: &TensorMap) -> Self {
         self.push_aligned(&m.opaque, 64);
         self
@@ -1658,14 +1292,8 @@ mod tests {
     fn arch_flags() {
         assert_eq!(GpuArch::Sm(10, 0).nvrtc_flag(), "--gpu-architecture=sm_100");
         assert_eq!(GpuArch::Sm(10, 3).nvrtc_flag(), "--gpu-architecture=sm_103");
-        assert_eq!(
-            GpuArch::Sm(10, 3).nvrtc_ptx_flag().unwrap(),
-            "--gpu-architecture=compute_103"
-        );
-        assert_eq!(
-            GpuArch::Gfx("gfx942".into()).hiprtc_flag(),
-            "--gpu-architecture=gfx942"
-        );
+        assert_eq!(GpuArch::Sm(10, 3).nvrtc_ptx_flag().unwrap(), "--gpu-architecture=compute_103");
+        assert_eq!(GpuArch::Gfx("gfx942".into()).hiprtc_flag(), "--gpu-architecture=gfx942");
         assert_eq!(GpuArch::Sm(10, 0).as_str(), "sm_100");
         assert_eq!(GpuArch::Gfx("gfx950".into()).as_str(), "gfx950");
     }

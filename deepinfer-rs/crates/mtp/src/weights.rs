@@ -1,22 +1,8 @@
-//! MTP module weights: the DeepSeek-V3 Multi-Token-Prediction module at
-//! depth 1 (the V4.1 "NEXTN" layer) plus the shared transformer block it
-//! contains.
+//! MTP module weights: the DeepSeek-V3 Multi-Token-Prediction module at depth 1 (the V4.1 "NEXTN" layer) plus the shared transformer block it contains.
 //!
-//! Reference: DeepSeek-V3 technical report §2.3 (Multi-Token Prediction).
-//! The depth-`d` module concatenates the main model's hidden state `h`
-//! with the embedding of the next token, projects through `eh_proj`,
-//! applies a shared RMSNorm, feeds one transformer block (shared across
-//! depths in the paper; with depth 1 there is exactly one), and an output
-//! head predicts the token at the following position. V4.1-Flash ships
-//! only the first MTP depth, exposed as the NEXTN decode layer (DeepInfer
-//! env `DEEPINFER_USE_NEXTN_DECODE`).
+//! Reference: DeepSeek-V3 technical report §2.3 (Multi-Token Prediction). The depth-`d` module concatenates the main model's hidden state `h` with the embedding of the next token, projects through `eh_proj`, applies a shared RMSNorm, feeds one transformer block (shared across depths in the paper; with depth 1 there is exactly one), and an output head predicts the token at the following position. V4.1-Flash ships only the first MTP depth, exposed as the NEXTN decode layer (DeepInfer env `DEEPINFER_USE_NEXTN_DECODE`).
 //!
-//! Fidelity note (CPU reference): the draft context of the depth-1 module
-//! is the single hidden vector of the last accepted position, so the
-//! shared block runs on a sequence of length 1, where single-head
-//! `softmax(QKᵀ/√d)` attention degenerates exactly to the value path.
-//! The full pre-norm block structure (attention + SwiGLU MLP) is
-//! implemented so the module stays structurally complete.
+//! Fidelity note (CPU reference): the draft context of the depth-1 module is the single hidden vector of the last accepted position, so the shared block runs on a sequence of length 1, where single-head `softmax(QKᵀ/√d)` attention degenerates exactly to the value path. The full pre-norm block structure (attention + SwiGLU MLP) is implemented so the module stays structurally complete.
 
 use deepinfer_core::math::{axpy, dot, softmax_inplace};
 use deepinfer_core::norm::rmsnorm;
@@ -28,19 +14,16 @@ use crate::config::MtpConfig;
 
 /// RMSNorm epsilon used throughout the MTP module (V4.1 `rms_eps`).
 pub const MTP_RMS_EPS: f32 = 1e-4;
-/// Hard bound on `hidden` accepted by the random initializer (DoS guard:
-/// the block + `eh_proj` hold ~9·`hidden`² floats).
+/// Hard bound on `hidden` accepted by the random initializer (DoS guard: the block + `eh_proj` hold ~9·`hidden`² floats).
 pub const MAX_INIT_HIDDEN: usize = 1024;
 /// Hard bound on `vocab` accepted by the random initializer (DoS guard).
 pub const MAX_INIT_VOCAB: usize = 1 << 21;
-/// Hard bound on the number of floats of any single randomly initialized
-/// matrix (DoS guard for `eh_proj` / `head` / the embedding table).
+/// Hard bound on the number of floats of any single randomly initialized matrix (DoS guard for `eh_proj` / `head` / the embedding table).
 pub const MAX_INIT_MATRIX_FLOATS: usize = 1 << 22;
 
 /// Weights of the single shared transformer block inside the MTP module.
 ///
-/// Layout — row-major, every matrix multiplies a column vector
-/// (`out = W @ x`, i.e. `out[r] = Σ_j W[r][j] · x[j]`):
+/// Layout — row-major, every matrix multiplies a column vector (`out = W @ x`, i.e. `out[r] = Σ_j W[r][j] · x[j]`):
 ///
 /// | field | shape | role |
 /// |---|---|---|
@@ -50,9 +33,7 @@ pub const MAX_INIT_MATRIX_FLOATS: usize = 1 << 22;
 /// | `w_gate_up` | `[2·intermediate, hidden]` | SwiGLU gate (rows `0..intermediate`) and up (rows `intermediate..`) |
 /// | `w_down` | `[hidden, intermediate]` | MLP down projection |
 ///
-/// `intermediate` is the SwiGLU inner width; [`MtpWeights::from_config`]
-/// sets it to `hidden` (a reference choice — the production checkpoint
-/// uses the main model's FFN width).
+/// `intermediate` is the SwiGLU inner width; [`MtpWeights::from_config`] sets it to `hidden` (a reference choice — the production checkpoint uses the main model's FFN width).
 #[derive(Clone)]
 pub struct MtpBlockWeights {
     /// Pre-attention RMSNorm gain `[hidden]`.
@@ -74,8 +55,7 @@ pub struct MtpBlockWeights {
 }
 
 impl MtpBlockWeights {
-    /// Random initialization for tests/reference runs (matrix entries
-    /// uniform in `[-0.02, 0.02]`, unit norm gains).
+    /// Random initialization for tests/reference runs (matrix entries uniform in `[-0.02, 0.02]`, unit norm gains).
     pub(crate) fn random(hidden: usize, rng: &mut Philox) -> MtpBlockWeights {
         MtpBlockWeights {
             attn_norm: vec![1.0; hidden],
@@ -89,8 +69,7 @@ impl MtpBlockWeights {
         }
     }
 
-    /// Validates field shapes against a hidden width of `h` and returns
-    /// the SwiGLU intermediate width implied by `w_down`.
+    /// Validates field shapes against a hidden width of `h` and returns the SwiGLU intermediate width implied by `w_down`.
     pub(crate) fn validate_shapes(&self, h: usize) -> Result<usize> {
         ensure!(h >= 1, InvalidArgument, "block: hidden must be >= 1");
         ensure!(
@@ -105,12 +84,7 @@ impl MtpBlockWeights {
             "block: mlp_norm length {} != hidden {h}",
             self.mlp_norm.len()
         );
-        for (name, m) in [
-            ("wq", &self.wq),
-            ("wk", &self.wk),
-            ("wv", &self.wv),
-            ("wo", &self.wo),
-        ] {
+        for (name, m) in [("wq", &self.wq), ("wk", &self.wk), ("wv", &self.wv), ("wo", &self.wo)] {
             ensure!(
                 (m.len() as u64) == h as u64 * h as u64,
                 DimensionMismatch,
@@ -135,16 +109,9 @@ impl MtpBlockWeights {
         Ok(gi)
     }
 
-    /// Pre-norm transformer block forward over the length-1 draft context
-    /// `x` (`[hidden]`), returning the residual stream (`[hidden]`).
+    /// Pre-norm transformer block forward over the length-1 draft context `x` (`[hidden]`), returning the residual stream (`[hidden]`).
     ///
-    /// `x = x + Wo(softmax(QKᵀ/√d) · V)` then `x = x + Wd(silu(Wg x) ⊙
-    /// (Wu x))`. Single head over the draft context: on this CPU reference
-    /// the context is the single hidden vector (sequence length 1), so
-    /// `QKᵀ/√d` is a 1×1 score matrix and its softmax is exactly `[1.0]` —
-    /// attention degenerates to the value path. The score/softmax path is
-    /// spelled out so the block remains a structurally complete pre-norm
-    /// transformer block.
+    /// `x = x + Wo(softmax(QKᵀ/√d) · V)` then `x = x + Wd(silu(Wg x) ⊙ (Wu x))`. Single head over the draft context: on this CPU reference the context is the single hidden vector (sequence length 1), so `QKᵀ/√d` is a 1×1 score matrix and its softmax is exactly `[1.0]` — attention degenerates to the value path. The score/softmax path is spelled out so the block remains a structurally complete pre-norm transformer block.
     pub(crate) fn forward(&self, x: &[f32]) -> Result<Vec<f32>> {
         let h = x.len();
         let gi = self.validate_shapes(h)?;
@@ -182,14 +149,11 @@ impl MtpBlockWeights {
 /// Forward semantics (V3 technical report §2.3):
 ///
 /// ```text
-/// h'     = rmsnorm_shared(eh_proj @ [h ; emb(t_next)])
-/// x      = block(h')                        // one shared pre-norm block
-/// logits = head @ rmsnorm_depth(x)
+/// h'     = rmsnorm_shared(eh_proj @ [h ; emb(t_next)]) x      = block(h')                        // one shared pre-norm block logits = head @ rmsnorm_depth(x)
 /// ```
 #[derive(Clone)]
 pub struct MtpWeights {
-    /// Concatenation projection `[hidden, 2 * hidden]` acting on
-    /// `[h ; emb(t_next)]` (hidden state first, embedding second).
+    /// Concatenation projection `[hidden, 2 * hidden]` acting on `[h ; emb(t_next)]` (hidden state first, embedding second).
     pub eh_proj: Vec<f32>,
     /// Shared RMSNorm gain applied after `eh_proj` `[hidden]`.
     pub shared_norm: Vec<f32>,
@@ -204,15 +168,7 @@ pub struct MtpWeights {
 impl MtpWeights {
     /// Random initialization for tests and small reference models.
     ///
-    /// `cfg` is clamped into the bounds documented on
-    /// [`MAX_INIT_HIDDEN`] / [`MAX_INIT_VOCAB`] /
-    /// [`MAX_INIT_MATRIX_FLOATS`] before any allocation, so this
-    /// constructor is safe on untrusted configurations. Production-sized
-    /// modules (hidden 7168, vocab ~129k ⇒ tens of GB of random weights)
-    /// must come from a checkpoint instead. The caller should validate
-    /// `cfg` first ([`MtpConfig::validate`]); clamping only guards
-    /// allocation — a clamped module refuses mismatched inputs at
-    /// [`MtpWeights::forward_logits`] with a shape error.
+    /// `cfg` is clamped into the bounds documented on [`MAX_INIT_HIDDEN`] / [`MAX_INIT_VOCAB`] / [`MAX_INIT_MATRIX_FLOATS`] before any allocation, so this constructor is safe on untrusted configurations. Production-sized modules (hidden 7168, vocab ~129k ⇒ tens of GB of random weights) must come from a checkpoint instead. The caller should validate `cfg` first ([`MtpConfig::validate`]); clamping only guards allocation — a clamped module refuses mismatched inputs at [`MtpWeights::forward_logits`] with a shape error.
     pub fn from_config(cfg: &MtpConfig, rng: &mut Philox) -> MtpWeights {
         let (hidden, vocab) = clamped_dims(cfg);
         MtpWeights {
@@ -224,24 +180,13 @@ impl MtpWeights {
         }
     }
 
-    /// The shared trunk forward — everything before the depth norm and
-    /// head: `x = block(rmsnorm_shared(eh_proj @ [h ; emb(t_next)]))`.
-    /// This is the P-EAGLE-class shared hidden state the parallel draft
-    /// head's per-position token heads read (see
-    /// [`crate::ParallelDraftHead`]); splitting it out of
-    /// [`MtpWeights::forward_logits`] changes no arithmetic (the split
-    /// is bit-identical by construction).
+    /// The shared trunk forward — everything before the depth norm and head: `x = block(rmsnorm_shared(eh_proj @ [h ; emb(t_next)]))`. This is the P-EAGLE-class shared hidden state the parallel draft head's per-position token heads read (see [`crate::ParallelDraftHead`]); splitting it out of [`MtpWeights::forward_logits`] changes no arithmetic (the split is bit-identical by construction).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] / [`Error::DimensionMismatch`] on
-    /// shape disagreements.
+    /// [`Error::InvalidArgument`] / [`Error::DimensionMismatch`] on shape disagreements.
     pub fn forward_shared(&self, hidden_state: &[f32], token_emb: &[f32]) -> Result<Vec<f32>> {
         let h = hidden_state.len();
-        ensure!(
-            h >= 1,
-            InvalidArgument,
-            "forward_shared: hidden_state must be non-empty"
-        );
+        ensure!(h >= 1, InvalidArgument, "forward_shared: hidden_state must be non-empty");
         ensure!(
             token_emb.len() == h,
             DimensionMismatch,
@@ -271,13 +216,9 @@ impl MtpWeights {
         self.block.forward(&hprime)
     }
 
-    /// Runs the MTP module. `hidden_state` is the main model's hidden
-    /// vector for the last accepted position; `token_emb` is the embedding
-    /// of the next (draft) token. Returns the `[vocab]` logits for the
-    /// position after that token.
+    /// Runs the MTP module. `hidden_state` is the main model's hidden vector for the last accepted position; `token_emb` is the embedding of the next (draft) token. Returns the `[vocab]` logits for the position after that token.
     ///
-    /// All shapes are validated against `hidden_state.len()`, which
-    /// defines the hidden width the weights are interpreted with.
+    /// All shapes are validated against `hidden_state.len()`, which defines the hidden width the weights are interpreted with.
     pub fn forward_logits(&self, hidden_state: &[f32], token_emb: &[f32]) -> Result<Vec<f32>> {
         let h = hidden_state.len();
         ensure!(
@@ -313,8 +254,7 @@ pub(crate) fn clamped_dims(cfg: &MtpConfig) -> (usize, usize) {
     (hidden, vocab)
 }
 
-/// Row-major matrix–vector product: `out[r] = Σ_j w[r * cols + j] · x[j]`
-/// with sequential `f32` accumulation (fixed order ⇒ deterministic).
+/// Row-major matrix–vector product: `out[r] = Σ_j w[r * cols + j] · x[j]` with sequential `f32` accumulation (fixed order ⇒ deterministic).
 pub(crate) fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
     ensure!(
         (w.len() as u64) == rows as u64 * cols as u64,
@@ -322,12 +262,7 @@ pub(crate) fn matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Result<V
         "matvec: weight buffer has {} floats, expected {rows}x{cols}",
         w.len()
     );
-    ensure!(
-        x.len() == cols,
-        DimensionMismatch,
-        "matvec: input length {} does not match column count {cols}",
-        x.len()
-    );
+    ensure!(x.len() == cols, DimensionMismatch, "matvec: input length {} does not match column count {cols}", x.len());
     let mut out = vec![0.0f32; rows];
     for (r, o) in out.iter_mut().enumerate() {
         *o = dot(&w[r * cols..(r + 1) * cols], x);
@@ -346,11 +281,7 @@ mod tests {
 
     #[test]
     fn random_init_shapes() {
-        let cfg = MtpConfig {
-            hidden: 8,
-            vocab: 16,
-            draft_len: 5,
-        };
+        let cfg = MtpConfig { hidden: 8, vocab: 16, draft_len: 5 };
         let w = MtpWeights::from_config(&cfg, &mut Philox::new(1, 2));
         assert_eq!(w.eh_proj.len(), 2 * 8 * 8);
         assert_eq!(w.shared_norm.len(), 8);
@@ -375,11 +306,7 @@ mod tests {
 
     #[test]
     fn from_config_is_deterministic() {
-        let cfg = MtpConfig {
-            hidden: 6,
-            vocab: 9,
-            draft_len: 4,
-        };
+        let cfg = MtpConfig { hidden: 6, vocab: 9, draft_len: 4 };
         let w1 = MtpWeights::from_config(&cfg, &mut Philox::new(77, 1));
         let w2 = MtpWeights::from_config(&cfg, &mut Philox::new(77, 1));
         assert_eq!(w1.eh_proj, w2.eh_proj);
@@ -392,11 +319,7 @@ mod tests {
 
     #[test]
     fn forward_logits_shapes_finite_deterministic() {
-        let cfg = MtpConfig {
-            hidden: 8,
-            vocab: 12,
-            draft_len: 5,
-        };
+        let cfg = MtpConfig { hidden: 8, vocab: 12, draft_len: 5 };
         let w = MtpWeights::from_config(&cfg, &mut Philox::new(3, 4));
         let h: Vec<f32> = (0..8).map(|i| (i as f32) * 0.5 - 1.75).collect();
         let e: Vec<f32> = (0..8).map(|i| ((i * 7 + 3) as f32) * 0.11 - 0.4).collect();
@@ -416,11 +339,7 @@ mod tests {
     fn zero_eh_proj_gives_zero_logits() {
         // rmsnorm(0) = 0 and the block is residual, so a zero eh_proj must
         // produce an exactly-zero logit vector.
-        let cfg = MtpConfig {
-            hidden: 4,
-            vocab: 6,
-            draft_len: 2,
-        };
+        let cfg = MtpConfig { hidden: 4, vocab: 6, draft_len: 2 };
         let mut w = MtpWeights::from_config(&cfg, &mut Philox::new(5, 5));
         for v in w.eh_proj.iter_mut() {
             *v = 0.0;
@@ -440,11 +359,7 @@ mod tests {
         // the two norms, the block residual structure and the head.
         let hidden = 2usize;
         let vocab = 3usize;
-        let cfg = MtpConfig {
-            hidden,
-            vocab,
-            draft_len: 2,
-        };
+        let cfg = MtpConfig { hidden, vocab, draft_len: 2 };
         let mut w = MtpWeights::from_config(&cfg, &mut Philox::new(9, 9));
         w.eh_proj = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         w.shared_norm = vec![1.0; hidden];
@@ -479,22 +394,14 @@ mod tests {
     #[test]
     fn from_config_clamps_untrusted_dimensions() {
         // A huge vocabulary is clamped so the head stays bounded (DoS guard).
-        let cfg = MtpConfig {
-            hidden: 4,
-            vocab: u32::MAX as usize,
-            draft_len: 2,
-        };
+        let cfg = MtpConfig { hidden: 4, vocab: u32::MAX as usize, draft_len: 2 };
         let w = MtpWeights::from_config(&cfg, &mut Philox::new(2, 2));
         let expect_vocab = MAX_INIT_MATRIX_FLOATS / 4;
         assert_eq!(w.head.len(), expect_vocab * 4);
         assert!(w.head.len() <= MAX_INIT_MATRIX_FLOATS);
 
         // Degenerate dimensions clamp to 1 — no panic, consistent shapes.
-        let cfg = MtpConfig {
-            hidden: 0,
-            vocab: 3,
-            draft_len: 1,
-        };
+        let cfg = MtpConfig { hidden: 0, vocab: 3, draft_len: 1 };
         let w = MtpWeights::from_config(&cfg, &mut Philox::new(3, 3));
         assert_eq!(w.eh_proj.len(), 2); // [1, 2]
         assert_eq!(w.head.len(), 3); // [3, 1]

@@ -1,8 +1,6 @@
 //! # deepinfer-kernels — GPU kernels for the DeepSeek inference stack
 //!
-//! Shared CUDA/HIP C++ sources (in `kernels/`), JIT-compiled at runtime by
-//! [`deepinfer_gpu::jit`] for the exact device in use, plus typed Rust
-//! launchers for every operator the DeepInfer model forward pass needs:
+//! Shared CUDA/HIP C++ sources (in `kernels/`), JIT-compiled at runtime by [`deepinfer_gpu::jit`] for the exact device in use, plus typed Rust launchers for every operator the DeepInfer model forward pass needs:
 //!
 //! * elementwise: RMSNorm, interleaved RoPE (+ O-RoPE conjugate), SiLU-mul,
 //!   residual add, f32↔bf16 casts
@@ -27,26 +25,18 @@
 //!   parallelism** — all-to-all FP8 dispatch and weighted combine over
 //!   `memcpy_peer_async` with event barriers
 //!
-//! Numerics are ports of the CPU reference crates (`deepinfer-core`
-//! bit-exact codecs; `deepinfer-gemm` / `-mla` / `-dsa` / `-moe` semantics)
-//! and are validated by golden tests that run the CPU reference on the same
-//! inputs whenever a GPU is present (auto-skipped otherwise).
+//! Numerics are ports of the CPU reference crates (`deepinfer-core` bit-exact codecs; `deepinfer-gemm` / `-mla` / `-dsa` / `-moe` semantics) and are validated by golden tests that run the CPU reference on the same inputs whenever a GPU is present (auto-skipped otherwise).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Cache key of a tcgen05 tensor-map pair: `(a_ptr, b_ptr, m, n, k, g,
-/// tag)` — `g` is the grouped expert count (0 for dense), `tag`
-/// disambiguates dense (0), grouped-contiguous (1) and grouped-masked
-/// (2) sites over identical shapes.
+/// Cache key of a tcgen05 tensor-map pair: `(a_ptr, b_ptr, m, n, k, g, tag)` — `g` is the grouped expert count (0 for dense), `tag` disambiguates dense (0), grouped-contiguous (1) and grouped-masked (2) sites over identical shapes.
 type TmKey = (u64, u64, usize, usize, usize, usize, u8);
 /// The cached (A, B) tensor maps of one GEMM site.
 type TmPair = (TensorMap, TensorMap);
 
 use deepinfer_core::{ensure, Error, Result};
-use deepinfer_gpu::{
-    compile_and_load, Backend, Buffer, Device, Function, GpuArch, Module, Stream, TensorMap,
-};
+use deepinfer_gpu::{compile_and_load, Backend, Buffer, Device, Function, GpuArch, Module, Stream, TensorMap};
 
 mod attention;
 mod decode;
@@ -63,13 +53,9 @@ pub use decode::{fanout_params, DecodeParams, StepGeometry};
 pub use elementwise::CacheFormat;
 pub use gemm::GemmDType;
 pub use peer::{build_send_plan, PeerMesh, SendPlan};
-pub use peer_ll::{
-    default_rank_map, default_slot_map, experts_per_rank, FusedBuffers, SymmetricEp, SymmetricHeap,
-};
+pub use peer_ll::{default_rank_map, default_slot_map, experts_per_rank, FusedBuffers, SymmetricEp, SymmetricHeap};
 pub use sampler::SampleParams;
-pub use serve::{
-    mega_shared, mega_tile_n, mega_wdtype, ServeCellIn, SERVE_CELL_FIELDS, SERVE_PAGE,
-};
+pub use serve::{mega_shared, mega_tile_n, mega_wdtype, ServeCellIn, SERVE_CELL_FIELDS, SERVE_PAGE};
 
 /// Embedded kernel sources (one translation unit per group).
 pub mod source {
@@ -77,18 +63,15 @@ pub mod source {
     pub const COMMON: &str = include_str!("../kernels/common.cuh");
     /// Norms, RoPE, activations, quantization, KV-cache encode.
     pub const ELEMENTWISE: &str = include_str!("../kernels/elementwise.cu");
-    /// Dense / grouped FP8 + BF16 + F32 NT GEMMs (incl. the masked
-    /// graph-safe grouped GEMM).
+    /// Dense / grouped FP8 + BF16 + F32 NT GEMMs (incl. the masked graph-safe grouped GEMM).
     pub const GEMM: &str = include_str!("../kernels/gemm.cu");
-    /// MLA decode (split-KV + combine, dedicated FP4 path, device-scalar
-    /// dense) and prefill (dense causal / sparse).
+    /// MLA decode (split-KV + combine, dedicated FP4 path, device-scalar dense) and prefill (dense causal / sparse).
     pub const ATTENTION: &str = include_str!("../kernels/attention.cu");
     /// DSA lightning indexer, conv branch, gate, top-K.
     pub const DSA: &str = include_str!("../kernels/dsa.cu");
     /// MoE routing, dispatch (aligned + masked), combine, fills.
     pub const MOE: &str = include_str!("../kernels/moe.cu");
-    /// Device-resident decode parameter block layout (ABI with the Rust
-    /// mirror in `decode.rs`).
+    /// Device-resident decode parameter block layout (ABI with the Rust mirror in `decode.rs`).
     pub const DECODE_PARAMS: &str = include_str!("../kernels/decode_params.h");
     /// The graph-replayable `_dev` decode kernel family.
     pub const DECODE: &str = include_str!("../kernels/decode.cu");
@@ -116,9 +99,7 @@ fn build_module(device: &Device, name: &str, src: &str) -> Result<Module> {
 
 /// Build the tcgen05 module when `device` is a Blackwell-class CUDA device.
 ///
-/// The `a`-suffixed targets carry the tcgen05 instructions (the portable
-/// `sm_100` target rejects them); the matching `compute_…a` PTX is the
-/// fallback when the local NVRTC predates the cubin target.
+/// The `a`-suffixed targets carry the tcgen05 instructions (the portable `sm_100` target rejects them); the matching `compute_…a` PTX is the fallback when the local NVRTC predates the cubin target.
 fn sm100_module(device: &Device) -> Result<Option<Module>> {
     if device.backend() != Backend::Cuda {
         return Ok(None);
@@ -131,11 +112,7 @@ fn sm100_module(device: &Device) -> Result<Option<Module>> {
         return Ok(None);
     }
     // Family targets: 10.0/10.1 -> sm_100a, 10.3+ -> sm_103a (B300).
-    let (sm, compute) = if minor >= 3 {
-        ("sm_103a", "compute_103a")
-    } else {
-        ("sm_100a", "compute_100a")
-    };
+    let (sm, compute) = if minor >= 3 { ("sm_103a", "compute_103a") } else { ("sm_100a", "compute_100a") };
     let src = format!("{}\n{}", source::COMMON, source::GEMM_SM100);
     let m = deepinfer_gpu::compile_and_load_with_arch(
         device,
@@ -150,8 +127,7 @@ fn sm100_module(device: &Device) -> Result<Option<Module>> {
 
 /// Compiled kernel library bound to one device.
 ///
-/// All kernel entry points are resolved once at construction. Launches are
-/// enqueued on caller-provided streams; nothing synchronizes implicitly.
+/// All kernel entry points are resolved once at construction. Launches are enqueued on caller-provided streams; nothing synchronizes implicitly.
 pub struct Kernels {
     device: Device,
     m_elem: Module,
@@ -160,30 +136,22 @@ pub struct Kernels {
     m_dsa: Module,
     m_moe: Module,
     m_dec: Module,
-    /// tcgen05 module — present only on CUDA devices with compute
-    /// capability >= 10.0 (compiled for the `sm_100a`/`sm_103a` family
-    /// target). Everything else keeps the portable module set above.
+    /// tcgen05 module — present only on CUDA devices with compute capability >= 10.0 (compiled for the `sm_100a`/`sm_103a` family target). Everything else keeps the portable module set above.
     m_gemm100: Option<Module>,
-    /// Low-latency symmetric-buffer EP module (any backend; the kernels
-    /// degrade to in-rank copies when world == 1).
+    /// Low-latency symmetric-buffer EP module (any backend; the kernels degrade to in-rank copies when world == 1).
     m_peer_ll: Module,
     /// Paged multi-sequence serving module.
     m_serve: Module,
     /// Device-side sampling module.
     m_samp: Module,
     cache: Mutex<HashMap<&'static str, Function>>,
-    /// Tensor maps for the tcgen05 GEMM, keyed by
-    /// `(a_ptr, b_ptr, m, n, k)`; bounded, cleared on overflow.
+    /// Tensor maps for the tcgen05 GEMM, keyed by `(a_ptr, b_ptr, m, n, k)`; bounded, cleared on overflow.
     tm_cache: Mutex<HashMap<TmKey, TmPair>>,
-    /// Whether the tcgen05 fp8 kernel's dynamic-smem attribute was
-    /// already raised (per-function, sticky).
+    /// Whether the tcgen05 fp8 kernel's dynamic-smem attribute was already raised (per-function, sticky).
     sm100_smem_set: Mutex<bool>,
-    /// Whether the tcgen05 nvfp4 kernel's dynamic-smem attribute was
-    /// already raised (per-function, sticky).
+    /// Whether the tcgen05 nvfp4 kernel's dynamic-smem attribute was already raised (per-function, sticky).
     sm100_nvfp4_smem_set: Mutex<bool>,
-    /// Whether the tcgen05 grouped kernels' dynamic-smem attribute was
-    /// already raised (sticky; both grouped kernels share the fp8 tile
-    /// geometry).
+    /// Whether the tcgen05 grouped kernels' dynamic-smem attribute was already raised (sticky; both grouped kernels share the fp8 tile geometry).
     sm100_grouped_smem_set: Mutex<bool>,
 }
 
@@ -205,12 +173,7 @@ impl Kernels {
         let ca = format!("{}\n{}", source::COMMON, source::ATTENTION);
         let cd = format!("{}\n{}", source::COMMON, source::DSA);
         let cm = format!("{}\n{}", source::COMMON, source::MOE);
-        let ck = format!(
-            "{}\n{}\n{}",
-            source::COMMON,
-            source::DECODE_PARAMS,
-            source::DECODE
-        );
+        let ck = format!("{}\n{}\n{}", source::COMMON, source::DECODE_PARAMS, source::DECODE);
         let cpl = format!("{}\n{}", source::COMMON, source::PEER_LL);
         let csv = format!("{}\n{}", source::COMMON, source::SERVE);
         let csa = format!("{}\n{}", source::COMMON, source::SAMPLER);
@@ -239,8 +202,7 @@ impl Kernels {
         Ok(k)
     }
 
-    /// Whether the tcgen05 (5th-gen tensor core) GEMM module is available
-    /// on this device (CUDA with compute capability >= 10.0).
+    /// Whether the tcgen05 (5th-gen tensor core) GEMM module is available on this device (CUDA with compute capability >= 10.0).
     pub fn tcgen05_available(&self) -> bool {
         self.m_gemm100.is_some()
     }
@@ -250,8 +212,7 @@ impl Kernels {
         &self.device
     }
 
-    /// Resolve (and memoize) a kernel entry point by name. Memoized lookups
-    /// cost one uncontended mutex lock; misses do one driver lookup.
+    /// Resolve (and memoize) a kernel entry point by name. Memoized lookups cost one uncontended mutex lock; misses do one driver lookup.
     pub fn f(&self, name: &'static str) -> Result<Function> {
         if let Some(f) = self.cache.lock().expect("kernel cache poisoned").get(name) {
             return Ok(f.clone());
@@ -269,17 +230,13 @@ impl Kernels {
             }
             n if n.starts_with("di_gather_rows") => &self.m_att,
             n if n.starts_with("di_silu_mul_masked") => &self.m_moe,
-            n if n.starts_with("di_gemm_fp8_nt_sm100a") || n.ends_with("_sm100a_kernel") => {
-                self.m_gemm100.as_ref().ok_or_else(|| {
-                    Error::invalid("the tcgen05 GEMM needs CUDA compute capability >= 10.0")
-                })?
-            }
+            n if n.starts_with("di_gemm_fp8_nt_sm100a") || n.ends_with("_sm100a_kernel") => self
+                .m_gemm100
+                .as_ref()
+                .ok_or_else(|| Error::invalid("the tcgen05 GEMM needs CUDA compute capability >= 10.0"))?,
             n if n.starts_with("di_ep_") => &self.m_peer_ll,
             n if n.starts_with("di_serve_") => &self.m_serve,
-            n if n.starts_with("di_sample_")
-                || n.starts_with("di_draft_pick_")
-                || n.starts_with("di_verify_") =>
-            {
+            n if n.starts_with("di_sample_") || n.starts_with("di_draft_pick_") || n.starts_with("di_verify_") => {
                 &self.m_samp
             }
             n if n.starts_with("di_gemv") => &self.m_elem,
@@ -309,19 +266,11 @@ impl Kernels {
             {
                 &self.m_dsa
             }
-            n if n.starts_with("di_moe")
-                || n.starts_with("di_fill")
-                || n.starts_with("di_sigmoid") =>
-            {
-                &self.m_moe
-            }
+            n if n.starts_with("di_moe") || n.starts_with("di_fill") || n.starts_with("di_sigmoid") => &self.m_moe,
             _ => return Err(Error::internal(format!("unknown kernel `{name}`"))),
         };
         let f = module.function(name)?;
-        self.cache
-            .lock()
-            .expect("kernel cache poisoned")
-            .insert(name, f.clone());
+        self.cache.lock().expect("kernel cache poisoned").insert(name, f.clone());
         Ok(f)
     }
 
@@ -340,11 +289,7 @@ impl Kernels {
         let f = self.f(name)?;
         f.launch(
             &self.device,
-            deepinfer_gpu::Launch {
-                grid: (grid.max(1), 1, 1),
-                block: (block, 1, 1),
-                shared,
-            },
+            deepinfer_gpu::Launch { grid: (grid.max(1), 1, 1), block: (block, 1, 1), shared },
             &args,
             stream,
         )
@@ -374,10 +319,7 @@ mod tests {
             ("sampler", source::SAMPLER),
         ] {
             assert!(s.len() > 1000, "{name} source suspiciously short");
-            assert!(
-                s.contains("extern \"C\" __global__"),
-                "{name} has no kernels"
-            );
+            assert!(s.contains("extern \"C\" __global__"), "{name} has no kernels");
         }
         assert!(source::DECODE_PARAMS.contains("DP_COUNT"));
     }

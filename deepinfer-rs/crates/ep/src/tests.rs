@@ -1,18 +1,11 @@
-//! Integration tests for `deepinfer-ep` (dispatch / recv / combine /
-//! low-latency dispatch, FP8 payloads, alignment, determinism).
+//! Integration tests for `deepinfer-ep` (dispatch / recv / combine / low-latency dispatch, FP8 payloads, alignment, determinism).
 
 use crate::{combine, dispatch, low_latency_dispatch, recv, DispatchPayload, EpConfig};
 use deepinfer_core::prop::{assert_close_slice, prop};
 use deepinfer_core::rng::Philox;
 
 fn cfg(alignment: usize, hidden: usize) -> EpConfig {
-    EpConfig {
-        world_size: 2,
-        num_experts: 4,
-        num_max_tokens_per_rank: 1024,
-        hidden,
-        expert_alignment: alignment,
-    }
+    EpConfig { world_size: 2, num_experts: 4, num_max_tokens_per_rank: 1024, hidden, expert_alignment: alignment }
 }
 
 fn row(x: &[f32], tokens: usize, t: usize) -> &[f32] {
@@ -76,13 +69,7 @@ fn dispatch_validates_inputs() {
     bad_x[3] = f32::INFINITY;
     assert!(dispatch(&c, 0, &bad_x, &idx, &w, 3, 2, false).is_err());
     // Per-receiver capacity exceeded.
-    let tight = EpConfig {
-        world_size: 2,
-        num_experts: 4,
-        num_max_tokens_per_rank: 1,
-        hidden: 8,
-        expert_alignment: 1,
-    };
+    let tight = EpConfig { world_size: 2, num_experts: 4, num_max_tokens_per_rank: 1, hidden: 8, expert_alignment: 1 };
     assert!(dispatch(&tight, 0, &x, &idx, &w, 3, 2, false).is_err());
 }
 
@@ -117,9 +104,7 @@ fn round_trip_f32_single_sender() {
     let c = cfg(1, 8);
     let (tokens, k) = (5usize, 2);
     let mut rng = Philox::new(0xE9, 1);
-    let x: Vec<f32> = (0..tokens * 8)
-        .map(|_| rng.uniform_f32(-1.0, 1.0))
-        .collect();
+    let x: Vec<f32> = (0..tokens * 8).map(|_| rng.uniform_f32(-1.0, 1.0)).collect();
     let idx: Vec<u32> = (0..tokens * k).map(|i| (i % 4) as u32).collect();
     let w: Vec<f32> = (0..tokens * k).map(|_| rng.uniform_f32(0.1, 0.9)).collect();
 
@@ -179,9 +164,7 @@ fn recv_orders_by_expert_sender_token_k() {
     let res = recv(&c, 0, &[(p1, h1), (p0, h0)]).unwrap();
     // Rank 0 owns experts 0,1: each sender contributes its two expert-0
     // pairs -> 4 rows, ordered (expert, sender, token, k).
-    let got: Vec<f32> = (0..res.recv_x.len() / 8)
-        .map(|r| res.recv_x[r * 8])
-        .collect();
+    let got: Vec<f32> = (0..res.recv_x.len() / 8).map(|r| res.recv_x[r * 8]).collect();
     assert_eq!(got, vec![1.0, 1.0, 2.0, 2.0]);
     assert_eq!(res.recv_src_idx, vec![0, 0, 0, 0]);
     assert_eq!(res.handle.token_slots.len(), 4);
@@ -218,9 +201,7 @@ fn fp8_payload_round_trip_bounds() {
     let c = cfg(1, 128); // hidden must be a multiple of the 128 quant group
     let mut rng = Philox::new(0xE8, 7);
     let (tokens, k) = (4usize, 2);
-    let x: Vec<f32> = (0..tokens * 128)
-        .map(|_| rng.uniform_f32(-2.0, 2.0))
-        .collect();
+    let x: Vec<f32> = (0..tokens * 128).map(|_| rng.uniform_f32(-2.0, 2.0)).collect();
     let idx = vec![0u32, 1, 2, 3, 0, 1, 2, 3];
     let w = vec![0.25f32; 8];
     let (p32, h32) = dispatch(&c, 0, &x, &idx, &w, tokens, k, false).unwrap();
@@ -238,17 +219,7 @@ fn fp8_payload_round_trip_bounds() {
     assert!(worst <= 0.2, "fp8 relative error {worst} exceeds 0.2");
     // Non-multiple-of-128 hidden must fail FP8 dispatch.
     let bad = cfg(1, 100);
-    assert!(dispatch(
-        &bad,
-        0,
-        &vec![0.1; 2 * 100],
-        &[0, 1],
-        &[0.5, 0.5],
-        2,
-        1,
-        true
-    )
-    .is_err());
+    assert!(dispatch(&bad, 0, &vec![0.1; 2 * 100], &[0, 1], &[0.5, 0.5], 2, 1, true).is_err());
 }
 
 #[test]
@@ -296,26 +267,16 @@ fn determinism_property() {
         let c = cfg(1, 8);
         let tokens = rng.uniform_usize(1, 6);
         let k = rng.uniform_usize(1, 3);
-        let x: Vec<f32> = (0..tokens * 8)
-            .map(|_| rng.uniform_f32(-1.0, 1.0))
-            .collect();
-        let idx: Vec<u32> = (0..tokens * k)
-            .map(|_| rng.uniform_usize(0, 4) as u32)
-            .collect();
-        let w: Vec<f32> = (0..tokens * k)
-            .map(|_| rng.uniform_f32(0.05, 0.95))
-            .collect();
+        let x: Vec<f32> = (0..tokens * 8).map(|_| rng.uniform_f32(-1.0, 1.0)).collect();
+        let idx: Vec<u32> = (0..tokens * k).map(|_| rng.uniform_usize(0, 4) as u32).collect();
+        let w: Vec<f32> = (0..tokens * k).map(|_| rng.uniform_f32(0.05, 0.95)).collect();
         type Outs = Vec<(Vec<f32>, Vec<u32>, Vec<u32>)>;
         let run = || -> deepinfer_core::Result<Outs> {
             let mut outs: Outs = Vec::new();
             for rank in 0..c.world_size {
                 let (p, h) = dispatch(&c, rank, &x, &idx, &w, tokens, k, false)?;
                 let res = recv(&c, rank, &[(p, h)])?;
-                outs.push((
-                    res.recv_x.clone(),
-                    res.recv_src_idx.clone(),
-                    res.recv_topk_idx.clone(),
-                ));
+                outs.push((res.recv_x.clone(), res.recv_src_idx.clone(), res.recv_topk_idx.clone()));
             }
             Ok(outs)
         };
@@ -332,62 +293,46 @@ fn determinism_property() {
 
 #[test]
 fn round_trip_property() {
-    prop(
-        "ep dispatch/recv/combine == local moe",
-        0xE6,
-        40,
-        |_i, rng| {
-            let c = cfg(1, 8);
-            let tokens = rng.uniform_usize(1, 5);
-            let k = rng.uniform_usize(1, 3);
-            let x: Vec<f32> = (0..tokens * 8)
-                .map(|_| rng.uniform_f32(-1.0, 1.0))
-                .collect();
-            let idx: Vec<u32> = (0..tokens * k)
-                .map(|_| rng.uniform_usize(0, 4) as u32)
-                .collect();
-            let w: Vec<f32> = (0..tokens * k)
-                .map(|_| rng.uniform_f32(0.05, 0.95))
-                .collect();
+    prop("ep dispatch/recv/combine == local moe", 0xE6, 40, |_i, rng| {
+        let c = cfg(1, 8);
+        let tokens = rng.uniform_usize(1, 5);
+        let k = rng.uniform_usize(1, 3);
+        let x: Vec<f32> = (0..tokens * 8).map(|_| rng.uniform_f32(-1.0, 1.0)).collect();
+        let idx: Vec<u32> = (0..tokens * k).map(|_| rng.uniform_usize(0, 4) as u32).collect();
+        let w: Vec<f32> = (0..tokens * k).map(|_| rng.uniform_f32(0.05, 0.95)).collect();
 
-            let (payload, handle) = dispatch(&c, 0, &x, &idx, &w, tokens, k, false)?;
-            let res = recv(&c, 0, &[(payload, handle)])?;
-            let true_rows = res.handle.token_slots.len();
-            let mut expert_out = Vec::with_capacity(true_rows * 8);
-            for r in 0..true_rows {
-                expert_out.extend_from_slice(&expert_fn(&res.recv_x[r * 8..(r + 1) * 8]));
-            }
-            let y = combine(&c, &res.handle, &expert_out)?;
-            // Expected over rank-0-owned pairs only (single-sender recv per rank
-            // keeps token indices disjoint in the mirror handle).
-            let mut expect = vec![0.0f32; tokens * 8];
-            for t in 0..tokens {
-                for ki in 0..k {
-                    let i = t * k + ki;
-                    if c.owner_rank(idx[i]) != 0 {
-                        continue;
-                    }
-                    let f = expert_fn(row(&x, tokens, t));
-                    for d in 0..8 {
-                        expect[t * 8 + d] += w[i] * f[d];
-                    }
+        let (payload, handle) = dispatch(&c, 0, &x, &idx, &w, tokens, k, false)?;
+        let res = recv(&c, 0, &[(payload, handle)])?;
+        let true_rows = res.handle.token_slots.len();
+        let mut expert_out = Vec::with_capacity(true_rows * 8);
+        for r in 0..true_rows {
+            expert_out.extend_from_slice(&expert_fn(&res.recv_x[r * 8..(r + 1) * 8]));
+        }
+        let y = combine(&c, &res.handle, &expert_out)?;
+        // Expected over rank-0-owned pairs only (single-sender recv per rank
+        // keeps token indices disjoint in the mirror handle).
+        let mut expect = vec![0.0f32; tokens * 8];
+        for t in 0..tokens {
+            for ki in 0..k {
+                let i = t * k + ki;
+                if c.owner_rank(idx[i]) != 0 {
+                    continue;
+                }
+                let f = expert_fn(row(&x, tokens, t));
+                for d in 0..8 {
+                    expect[t * 8 + d] += w[i] * f[d];
                 }
             }
-            let mut covered = vec![false; tokens];
-            for &(t, _) in &res.handle.token_slots {
-                covered[t as usize] = true;
+        }
+        let mut covered = vec![false; tokens];
+        for &(t, _) in &res.handle.token_slots {
+            covered[t as usize] = true;
+        }
+        for t in 0..tokens {
+            if covered[t] {
+                assert_close_slice(&y[t * 8..(t + 1) * 8], &expect[t * 8..(t + 1) * 8], 1e-5, "prop");
             }
-            for t in 0..tokens {
-                if covered[t] {
-                    assert_close_slice(
-                        &y[t * 8..(t + 1) * 8],
-                        &expect[t * 8..(t + 1) * 8],
-                        1e-5,
-                        "prop",
-                    );
-                }
-            }
-            Ok(())
-        },
-    );
+        }
+        Ok(())
+    });
 }

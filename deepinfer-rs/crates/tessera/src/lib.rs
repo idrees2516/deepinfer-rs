@@ -1,12 +1,8 @@
-//! Tessera interop for DeepInfer-rs: the bridge to the
-//! multi-platform tessera inference engine
-//! (github.com/kindlingai/tessera — "an engine to build engines",
-//! Metal/ROCm/CUDA/CPU backends), so a DeepInfer deployment can serve
+//! Tessera interop for DeepInfer-rs: the bridge to the multi-platform tessera inference engine (github.com/kindlingai/tessera — "an engine to build engines", Metal/ROCm/CUDA/CPU backends), so a DeepInfer deployment can serve
 //! *any kind of model on any hardware* while keeping everything our
 //! stack owns on the platforms it targets natively.
 //!
-//! Three bridges, one per axis of the integration (see
-//! `docs/TESSERA.md` for the full architecture):
+//! Three bridges, one per axis of the integration (see `docs/TESSERA.md` for the full architecture):
 //!
 //! * **Our models on any hardware** ([`config_map`], [`manifest`]):
 //!   our DeepSeek-lineage model maps onto the tessera MLA model
@@ -27,11 +23,7 @@
 //!   our CUDA path while decode runs on a tessera backend elsewhere
 //!   (the P/D fleet layer on top of `deepinfer-pd`'s native wire).
 //!
-//! The crate is zero-dependency by project rule (core, pd and runtime
-//! only); nothing here links, embeds or vendor-copies tessera — the
-//! bridges are documented contracts (JSON forms and wire frames),
-//! validated against the real tessera code by the standalone bridge
-//! and its script.
+//! The crate is zero-dependency by project rule (core, pd and runtime only); nothing here links, embeds or vendor-copies tessera — the bridges are documented contracts (JSON forms and wire frames), validated against the real tessera code by the standalone bridge and its script.
 
 pub mod config_map;
 pub mod kvhandoff;

@@ -1,19 +1,8 @@
-//! The foreign-engine proxy core: one generic relay for every
-//! OpenAI-compatible sidecar behind our HTTP surface.
+//! The foreign-engine proxy core: one generic relay for every OpenAI-compatible sidecar behind our HTTP surface.
 //!
-//! The tessera proxy route ([`crate::tessera`]) was the first engine
-//! behind this relay; the NInfer sidecar and the remote
-//! OpenAI-compatible endpoint ([`crate::foreign`]) share the same
-//! contract: a `model` (the routing key the request's `model` field
-//! must name, unless `route_all`), a non-streaming `chat` and a
-//! streaming `chat_stream` that hands SSE `data:` payloads over
-//! one at a time. [`ChatSidecar`] captures that contract;
-//! [`try_route_sidecar`] is the whole proxy — model-matched routing,
-//! verbatim body passthrough, incremental SSE relay, and `502`
-//! failures in the OpenAI error shape.
+//! The tessera proxy route ([`crate::tessera`]) was the first engine behind this relay; the NInfer sidecar and the remote OpenAI-compatible endpoint ([`crate::foreign`]) share the same contract: a `model` (the routing key the request's `model` field must name, unless `route_all`), a non-streaming `chat` and a streaming `chat_stream` that hands SSE `data:` payloads over one at a time. [`ChatSidecar`] captures that contract; [`try_route_sidecar`] is the whole proxy — model-matched routing, verbatim body passthrough, incremental SSE relay, and `502` failures in the OpenAI error shape.
 //!
-//! See `docs/ENGINES-2026.md` for the engine landscape and
-//! `docs/TESSERA.md` for the original tessera-leg design.
+//! See `docs/ENGINES-2026.md` for the engine landscape and `docs/TESSERA.md` for the original tessera-leg design.
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -35,24 +24,18 @@ pub enum ProxyOutcome {
     Streamed,
 }
 
-/// The proxy contract every foreign engine behind our API satisfies
-/// (tessera sidecar, NInfer sidecar, remote OpenAI-compatible
-/// endpoint).
+/// The proxy contract every foreign engine behind our API satisfies (tessera sidecar, NInfer sidecar, remote OpenAI-compatible endpoint).
 pub trait ChatSidecar: Send + Sync {
-    /// The engine label (error bodies and logs: `tessera`, `ninfer`,
-    /// `openai-compat`).
+    /// The engine label (error bodies and logs: `tessera`, `ninfer`, `openai-compat`).
     fn label(&self) -> &'static str;
     /// The model the engine serves — the routing key.
     fn model(&self) -> &str;
-    /// One non-streaming chat completion: `body` verbatim in, the
-    /// OpenAI-shaped response body out.
+    /// One non-streaming chat completion: `body` verbatim in, the OpenAI-shaped response body out.
     ///
     /// # Errors
     /// Transport failures or non-2xx answers (surfaced as `502`).
     fn chat(&self, body: &str) -> Result<String>;
-    /// One streaming chat completion: every SSE `data:` payload
-    /// handed to `on_data` as it arrives (the `[DONE]` sentinel
-    /// included).
+    /// One streaming chat completion: every SSE `data:` payload handed to `on_data` as it arrives (the `[DONE]` sentinel included).
     ///
     /// # Errors
     /// Transport failures or non-2xx answers (surfaced as `502`).
@@ -119,11 +102,7 @@ impl ChatSidecar for deepinfer_tessera::ninfer::OpenAiCompat {
     }
 }
 
-/// Tries to proxy `req` to `sidecar` (the shared proxy rules):
-/// generation routes only, `route_all` or the request's `model` field
-/// naming the sidecar's model, verbatim body passthrough, streaming
-/// answers relayed as our SSE events, sidecar failures as `502` in
-/// the OpenAI error shape.
+/// Tries to proxy `req` to `sidecar` (the shared proxy rules): generation routes only, `route_all` or the request's `model` field naming the sidecar's model, verbatim body passthrough, streaming answers relayed as our SSE events, sidecar failures as `502` in the OpenAI error shape.
 pub fn try_route_sidecar(
     ctx: &Arc<ApiCtx>,
     stream: &mut TcpStream,
@@ -140,16 +119,12 @@ pub fn try_route_sidecar(
     }
     let label = sidecar.label();
     let body = String::from_utf8_lossy(&req.body).to_string();
-    let model = Json::parse(&body)
-        .ok()
-        .and_then(|json| json.str_field("model").map(str::to_string));
+    let model = Json::parse(&body).ok().and_then(|json| json.str_field("model").map(str::to_string));
     let takes = route_all || model.as_deref() == Some(sidecar.model());
     if !takes {
         return ProxyOutcome::Native;
     }
-    let wants_stream = Json::parse(&body)
-        .map(|json| json.bool_field("stream") == Some(true))
-        .unwrap_or(false);
+    let wants_stream = Json::parse(&body).map(|json| json.bool_field("stream") == Some(true)).unwrap_or(false);
     if wants_stream {
         match relay_stream(sidecar, stream, &body, label) {
             Ok(()) => return ProxyOutcome::Streamed,
@@ -158,23 +133,15 @@ pub fn try_route_sidecar(
     }
     match sidecar.chat(&body) {
         Ok(answer) => ProxyOutcome::Handled(
-            Response::json(200, answer)
-                .header("Access-Control-Allow-Origin", &ctx.cfg.allow_origin),
+            Response::json(200, answer).header("Access-Control-Allow-Origin", &ctx.cfg.allow_origin),
         ),
         Err(e) => ProxyOutcome::Handled(bad_gateway(ctx, label, &e)),
     }
 }
 
-/// Relays a streaming answer as our SSE events (each sidecar `data:`
-/// payload becomes one event, `[DONE]` included).
-fn relay_stream(
-    sidecar: &dyn ChatSidecar,
-    stream: &mut TcpStream,
-    body: &str,
-    label: &str,
-) -> Result<()> {
-    let mut writer = ChunkedWriter::sse(stream)
-        .map_err(|e| Error::Io(format!("{label} proxy: sse open: {e}")))?;
+/// Relays a streaming answer as our SSE events (each sidecar `data:` payload becomes one event, `[DONE]` included).
+fn relay_stream(sidecar: &dyn ChatSidecar, stream: &mut TcpStream, body: &str, label: &str) -> Result<()> {
+    let mut writer = ChunkedWriter::sse(stream).map_err(|e| Error::Io(format!("{label} proxy: sse open: {e}")))?;
     // The writer prefixes `data: ` and frames each event; relay
     // failures surface on the next write, matching the native
     // streaming path's contract.
@@ -183,9 +150,7 @@ fn relay_stream(
     };
     let mut relay = relay;
     sidecar.chat_stream(body, &mut relay)?;
-    writer
-        .finish()
-        .map_err(|e| Error::Io(format!("{label} proxy: sse finish: {e}")))?;
+    writer.finish().map_err(|e| Error::Io(format!("{label} proxy: sse finish: {e}")))?;
     Ok(())
 }
 

@@ -37,6 +37,7 @@ deepinfer-scheduler = { path = "crates/scheduler" }
 deepinfer-eplb = { path = "crates/eplb" }
 deepinfer-pd = { path = "crates/pd" }
 deepinfer-prof = { path = "crates/prof" }
+deepinfer-graph = { path = "crates/graph" }
 deepinfer-strata = { path = "crates/strata" }
 
 [profile.dev]

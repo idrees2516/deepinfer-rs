@@ -1,48 +1,32 @@
-//! DeepSeekMoE router: sigmoid scoring, optional `e_score_correction_bias`
-//! ("noaux-tc") for top-k selection, optional V3.2-style grouped experts, and
-//! bias-free weight renormalization.
+//! DeepSeekMoE router: sigmoid scoring, optional `e_score_correction_bias` ("noaux-tc") for top-k selection, optional V3.2-style grouped experts, and bias-free weight renormalization.
 //!
-//! Upstream: DeepSeek-V3 technical report §2.1.1 ("Auxiliary-Loss-Free Load
-//! Balancing" strategy): the per-expert bias adjusts the **selection** only,
-//! while the routing weights are the plain sigmoid affinities of the selected
-//! experts, renormalized to sum to one.
+//! Upstream: DeepSeek-V3 technical report §2.1.1 ("Auxiliary-Loss-Free Load Balancing" strategy): the per-expert bias adjusts the **selection** only, while the routing weights are the plain sigmoid affinities of the selected experts, renormalized to sum to one.
 
 use crate::{ExpertWeights, MoeConfig, Routing};
 use deepinfer_core::math::top_k_desc;
 use deepinfer_core::rng::Philox;
 use deepinfer_core::{ensure, Error, Result};
 
-/// Full weight set of one DeepSeekMoE layer (router + shared + routed
-/// experts).
+/// Full weight set of one DeepSeekMoE layer (router + shared + routed experts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoeWeights {
-    /// Router gate matrix, row-major `[num_routed, hidden]` (`gate · x` are
-    /// the pre-activation scores).
+    /// Router gate matrix, row-major `[num_routed, hidden]` (`gate · x` are the pre-activation scores).
     pub gate: Vec<f32>,
     /// `e_score_correction_bias`, `[num_routed]` — participates in top-k
     /// **selection only** when `cfg.use_noaux_tc_bias` (never in the weights).
     pub gate_bias: Vec<f32>,
-    /// Shared (always-active) experts, added unweighted by
-    /// [`MoeWeights::shared_forward`].
+    /// Shared (always-active) experts, added unweighted by [`MoeWeights::shared_forward`].
     pub shared: Vec<ExpertWeights>,
     /// Routed experts, indexed by expert id.
     pub routed: Vec<ExpertWeights>,
 }
 
 impl MoeWeights {
-    /// Synthetic initialization for tests and reference runs: every matrix is
-    /// filled i.i.d. uniform in `±1/sqrt(hidden)` (deterministic given
-    /// `rng`).
+    /// Synthetic initialization for tests and reference runs: every matrix is filled i.i.d. uniform in `±1/sqrt(hidden)` (deterministic given `rng`).
     ///
-    /// Infallible by SPEC: dimension products that overflow `usize` degenerate
-    /// to empty tensors, which later fail shape validation with a clear error
-    /// instead of panicking or aborting.
+    /// Infallible by SPEC: dimension products that overflow `usize` degenerate to empty tensors, which later fail shape validation with a clear error instead of panicking or aborting.
     pub fn from_config(cfg: &MoeConfig, rng: &mut Philox) -> MoeWeights {
-        let s = if cfg.hidden > 0 {
-            1.0 / (cfg.hidden as f32).sqrt()
-        } else {
-            0.0
-        };
+        let s = if cfg.hidden > 0 { 1.0 / (cfg.hidden as f32).sqrt() } else { 0.0 };
         let dim = |a: usize, b: usize| a.checked_mul(b).unwrap_or(0);
         let uniform = |rng: &mut Philox, n: usize| -> Vec<f32> {
             let mut v = vec![0.0f32; n];
@@ -65,58 +49,29 @@ impl MoeWeights {
                 w_down: uniform(rng, dim(cfg.hidden, cfg.intermediate)),
             });
         }
-        MoeWeights {
-            gate,
-            gate_bias,
-            shared,
-            routed,
-        }
+        MoeWeights { gate, gate_bias, shared, routed }
     }
 
     /// Routes a single token (see the module docs for the full semantics).
     ///
-    /// Errors on shape mismatches, non-finite `x`, or an invalid
-    /// [`MoeConfig`].
+    /// Errors on shape mismatches, non-finite `x`, or an invalid [`MoeConfig`].
     pub fn route(&self, cfg: &MoeConfig, x: &[f32]) -> Result<Routing> {
         validate_config(cfg)?;
         self.validate_against(cfg)?;
-        ensure!(
-            x.len() == cfg.hidden,
-            DimensionMismatch,
-            "route: x.len() = {} but hidden = {}",
-            x.len(),
-            cfg.hidden
-        );
-        ensure!(
-            x.iter().all(|v| v.is_finite()),
-            InvalidArgument,
-            "route: x contains non-finite values"
-        );
+        ensure!(x.len() == cfg.hidden, DimensionMismatch, "route: x.len() = {} but hidden = {}", x.len(), cfg.hidden);
+        ensure!(x.iter().all(|v| v.is_finite()), InvalidArgument, "route: x contains non-finite values");
         Ok(self.route_validated(cfg, x))
     }
 
-    /// Batch-routes `tokens` row-major rows of `xs`. Deterministic; ties by
-    /// expert id ascending (see [`Routing`]).
+    /// Batch-routes `tokens` row-major rows of `xs`. Deterministic; ties by expert id ascending (see [`Routing`]).
     pub fn route_batch(&self, cfg: &MoeConfig, xs: &[f32], tokens: usize) -> Result<Vec<Routing>> {
         validate_config(cfg)?;
         self.validate_against(cfg)?;
         let need = tokens.checked_mul(cfg.hidden).ok_or_else(|| {
-            Error::CapacityExceeded(format!(
-                "route_batch: tokens ({tokens}) * hidden ({}) overflows usize",
-                cfg.hidden
-            ))
+            Error::CapacityExceeded(format!("route_batch: tokens ({tokens}) * hidden ({}) overflows usize", cfg.hidden))
         })?;
-        ensure!(
-            xs.len() == need,
-            DimensionMismatch,
-            "route_batch: xs.len() = {} but tokens*hidden = {need}",
-            xs.len()
-        );
-        ensure!(
-            xs.iter().all(|v| v.is_finite()),
-            InvalidArgument,
-            "route_batch: xs contains non-finite values"
-        );
+        ensure!(xs.len() == need, DimensionMismatch, "route_batch: xs.len() = {} but tokens*hidden = {need}", xs.len());
+        ensure!(xs.iter().all(|v| v.is_finite()), InvalidArgument, "route_batch: xs contains non-finite values");
         let mut out = Vec::with_capacity(tokens);
         for t in 0..tokens {
             out.push(self.route_validated(cfg, &xs[t * cfg.hidden..(t + 1) * cfg.hidden]));
@@ -137,11 +92,7 @@ impl MoeWeights {
             let z: f32 = row.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
             let s = sigmoid(z);
             nobias[e] = s;
-            sel[e] = if cfg.use_noaux_tc_bias {
-                s + self.gate_bias[e]
-            } else {
-                s
-            };
+            sel[e] = if cfg.use_noaux_tc_bias { s + self.gate_bias[e] } else { s };
         }
         let selected: Vec<u32> = if cfg.group_size > 1 {
             let g = cfg.group_size;
@@ -176,10 +127,7 @@ impl MoeWeights {
         } else {
             vec![1.0 / selected.len() as f32; selected.len()]
         };
-        Routing {
-            topk_idx: selected,
-            topk_weights,
-        }
+        Routing { topk_idx: selected, topk_weights }
     }
 
     /// Validates that this weight set matches `cfg`'s declared shapes.
@@ -225,9 +173,8 @@ impl MoeWeights {
                 cfg.intermediate, cfg.hidden
             ))
         })?;
-        let gu_len = i_len
-            .checked_mul(2)
-            .ok_or_else(|| Error::CapacityExceeded("MoeWeights: 2*I*H overflows usize".into()))?;
+        let gu_len =
+            i_len.checked_mul(2).ok_or_else(|| Error::CapacityExceeded("MoeWeights: 2*I*H overflows usize".into()))?;
         let check = |label: &str, ew: &ExpertWeights| -> Result<()> {
             ensure!(
                 ew.w_gate_up.len() == gu_len && ew.w_down.len() == i_len,
@@ -260,26 +207,10 @@ fn sigmoid(z: f32) -> f32 {
 
 /// Validates the structural invariants of a [`MoeConfig`].
 pub(crate) fn validate_config(cfg: &MoeConfig) -> Result<()> {
-    ensure!(
-        cfg.hidden >= 1,
-        InvalidArgument,
-        "MoeConfig: hidden must be >= 1"
-    );
-    ensure!(
-        cfg.intermediate >= 1,
-        InvalidArgument,
-        "MoeConfig: intermediate must be >= 1"
-    );
-    ensure!(
-        cfg.num_routed >= 1,
-        InvalidArgument,
-        "MoeConfig: num_routed must be >= 1"
-    );
-    ensure!(
-        cfg.num_activated >= 1,
-        InvalidArgument,
-        "MoeConfig: num_activated must be >= 1"
-    );
+    ensure!(cfg.hidden >= 1, InvalidArgument, "MoeConfig: hidden must be >= 1");
+    ensure!(cfg.intermediate >= 1, InvalidArgument, "MoeConfig: intermediate must be >= 1");
+    ensure!(cfg.num_routed >= 1, InvalidArgument, "MoeConfig: num_routed must be >= 1");
+    ensure!(cfg.num_activated >= 1, InvalidArgument, "MoeConfig: num_activated must be >= 1");
     ensure!(
         cfg.num_activated <= cfg.num_routed,
         InvalidArgument,
@@ -287,11 +218,7 @@ pub(crate) fn validate_config(cfg: &MoeConfig) -> Result<()> {
         cfg.num_activated,
         cfg.num_routed
     );
-    ensure!(
-        cfg.group_size >= 1,
-        InvalidArgument,
-        "MoeConfig: group_size must be >= 1"
-    );
+    ensure!(cfg.group_size >= 1, InvalidArgument, "MoeConfig: group_size must be >= 1");
     if cfg.group_size > 1 {
         ensure!(
             cfg.num_routed % cfg.group_size == 0,
@@ -392,10 +319,7 @@ mod tests {
                 group_size: 1,
                 use_noaux_tc_bias: rng.next_f32() < 0.5,
             };
-            let cfg = MoeConfig {
-                num_activated: rng.uniform_usize(1, cfg.num_routed + 1),
-                ..cfg
-            };
+            let cfg = MoeConfig { num_activated: rng.uniform_usize(1, cfg.num_routed + 1), ..cfg };
             let mut w = MoeWeights::from_config(&cfg, rng);
             for b in w.gate_bias.iter_mut() {
                 *b = rng.uniform_f32(-1.0, 1.0);
@@ -413,11 +337,7 @@ mod tests {
             let mut sorted = r.topk_idx.clone();
             sorted.sort_unstable();
             sorted.dedup();
-            assert_eq!(
-                sorted.len(),
-                r.topk_idx.len(),
-                "selected experts must be distinct"
-            );
+            assert_eq!(sorted.len(), r.topk_idx.len(), "selected experts must be distinct");
             let _ = i;
             Ok(())
         });
@@ -448,10 +368,7 @@ mod tests {
         let r = w.route(&cfg, &x).unwrap();
         assert_eq!(r.topk_idx, vec![4, 5, 6, 7], "all of group 1 selected");
         // Weights: sigmoids of all four experts of group 1, renormalized.
-        let s: Vec<f64> = [4, 5, 6, 7]
-            .iter()
-            .map(|&e| sigmoid64(w.gate[e * 2] as f64))
-            .collect();
+        let s: Vec<f64> = [4, 5, 6, 7].iter().map(|&e| sigmoid64(w.gate[e * 2] as f64)).collect();
         let tot: f64 = s.iter().sum();
         for j in 0..4 {
             assert!((r.topk_weights[j] as f64 - s[j] / tot).abs() < 1e-6);
@@ -481,10 +398,7 @@ mod tests {
         assert!(validate_config(&cfg).is_err(), "k=3 not divisible by g=2");
         cfg.num_activated = 4;
         cfg.num_routed = 7;
-        assert!(
-            validate_config(&cfg).is_err(),
-            "num_routed=7 not divisible by g=2"
-        );
+        assert!(validate_config(&cfg).is_err(), "num_routed=7 not divisible by g=2");
     }
 
     #[test]
@@ -493,18 +407,11 @@ mod tests {
         // Equal scores for experts 0 and 1 → tie broken by lower id.
         w.gate[0] = 1.5; // expert 0, hidden dim 0
         let x = vec![1.0, 0.0, 0.0, 0.0];
-        let cfg_no_bias = MoeConfig {
-            use_noaux_tc_bias: false,
-            ..cfg.clone()
-        };
+        let cfg_no_bias = MoeConfig { use_noaux_tc_bias: false, ..cfg.clone() };
         let a = w.route(&cfg_no_bias, &x).unwrap();
         let b = w.route(&cfg_no_bias, &x).unwrap();
         assert_eq!(a, b);
-        assert_eq!(
-            a.topk_idx,
-            vec![0, 1],
-            "tie must pick lower expert id first"
-        );
+        assert_eq!(a.topk_idx, vec![0, 1], "tie must pick lower expert id first");
     }
 
     #[test]
@@ -530,10 +437,7 @@ mod tests {
                 group_size: 1,
                 use_noaux_tc_bias: true,
             };
-            let cfg = MoeConfig {
-                num_activated: rng.uniform_usize(1, cfg.num_routed + 1),
-                ..cfg
-            };
+            let cfg = MoeConfig { num_activated: rng.uniform_usize(1, cfg.num_routed + 1), ..cfg };
             let mut w = MoeWeights::from_config(&cfg, rng);
             for b in w.gate_bias.iter_mut() {
                 *b = rng.uniform_f32(-1.0, 1.0);

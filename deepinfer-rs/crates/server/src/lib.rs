@@ -1,8 +1,6 @@
 //! # deepinfer-server
 //!
-//! The production serving layer of **DeepInfer-rs**: an
-//! OpenAI-compatible HTTP API on top of the continuous-batching
-//! scheduler and the DeepSeek-V4.1-Flash model.
+//! The production serving layer of **DeepInfer-rs**: an OpenAI-compatible HTTP API on top of the continuous-batching scheduler and the DeepSeek-V4.1-Flash model.
 //!
 //! * **Zero external dependencies** — the HTTP/1.1 server, SSE
 //!   streaming, JSON, metrics and the engine loop are all implemented
@@ -67,8 +65,7 @@ use engine::{ServingHandle, TokenEngine};
 use http::{configure_stream, read_request, HttpError, MAX_REQUESTS_PER_CONN};
 use metrics::SharedMetrics;
 
-/// A running server. Dropping it stops accepting connections; call
-/// [`Server::wait`] to block until the accept loop exits.
+/// A running server. Dropping it stops accepting connections; call [`Server::wait`] to block until the accept loop exits.
 pub struct Server {
     listener: TcpListener,
     accept: Option<std::thread::JoinHandle<()>>,
@@ -79,12 +76,10 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts the server: binds, spawns the accept loop, returns
-    /// immediately.
+    /// Starts the server: binds, spawns the accept loop, returns immediately.
     ///
     /// # Errors
-    /// IO errors from binding; engine construction errors were raised
-    /// by the caller.
+    /// IO errors from binding; engine construction errors were raised by the caller.
     pub fn start(
         cfg: ServerConfig,
         engine: Box<dyn TokenEngine>,
@@ -147,15 +142,10 @@ impl Server {
         };
         let tessera = match &cfg.tessera {
             Some(tessera) => {
-                let mut options = deepinfer_tessera::sidecar::TesseraServeOptions::new(
-                    &tessera.binary,
-                    &tessera.model,
-                );
+                let mut options = deepinfer_tessera::sidecar::TesseraServeOptions::new(&tessera.binary, &tessera.model);
                 options.port = tessera.port;
                 options.ready_timeout = std::time::Duration::from_secs(tessera.ready_timeout_secs);
-                Some(Arc::new(deepinfer_tessera::sidecar::TesseraServe::spawn(
-                    &options,
-                )?))
+                Some(Arc::new(deepinfer_tessera::sidecar::TesseraServe::spawn(&options)?))
             }
             None => None,
         };
@@ -163,47 +153,33 @@ impl Server {
         // `--spec`/`--draft-tokens` passed through as CLI extras.
         let ninfer = match &cfg.ninfer {
             Some(ninfer) => {
-                let mut options = deepinfer_tessera::ninfer::NinferServeOptions::new(
-                    &ninfer.binary,
-                    &ninfer.artifact,
-                );
+                let mut options = deepinfer_tessera::ninfer::NinferServeOptions::new(&ninfer.binary, &ninfer.artifact);
                 options.model_id = ninfer.model_id.clone();
                 options.port = ninfer.port;
                 options.ready_timeout = std::time::Duration::from_secs(ninfer.ready_timeout_secs);
                 if let Some(spec) = &ninfer.spec {
-                    options
-                        .extra_args
-                        .extend(["--spec".to_string(), spec.clone()]);
+                    options.extra_args.extend(["--spec".to_string(), spec.clone()]);
                 }
                 if let Some(draft_tokens) = ninfer.draft_tokens {
-                    options
-                        .extra_args
-                        .extend(["--draft-tokens".to_string(), draft_tokens.to_string()]);
+                    options.extra_args.extend(["--draft-tokens".to_string(), draft_tokens.to_string()]);
                 }
-                Some(Arc::new(deepinfer_tessera::ninfer::NinferServe::spawn(
-                    &options,
-                )?))
+                Some(Arc::new(deepinfer_tessera::ninfer::NinferServe::spawn(&options)?))
             }
             None => None,
         };
         // The remote OpenAI-compatible endpoint: attach by address,
         // no child managed on this path.
         let compat = match &cfg.compat {
-            Some(compat) => Some(Arc::new(deepinfer_tessera::ninfer::OpenAiCompat::new(
-                &compat.host,
-                compat.port,
-                &compat.model,
-            )?)),
+            Some(compat) => {
+                Some(Arc::new(deepinfer_tessera::ninfer::OpenAiCompat::new(&compat.host, compat.port, &compat.model)?))
+            }
             None => None,
         };
         // The Strata sidecar: spawn from the `strata` config section
         // (the any-family lane — `deepinfer_strata::sidecar`).
         let strata = match &cfg.strata {
             Some(strata) => {
-                let mut options = deepinfer_strata::sidecar::StrataSidecarOptions::new(
-                    &strata.binary,
-                    &strata.family,
-                );
+                let mut options = deepinfer_strata::sidecar::StrataSidecarOptions::new(&strata.binary, &strata.family);
                 options.model = strata.model.clone();
                 options.model_path = strata.model_path.clone();
                 options.port = strata.port;
@@ -211,30 +187,19 @@ impl Server {
                 options.api_key = strata.api_key.clone();
                 options.extra_args = strata.extra_args.clone();
                 options.ready_timeout = std::time::Duration::from_secs(strata.ready_timeout_secs);
-                Some(Arc::new(deepinfer_strata::sidecar::StrataSidecar::spawn(
-                    &options,
-                )?))
+                Some(Arc::new(deepinfer_strata::sidecar::StrataSidecar::spawn(&options)?))
             }
             None => None,
         };
         let ctx = Arc::new(
-            ApiCtx::new(
-                cfg.clone(),
-                handle.clone(),
-                metrics.clone(),
-                engine_kind,
-                tokenizer,
-                eos_id,
-                vocab_bytes,
-            )
-            .with_tessera(tessera)
-            .with_foreign(ninfer, compat, strata),
+            ApiCtx::new(cfg.clone(), handle.clone(), metrics.clone(), engine_kind, tokenizer, eos_id, vocab_bytes)
+                .with_tessera(tessera)
+                .with_foreign(ninfer, compat, strata),
         );
         let draining = Arc::new(AtomicBool::new(false));
         let conns = Arc::new(AtomicUsize::new(0));
-        let accept_listener = listener
-            .try_clone()
-            .map_err(|e| deepinfer_core::Error::Io(format!("listener clone: {e}")))?;
+        let accept_listener =
+            listener.try_clone().map_err(|e| deepinfer_core::Error::Io(format!("listener clone: {e}")))?;
         let accept_ctx = Arc::clone(&ctx);
         let accept_drain = Arc::clone(&draining);
         let accept_conns = Arc::clone(&conns);
@@ -244,21 +209,12 @@ impl Server {
                 accept_loop(accept_listener, accept_ctx, accept_drain, accept_conns);
             })
             .map_err(|e| deepinfer_core::Error::Io(format!("accept thread: {e}")))?;
-        Ok(Server {
-            listener,
-            accept: Some(accept),
-            draining,
-            metrics,
-            handle,
-            cfg,
-        })
+        Ok(Server { listener, accept: Some(accept), draining, metrics, handle, cfg })
     }
 
     /// The bound socket address (useful when port 0 was requested).
     pub fn local_addr(&self) -> std::net::SocketAddr {
-        self.listener
-            .local_addr()
-            .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap())
+        self.listener.local_addr().unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap())
     }
 
     /// The engine handle (shutdown, health probing).
@@ -281,16 +237,14 @@ impl Server {
         self.draining.store(true, Ordering::Release);
     }
 
-    /// Requests a full engine shutdown and waits for the accept loop to
-    /// exit.
+    /// Requests a full engine shutdown and waits for the accept loop to exit.
     pub fn shutdown(mut self) {
         self.handle.shutdown();
         self.stop_accepting();
         self.wait();
     }
 
-    /// Blocks until the accept loop exits (after
-    /// [`Server::stop_accepting`] or engine shutdown).
+    /// Blocks until the accept loop exits (after [`Server::stop_accepting`] or engine shutdown).
     pub fn wait(&mut self) {
         if let Some(t) = self.accept.take() {
             let _ = t.join();
@@ -298,8 +252,7 @@ impl Server {
     }
 }
 
-/// Blanket forwarding so `Box<dyn TokenEngine>` is itself a
-/// [`TokenEngine`] (the server's type-erased engine handle).
+/// Blanket forwarding so `Box<dyn TokenEngine>` is itself a [`TokenEngine`] (the server's type-erased engine handle).
 impl TokenEngine for Box<dyn TokenEngine> {
     fn attach(&mut self, seq: u32) -> Result<()> {
         (**self).attach(seq)
@@ -346,12 +299,7 @@ impl TokenEngine for Box<dyn TokenEngine> {
     }
 }
 
-fn accept_loop(
-    listener: TcpListener,
-    ctx: Arc<ApiCtx>,
-    draining: Arc<AtomicBool>,
-    conns: Arc<AtomicUsize>,
-) {
+fn accept_loop(listener: TcpListener, ctx: Arc<ApiCtx>, draining: Arc<AtomicBool>, conns: Arc<AtomicUsize>) {
     // Unbounded accept backlog, bounded concurrency: the counter is the
     // admission control (each connection spawns one worker thread that
     // lives for the connection; the engine is the scarce resource and
@@ -379,12 +327,10 @@ fn accept_loop(
                 conns.fetch_add(1, Ordering::AcqRel);
                 let ctx2 = Arc::clone(&ctx);
                 let conns2 = Arc::clone(&conns);
-                let spawned = std::thread::Builder::new()
-                    .name("deepinfer-conn".to_string())
-                    .spawn(move || {
-                        handle_connection(stream, &ctx2);
-                        conns2.fetch_sub(1, Ordering::AcqRel);
-                    });
+                let spawned = std::thread::Builder::new().name("deepinfer-conn".to_string()).spawn(move || {
+                    handle_connection(stream, &ctx2);
+                    conns2.fetch_sub(1, Ordering::AcqRel);
+                });
                 if spawned.is_err() {
                     conns.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -415,17 +361,33 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ApiCtx>) {
         };
         served += 1;
         let keep_alive = wants_keep_alive(&req);
-        match api::route(ctx, &mut stream, &req) {
-            Some(resp) => {
+        // Panic isolation (production hardening): a bug inside route
+        // dispatch must not take the worker thread down mid-stream —
+        // the panic is caught, counted, and answered with a 500. Safe
+        // because every mutable resource the route touches is either
+        // owned by this worker (the stream) or behind the engine's
+        // message channel (whose state survives the unwind point).
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| api::route(ctx, &mut stream, &req)));
+        match outcome {
+            Ok(Some(resp)) => {
                 if resp.write(&mut stream, keep_alive).is_err() {
                     return;
                 }
             }
-            None => {
+            Ok(None) => {
                 // Streaming wrote directly; honor keep-alive.
                 if !keep_alive {
                     return;
                 }
+            }
+            Err(_panic) => {
+                ctx.metrics.panics.add(1);
+                let resp = http::Response::json(
+                    500,
+                    r#"{"error":{"message":"internal engine error (isolated)","type":"server_error","param":null,"code":"internal_error"}}"#,
+                );
+                let _ = resp.write(&mut stream, false);
+                return;
             }
         }
         if !keep_alive {

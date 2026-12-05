@@ -1,25 +1,15 @@
-//! SwiGLU expert compute for DeepSeekMoE: the per-expert FFN
-//! `y = (silu(x·Wg^T) ⊙ (x·Wu^T)) · Wd^T` and the unweighted shared-expert
-//! sum.
+//! SwiGLU expert compute for DeepSeekMoE: the per-expert FFN `y = (silu(x·Wg^T) ⊙ (x·Wu^T)) · Wd^T` and the unweighted shared-expert sum.
 //!
-//! Upstream: DeepSeek-V3 technical report §2.1.1 (expert FFN with SiLU-gated
-//! activation; the fused `w_gate_up = [2I, hidden]` layout stores the gate
-//! rows first, then the up rows). All matmuls go through
-//! `deepinfer_gemm::f32_gemm_nt` (NT layout, sequential f32 accumulation in
-//! k — the golden reference GEMM of the workspace).
+//! Upstream: DeepSeek-V3 technical report §2.1.1 (expert FFN with SiLU-gated activation; the fused `w_gate_up = [2I, hidden]` layout stores the gate rows first, then the up rows). All matmuls go through `deepinfer_gemm::f32_gemm_nt` (NT layout, sequential f32 accumulation in k — the golden reference GEMM of the workspace).
 
 use crate::{ExpertWeights, MoeConfig, MoeWeights};
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_gemm::f32_gemm_nt;
 
 impl MoeWeights {
-    /// Runs one routed expert on a batch of token rows:
-    /// `y[t] = (silu(x[t]·Wg^T) ⊙ (x[t]·Wu^T)) · Wd^T`.
+    /// Runs one routed expert on a batch of token rows: `y[t] = (silu(x[t]·Wg^T) ⊙ (x[t]·Wu^T)) · Wd^T`.
     ///
-    /// `x` is `[tokens, hidden]` row-major; the output is `[tokens, hidden]`.
-    /// The hidden size is inferred from the router gate matrix
-    /// (`gate.len() / routed.len()`) and the intermediate size from
-    /// `w_down.len() / hidden`; mismatches yield `Err`, never a panic.
+    /// `x` is `[tokens, hidden]` row-major; the output is `[tokens, hidden]`. The hidden size is inferred from the router gate matrix (`gate.len() / routed.len()`) and the intermediate size from `w_down.len() / hidden`; mismatches yield `Err`, never a panic.
     pub fn expert_forward(&self, expert: usize, x: &[f32], tokens: usize) -> Result<Vec<f32>> {
         ensure!(
             expert < self.routed.len(),
@@ -33,9 +23,7 @@ impl MoeWeights {
         expert_rows(ew, x, tokens, hidden, intermediate)
     }
 
-    /// Shared-expert output: the **unweighted** sum over all shared experts
-    /// (V3 semantics — shared experts do not carry routing weights),
-    /// `[tokens, hidden]`.
+    /// Shared-expert output: the **unweighted** sum over all shared experts (V3 semantics — shared experts do not carry routing weights), `[tokens, hidden]`.
     pub fn shared_forward(&self, cfg: &MoeConfig, x: &[f32], tokens: usize) -> Result<Vec<f32>> {
         crate::router::validate_config(cfg)?;
         ensure!(
@@ -47,25 +35,14 @@ impl MoeWeights {
         );
         let h = cfg.hidden;
         let need = tokens.checked_mul(h).ok_or_else(|| {
-            Error::CapacityExceeded(format!(
-                "shared_forward: tokens ({tokens}) * hidden ({h}) overflows usize"
-            ))
+            Error::CapacityExceeded(format!("shared_forward: tokens ({tokens}) * hidden ({h}) overflows usize"))
         })?;
-        ensure!(
-            x.len() == need,
-            DimensionMismatch,
-            "shared_forward: x.len() = {} but tokens*hidden = {need}",
-            x.len()
-        );
-        ensure!(
-            x.iter().all(|v| v.is_finite()),
-            InvalidArgument,
-            "shared_forward: x contains non-finite values"
-        );
+        ensure!(x.len() == need, DimensionMismatch, "shared_forward: x.len() = {} but tokens*hidden = {need}", x.len());
+        ensure!(x.iter().all(|v| v.is_finite()), InvalidArgument, "shared_forward: x contains non-finite values");
         let mut y = vec![0.0f32; need];
         for (si, ew) in self.shared.iter().enumerate() {
-            let i = infer_intermediate(ew, h)
-                .map_err(|e| Error::DimensionMismatch(format!("shared expert {si}: {e}")))?;
+            let i =
+                infer_intermediate(ew, h).map_err(|e| Error::DimensionMismatch(format!("shared expert {si}: {e}")))?;
             ensure!(
                 ew.w_gate_up.len() == 2 * i * h,
                 DimensionMismatch,
@@ -106,14 +83,9 @@ impl MoeWeights {
     }
 }
 
-/// Intermediate size inferred from an expert's down projection
-/// (`w_down: [hidden, I]`).
+/// Intermediate size inferred from an expert's down projection (`w_down: [hidden, I]`).
 fn infer_intermediate(ew: &ExpertWeights, hidden: usize) -> Result<usize> {
-    ensure!(
-        hidden >= 1,
-        InvalidArgument,
-        "infer_intermediate: hidden must be >= 1"
-    );
+    ensure!(hidden >= 1, InvalidArgument, "infer_intermediate: hidden must be >= 1");
     ensure!(
         ew.w_down.len() % hidden == 0,
         DimensionMismatch,
@@ -141,21 +113,10 @@ pub(crate) fn expert_rows(
     intermediate: usize,
 ) -> Result<Vec<f32>> {
     let need = tokens.checked_mul(hidden).ok_or_else(|| {
-        Error::CapacityExceeded(format!(
-            "expert_rows: tokens ({tokens}) * hidden ({hidden}) overflows usize"
-        ))
+        Error::CapacityExceeded(format!("expert_rows: tokens ({tokens}) * hidden ({hidden}) overflows usize"))
     })?;
-    ensure!(
-        x.len() == need,
-        DimensionMismatch,
-        "expert_rows: x.len() = {} but tokens*hidden = {need}",
-        x.len()
-    );
-    ensure!(
-        x.iter().all(|v| v.is_finite()),
-        InvalidArgument,
-        "expert_rows: x contains non-finite values"
-    );
+    ensure!(x.len() == need, DimensionMismatch, "expert_rows: x.len() = {} but tokens*hidden = {need}", x.len());
+    ensure!(x.iter().all(|v| v.is_finite()), InvalidArgument, "expert_rows: x contains non-finite values");
     // gate_up: [tokens, 2I] = x @ w_gate_up^T
     let gate_up = f32_gemm_nt(x, &ew.w_gate_up, tokens, 2 * intermediate, hidden)?;
     // act: [tokens, I] = silu(gate) * up
@@ -246,12 +207,7 @@ mod tests {
             let batch = w.expert_forward(1, &x, tokens)?;
             for t in 0..tokens {
                 let row = w.expert_forward(1, &x[t * h..(t + 1) * h], 1)?;
-                assert_close_slice(
-                    &batch[t * h..(t + 1) * h],
-                    &row,
-                    1e-6,
-                    "batched row must match single-row compute",
-                );
+                assert_close_slice(&batch[t * h..(t + 1) * h], &row, 1e-6, "batched row must match single-row compute");
             }
             let _ = i;
             Ok(())
@@ -279,10 +235,7 @@ mod tests {
             assert!((y[d] - (a[d] + b[d])).abs() < 1e-5);
         }
         // Zero shared experts → zero output, no error.
-        let cfg0 = MoeConfig {
-            num_shared: 0,
-            ..cfg.clone()
-        };
+        let cfg0 = MoeConfig { num_shared: 0, ..cfg.clone() };
         let w0 = MoeWeights {
             gate: w.gate.clone(),
             gate_bias: w.gate_bias.clone(),

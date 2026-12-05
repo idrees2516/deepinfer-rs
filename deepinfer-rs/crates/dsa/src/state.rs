@@ -1,10 +1,6 @@
 //! Per-layer incremental DSA indexer key state (the A2-incremental path).
 //!
-//! The classic score stage re-derives the whole key-side state on every
-//! call: the per-(token, head) RMSNorm, the lightning quantization of
-//! every complete block and the cascade conv features of every row — all
-//! of which are immutable once a key row exists. This module materializes
-//! each form exactly once, at append time:
+//! The classic score stage re-derives the whole key-side state on every call: the per-(token, head) RMSNorm, the lightning quantization of every complete block and the cascade conv features of every row — all of which are immutable once a key row exists. This module materializes each form exactly once, at append time:
 //!
 //! * **`normed`** — the per-(token, head) RMSNormed key rows (the thunder
 //!   state; the trailing incomplete `quant_block` block stays here in
@@ -17,30 +13,21 @@
 //!   kept whole so truncation to any prefix followed by re-appends
 //!   reproduces the per-call features bit-exactly.
 //!
-//! Every value is bit-identical to the per-call derivation (the same
-//! operations in the same per-element order), so
-//! [`crate::indexer_scores_prepared`] equals [`crate::indexer_scores`]
-//! on the same rows — the per-step cost drops from
-//! `O(rows · index_dim)` re-derivation to an `O(index_dim)` append plus
-//! the inherent `O(rows · index_dim)` scoring.
+//! Every value is bit-identical to the per-call derivation (the same operations in the same per-element order), so [`crate::indexer_scores_prepared`] equals [`crate::indexer_scores`] on the same rows — the per-step cost drops from `O(rows · index_dim)` re-derivation to an `O(index_dim)` append plus the inherent `O(rows · index_dim)` scoring.
 
 use deepinfer_core::norm::rms_mean_square;
 use deepinfer_core::{ensure, Result};
 
 use crate::{checked_dim, ensure_finite, sigmoid, NORM_EPS};
 
-/// The four materialized key-state buffers — the plain snapshot/restore
-/// form of [`IndexerKeyState`] (the P/D wire codec moves exactly these
-/// blobs; the semantic rebuild happens at restore, with the model
-/// configuration in hand).
+/// The four materialized key-state buffers — the plain snapshot/restore form of [`IndexerKeyState`] (the P/D wire codec moves exactly these blobs; the semantic rebuild happens at restore, with the model configuration in hand).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IndexerKeyParts {
     /// `[rows][index_dim]` — the RAW projected rows.
     pub raw: Vec<f32>,
     /// `[rows][index_dim]` — per-(token, head) RMSNormed rows.
     pub normed: Vec<f32>,
-    /// `[complete_rows][index_dim]` — lightning-quantized complete
-    /// blocks (a row prefix).
+    /// `[complete_rows][index_dim]` — lightning-quantized complete blocks (a row prefix).
     pub quantized: Vec<f32>,
     /// `[rows][index_dim]` — conv-branch features, post gated-RMSNorm.
     pub cfeat: Vec<f32>,
@@ -51,22 +38,16 @@ const E4M3_MAX: f32 = 448.0;
 
 /// The incremental key state of one DSA indexer layer.
 ///
-/// Appends are `O(index_dim)`; [`IndexerKeyState::truncate`] is the exact
-/// rollback primitive (rows are only ever dropped from the tail, and a
-/// block is quantized only once all its rows exist — truncation past a
-/// completed boundary simply drops quantized rows).
+/// Appends are `O(index_dim)`; [`IndexerKeyState::truncate`] is the exact rollback primitive (rows are only ever dropped from the tail, and a block is quantized only once all its rows exist — truncation past a completed boundary simply drops quantized rows).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexerKeyState {
     /// `[rows][index_dim]` — per-(token, head) RMSNormed key rows.
     normed: Vec<f32>,
-    /// `[complete_rows][index_dim]` — lightning-quantized complete
-    /// blocks (a prefix of the rows).
+    /// `[complete_rows][index_dim]` — lightning-quantized complete blocks (a prefix of the rows).
     quantized: Vec<f32>,
     /// `[rows][index_dim]` — conv-branch features, post gated-RMSNorm.
     cfeat: Vec<f32>,
-    /// `[rows][index_dim]` — the RAW projected rows (the conv window's
-    /// source; kept whole so a truncate to ANY prefix followed by
-    /// re-appends reproduces the per-call features bit-exactly).
+    /// `[rows][index_dim]` — the RAW projected rows (the conv window's source; kept whole so a truncate to ANY prefix followed by re-appends reproduces the per-call features bit-exactly).
     raw: Vec<f32>,
     num_heads: usize,
     head_dim: usize,
@@ -78,29 +59,11 @@ impl IndexerKeyState {
     /// Creates an empty state for an indexer geometry.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on non-positive
-    /// parameters.
-    pub fn new(
-        num_heads: usize,
-        head_dim: usize,
-        quant_block: usize,
-        max_kernel: usize,
-    ) -> Result<Self> {
-        ensure!(
-            num_heads >= 1,
-            InvalidArgument,
-            "num_heads must be >= 1 (got {num_heads})"
-        );
-        ensure!(
-            head_dim >= 1,
-            InvalidArgument,
-            "head_dim must be >= 1 (got {head_dim})"
-        );
-        ensure!(
-            quant_block >= 1,
-            InvalidArgument,
-            "quant_block must be >= 1 (got {quant_block})"
-        );
+    /// [`deepinfer_core::Error::InvalidArgument`] on non-positive parameters.
+    pub fn new(num_heads: usize, head_dim: usize, quant_block: usize, max_kernel: usize) -> Result<Self> {
+        ensure!(num_heads >= 1, InvalidArgument, "num_heads must be >= 1 (got {num_heads})");
+        ensure!(head_dim >= 1, InvalidArgument, "head_dim must be >= 1 (got {head_dim})");
+        ensure!(quant_block >= 1, InvalidArgument, "quant_block must be >= 1 (got {quant_block})");
         Ok(IndexerKeyState {
             normed: Vec::new(),
             quantized: Vec::new(),
@@ -138,17 +101,10 @@ impl IndexerKeyState {
         &self.cfeat
     }
 
-    /// Appends one key row (the RAW projected indexer vector,
-    /// `[index_dim]`), deriving every cached form exactly once:
-    /// per-(token, head) RMSNorm, the conv features over the raw window,
-    /// the gated RMSNorm of the feature row, and — when the new row
-    /// completes a `quant_block` block — the block's lightning
-    /// quantization.
+    /// Appends one key row (the RAW projected indexer vector, `[index_dim]`), deriving every cached form exactly once: per-(token, head) RMSNorm, the conv features over the raw window, the gated RMSNorm of the feature row, and — when the new row completes a `quant_block` block — the block's lightning quantization.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::DimensionMismatch`] on a row-length
-    /// disagreement; [`deepinfer_core::Error::Numerical`] on non-finite
-    /// inputs; [`deepinfer_core::Error::CapacityExceeded`] on overflow.
+    /// [`deepinfer_core::Error::DimensionMismatch`] on a row-length disagreement; [`deepinfer_core::Error::Numerical`] on non-finite inputs; [`deepinfer_core::Error::CapacityExceeded`] on overflow.
     pub fn append(&mut self, k_proj_row: &[f32], kernels: &[Vec<f32>], gain: &[f32]) -> Result<()> {
         let index_dim = self.num_heads * self.head_dim;
         ensure!(
@@ -169,8 +125,7 @@ impl IndexerKeyState {
         let normed_start = self.normed.len();
         self.normed.extend_from_slice(k_proj_row);
         for h in 0..self.num_heads {
-            let s = &mut self.normed
-                [normed_start + h * self.head_dim..normed_start + (h + 1) * self.head_dim];
+            let s = &mut self.normed[normed_start + h * self.head_dim..normed_start + (h + 1) * self.head_dim];
             let inv = 1.0 / (rms_mean_square(s) + NORM_EPS).sqrt();
             for v in s.iter_mut() {
                 *v *= inv;
@@ -222,33 +177,24 @@ impl IndexerKeyState {
             }
             let ratio = amax / E4M3_MAX;
             if ratio > 0.0 {
-                let scale =
-                    deepinfer_core::format::e8m0_to_f32(deepinfer_core::format::f32_to_e8m0(
-                        ratio,
-                        deepinfer_core::format::E8M0Round::Ceil,
-                    )?);
+                let scale = deepinfer_core::format::e8m0_to_f32(deepinfer_core::format::f32_to_e8m0(
+                    ratio,
+                    deepinfer_core::format::E8M0Round::Ceil,
+                )?);
                 for &v in blk.iter() {
                     self.quantized.push(
-                        deepinfer_core::format::e4m3_to_f32(
-                            deepinfer_core::format::f32_to_e4m3_rne(v / scale, true),
-                        ) * scale,
+                        deepinfer_core::format::e4m3_to_f32(deepinfer_core::format::f32_to_e4m3_rne(v / scale, true))
+                            * scale,
                     );
                 }
             } else {
-                self.quantized
-                    .extend(std::iter::repeat_n(0.0f32, blk.len()));
+                self.quantized.extend(std::iter::repeat_n(0.0f32, blk.len()));
             }
         }
         Ok(())
     }
 
-    /// The exact rollback primitive: drops the newest rows beyond `rows`
-    /// from every cached form (the quantized prefix only ever shrinks
-    /// past a completed-block boundary, never mid-block, so the remaining
-    /// state is bit-identical to a cold append of the same rows).
-    /// `Vec::truncate`-clamped: a `rows` count beyond what is held is a
-    /// no-op (non-indexed layers hold no rows while the sequence
-    /// grows).
+    /// The exact rollback primitive: drops the newest rows beyond `rows` from every cached form (the quantized prefix only ever shrinks past a completed-block boundary, never mid-block, so the remaining state is bit-identical to a cold append of the same rows). `Vec::truncate`-clamped: a `rows` count beyond what is held is a no-op (non-indexed layers hold no rows while the sequence grows).
     pub fn truncate(&mut self, rows: usize) {
         if rows >= self.rows() {
             return;
@@ -274,8 +220,7 @@ impl IndexerKeyState {
     /// Rebuilds a state from its cached parts (the snapshot/restore path).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on shape disagreement
-    /// between the parts or with the geometry.
+    /// [`deepinfer_core::Error::InvalidArgument`] on shape disagreement between the parts or with the geometry.
     pub fn from_parts(
         raw: Vec<f32>,
         normed: Vec<f32>,
@@ -315,25 +260,14 @@ impl IndexerKeyState {
             "quantized length {} != complete-block rows {complete} x index_dim {index_dim}",
             quantized.len()
         );
-        Ok(IndexerKeyState {
-            normed,
-            quantized,
-            cfeat,
-            raw,
-            num_heads,
-            head_dim,
-            quant_block,
-            max_kernel,
-        })
+        Ok(IndexerKeyState { normed, quantized, cfeat, raw, num_heads, head_dim, quant_block, max_kernel })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        indexer_scores, indexer_scores_prepared, LightningIndexerConfig, LightningIndexerWeights,
-    };
+    use crate::{indexer_scores, indexer_scores_prepared, LightningIndexerConfig, LightningIndexerWeights};
     use deepinfer_core::prop::random_vec;
     use deepinfer_core::rng::Philox;
 
@@ -362,8 +296,7 @@ mod tests {
         for seed in [0x51A7u64, 0x51A8, 0x51A9] {
             let mut rng = Philox::new(seed, 3);
             let w = LightningIndexerWeights::from_config(&cfg, &mut rng);
-            let gain =
-                crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
+            let gain = crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
             let s_q = 2usize;
             let s_kv = 13usize;
             let qh = random_vec(&mut rng, s_q * cfg.hidden_size, 1.0);
@@ -379,8 +312,7 @@ mod tests {
             for t in 0..s_kv {
                 let row = &kh[t * cfg.hidden_size..(t + 1) * cfg.hidden_size];
                 let mut one = Vec::new();
-                crate::project_k_rows_append(&w.wk, row, 1, cfg.hidden_size, index_dim, &mut one)
-                    .unwrap();
+                crate::project_k_rows_append(&w.wk, row, 1, cfg.hidden_size, index_dim, &mut one).unwrap();
                 st.append(&one, &w.conv_weights, &gain).unwrap();
                 for mix in [1.0f32, crate::CASCADE_MIX_EXPONENT] {
                     let n = s_q.min(t + 1);
@@ -402,8 +334,7 @@ mod tests {
         let cfg = cfg();
         let mut rng = Philox::new(0x51AB, 3);
         let w = LightningIndexerWeights::from_config(&cfg, &mut rng);
-        let gain =
-            crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
+        let gain = crate::conv_norm_gain_from_wk(&w.wk, cfg.num_heads * cfg.head_dim, cfg.hidden_size);
         let index_dim = cfg.num_heads * cfg.head_dim;
         let mut rows: Vec<Vec<f32>> = Vec::new();
         let mut kh = Vec::new();

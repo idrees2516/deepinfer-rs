@@ -1,9 +1,4 @@
-//! Foreign-engine proxy route tests: boot the real server with the
-//! NInfer sidecar (the zero-model mock binary from
-//! `deepinfer-tessera`, built on demand) and with an attached
-//! OpenAI-compatible endpoint, then drive the proxying rules
-//! end-to-end — model-matched routing, native passthrough, streaming
-//! relay, streaming via compat, and config validation.
+//! Foreign-engine proxy route tests: boot the real server with the NInfer sidecar (the zero-model mock binary from `deepinfer-tessera`, built on demand) and with an attached OpenAI-compatible endpoint, then drive the proxying rules end-to-end — model-matched routing, native passthrough, streaming relay, streaming via compat, and config validation.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,19 +15,12 @@ use deepinfer_server::Server;
 
 /// The mock ninfer binary, built on demand.
 fn mock_binary() -> Option<PathBuf> {
-    let bin =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-ninfer-serve");
+    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mock-ninfer-serve");
     if bin.exists() {
         return Some(bin);
     }
     let built = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "-p",
-            "deepinfer-tessera",
-            "--bin",
-            "mock-ninfer-serve",
-        ])
+        .args(["build", "-p", "deepinfer-tessera", "--bin", "mock-ninfer-serve"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -69,23 +57,10 @@ impl TestServer {
         let cfg = mutate(base_config());
         cfg.validate().unwrap();
         let (engine, tok, eos, vocab_bytes) = tiny_engine_parts();
-        let server = Server::start(
-            cfg,
-            engine,
-            tok,
-            eos,
-            vocab_bytes,
-            metrics::shared(),
-            "cpu",
-            None,
-        )
-        .expect("server start");
+        let server =
+            Server::start(cfg, engine, tok, eos, vocab_bytes, metrics::shared(), "cpu", None).expect("server start");
         let port = server.local_addr().port();
-        Some(TestServer {
-            server: Some(server),
-            port,
-            child: None,
-        })
+        Some(TestServer { server: Some(server), port, child: None })
     }
 
     fn connect(&self) -> TcpStream {
@@ -119,21 +94,12 @@ fn post(ts: &TestServer, path: &str, body: &str) -> (u16, String) {
     .expect("write");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read");
-    let status = raw
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = raw
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
+    let status = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
 }
 
-/// Spawns the mock ninfer engine standalone on a free loopback port
-/// (the compat leg attaches to a *running* engine, so the test owns
-/// the process), returning it with the bound port.
+/// Spawns the mock ninfer engine standalone on a free loopback port (the compat leg attaches to a *running* engine, so the test owns the process), returning it with the bound port.
 fn spawn_mock_engine(binary: &PathBuf) -> Option<(Child, u16)> {
     let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
@@ -176,16 +142,10 @@ fn ninfer_model_matched_requests_proxy() {
     }) else {
         return;
     };
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(
-        body.contains("mock ninfer completion from qwen3_8_27b"),
-        "{body}"
-    );
+    assert!(body.contains("mock ninfer completion from qwen3_8_27b"), "{body}");
     ts.stop();
 }
 
@@ -206,11 +166,8 @@ fn ninfer_native_model_requests_stay_native() {
     }) else {
         return;
     };
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("mock ninfer"), "{body}");
     assert!(body.contains("choices"), "{body}");
@@ -235,8 +192,7 @@ fn ninfer_streaming_relay() {
         return;
     };
     let mut stream = ts.connect();
-    let body =
-        r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let body = r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     write!(
         &mut stream,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -276,23 +232,14 @@ fn compat_endpoint_proxies_by_model() {
         return;
     };
     ts.child = Some(child);
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(
-        body.contains("mock ninfer completion from qwen3_8_27b"),
-        "{body}"
-    );
+    assert!(body.contains("mock ninfer completion from qwen3_8_27b"), "{body}");
     // A different model name stays native (the endpoint is not
     // route_all).
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"deepinfer-rs","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("mock ninfer"), "{body}");
     ts.stop();
@@ -316,11 +263,8 @@ fn compat_bad_endpoint_is_a_502_not_a_crash() {
     }) else {
         return;
     };
-    let (status, body) = post(
-        &ts,
-        "/v1/chat/completions",
-        r#"{"model":"ghost-model","messages":[{"role":"user","content":"hi"}]}"#,
-    );
+    let (status, body) =
+        post(&ts, "/v1/chat/completions", r#"{"model":"ghost-model","messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(status, 502, "{body}");
     assert!(body.contains("openai_compat_bad_gateway"), "{body}");
     ts.stop();
@@ -337,11 +281,8 @@ fn ninfer_config_validation() {
     });
     assert!(cfg.validate().is_err());
     // Draft tokens out of range rejected.
-    cfg.ninfer = Some(NinferConfig {
-        draft_tokens: Some(999),
-        artifact: "x.ninfer".to_string(),
-        ..NinferConfig::default()
-    });
+    cfg.ninfer =
+        Some(NinferConfig { draft_tokens: Some(999), artifact: "x.ninfer".to_string(), ..NinferConfig::default() });
     assert!(cfg.validate().is_err());
     // Every real backend spelling accepted.
     for spec in ["mtp", "dflash", "dflash2", "dspark"] {
@@ -359,8 +300,7 @@ fn ninfer_config_validation() {
 
 #[test]
 fn compat_config_validation() {
-    let parse =
-        |text: &str| CompatConfig::from_json(&deepinfer_core::json::Json::parse(text).unwrap());
+    let parse = |text: &str| CompatConfig::from_json(&deepinfer_core::json::Json::parse(text).unwrap());
     assert!(parse("{\"host\":\"h\",\"port\":0,\"model\":\"m\"}").is_err());
     assert!(parse("{\"host\":\"\",\"port\":1,\"model\":\"m\"}").is_err());
     assert!(parse("{\"host\":\"h\",\"port\":1,\"model\":\"\"}").is_err());

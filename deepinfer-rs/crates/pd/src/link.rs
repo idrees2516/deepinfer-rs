@@ -1,20 +1,8 @@
-//! The P/D link: one connection, one reader thread, thread-safe
-//! writers.
+//! The P/D link: one connection, one reader thread, thread-safe writers.
 //!
-//! Both ends share the same shape — a blocking reader thread that
-//! folds frames into the session state machine and pushes actions
-//! onto a bounded channel, plus a cloneable [`PdWrite`] handle the
-//! engine threads use to submit requests or ship units. No async
-//! runtime, no external crates: the engine loop polls the action
-//! channel on its existing 10 ms cadence, so a slow or dead peer can
-//! never stall a step.
+//! Both ends share the same shape — a blocking reader thread that folds frames into the session state machine and pushes actions onto a bounded channel, plus a cloneable [`PdWrite`] handle the engine threads use to submit requests or ship units. No async runtime, no external crates: the engine loop polls the action channel on its existing 10 ms cadence, so a slow or dead peer can never stall a step.
 //!
-//! Shutdown is cooperative and deadlock-free by construction: the
-//! handle's [`PdWrite`] is a **split** half — closing it half-closes
-//! the socket (the peer's reader observes EOF, falls everything back
-//! and exits) without ever needing a lock the local reader holds.
-//! The local reader thread in turn exits once the peer closes its
-//! side, so both threads always drain.
+//! Shutdown is cooperative and deadlock-free by construction: the handle's [`PdWrite`] is a **split** half — closing it half-closes the socket (the peer's reader observes EOF, falls everything back and exits) without ever needing a lock the local reader holds. The local reader thread in turn exits once the peer closes its side, so both threads always drain.
 //!
 //! * [`PdClient`] — the decode-role end: submits remote prefills and
 //!   yields [`DecodeAction`]s (`Ready` to import, `Fallback` to
@@ -36,8 +24,7 @@ use crate::session::{DecodeAction, DecodeSide, PrefillAction, PrefillSide};
 use crate::transport::{PdRead, PdStream, PdWrite};
 use crate::unit::KvUnit;
 
-/// Bounded action queue (a stalled engine must back-pressure the
-/// reader, not let it buffer unbounded transfers).
+/// Bounded action queue (a stalled engine must back-pressure the reader, not let it buffer unbounded transfers).
 const ACTION_QUEUE: usize = 64;
 
 /// Counters shared between the reader thread and the handle.
@@ -61,8 +48,7 @@ struct Shared {
 }
 
 impl Shared {
-    /// Sends one message. A dead link is a no-op (the reader thread is
-    /// the death authority and has already flushed fallbacks).
+    /// Sends one message. A dead link is a no-op (the reader thread is the death authority and has already flushed fallbacks).
     fn send(&self, msg: &Msg) {
         if !self.alive.load(Ordering::Acquire) {
             return;
@@ -72,9 +58,7 @@ impl Shared {
         if sent {
             self.counters.frames_tx.fetch_add(1, Ordering::Relaxed);
             if let Msg::Unit { unit, .. } = msg {
-                self.counters
-                    .bytes_tx
-                    .fetch_add(unit.wire_bytes() as u64, Ordering::Relaxed);
+                self.counters.bytes_tx.fetch_add(unit.wire_bytes() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -84,77 +68,42 @@ impl Shared {
 pub struct PdClient {
     shared: Arc<Shared>,
     session: Arc<Mutex<DecodeSide>>,
-    /// The reader thread's action queue. Mutex-wrapped so the handle
-    /// is `Sync` (an `Arc<PdClient>` crosses the coordinator/engine
-    /// thread boundary).
+    /// The reader thread's action queue. Mutex-wrapped so the handle is `Sync` (an `Arc<PdClient>` crosses the coordinator/engine thread boundary).
     actions: Mutex<Receiver<DecodeAction>>,
 }
 
 impl PdClient {
-    /// Connects on `stream` and handshakes: the client's geometry must
-    /// match the server's or the link is refused before any request
-    /// flows.
+    /// Connects on `stream` and handshakes: the client's geometry must match the server's or the link is refused before any request flows.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on a version or
-    /// geometry mismatch; [`deepinfer_core::Error::Io`] on stream
-    /// failure.
-    pub fn connect(
-        mut stream: PdStream,
-        geometry: &EngineGeometry,
-        max_inflight: u32,
-    ) -> Result<PdClient> {
-        let hello = Msg::Hello {
-            max_inflight,
-            geometry: geometry.clone(),
-        };
+    /// [`deepinfer_core::Error::InvalidArgument`] on a version or geometry mismatch; [`deepinfer_core::Error::Io`] on stream failure.
+    pub fn connect(mut stream: PdStream, geometry: &EngineGeometry, max_inflight: u32) -> Result<PdClient> {
+        let hello = Msg::Hello { max_inflight, geometry: geometry.clone() };
         write_frame(&mut stream, &hello.encode())?;
-        let reply = read_frame(&mut stream, DEFAULT_MAX_FRAME)?
-            .ok_or_else(|| Error::Io("pd handshake: peer closed".into()))?;
+        let reply =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME)?.ok_or_else(|| Error::Io("pd handshake: peer closed".into()))?;
         match Msg::decode(&reply, geometry)? {
             Msg::Welcome => {}
             Msg::Refused(r) => {
                 return Err(Error::invalid(format!("pd link refused: {r}")));
             }
-            other => {
-                return Err(Error::invalid(format!(
-                    "pd handshake: unexpected {other:?}"
-                )))
-            }
+            other => return Err(Error::invalid(format!("pd handshake: unexpected {other:?}"))),
         }
         let (rd, wr) = stream.split()?;
         let alive = Arc::new(AtomicBool::new(true));
-        let shared = Arc::new(Shared {
-            writer: wr,
-            alive: alive.clone(),
-            counters: Arc::new(LinkCounters::default()),
-        });
+        let shared = Arc::new(Shared { writer: wr, alive: alive.clone(), counters: Arc::new(LinkCounters::default()) });
         let session = Arc::new(Mutex::new(DecodeSide::new()));
         let (tx, actions) = std::sync::mpsc::sync_channel(ACTION_QUEUE);
-        spawn_decode_reader(
-            rd,
-            shared.clone(),
-            session.clone(),
-            geometry.clone(),
-            tx,
-            alive,
-        );
-        Ok(PdClient {
-            shared,
-            session,
-            actions: Mutex::new(actions),
-        })
+        spawn_decode_reader(rd, shared.clone(), session.clone(), geometry.clone(), tx, alive);
+        Ok(PdClient { shared, session, actions: Mutex::new(actions) })
     }
 
-    /// Whether the link is usable (a dead link never resurrects; the
-    /// caller falls back to local prefills and reconnects at the
-    /// deployment level).
+    /// Whether the link is usable (a dead link never resurrects; the caller falls back to local prefills and reconnects at the deployment level).
     pub fn alive(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
     }
 
-    /// Submits a remote prefill. Returns `false` (without submitting)
-    /// when the link is dead or the request id is a duplicate.
+    /// Submits a remote prefill. Returns `false` (without submitting) when the link is dead or the request id is a duplicate.
     pub fn submit(&self, req: u64, tokens: &[u32]) -> bool {
         if !self.alive() {
             return false;
@@ -165,20 +114,13 @@ impl PdClient {
                 return false;
             }
         }
-        self.shared.send(&Msg::Submit {
-            req,
-            tokens: tokens.to_vec(),
-        });
+        self.shared.send(&Msg::Submit { req, tokens: tokens.to_vec() });
         self.alive()
     }
 
-    /// Cancels a submitted request (client disconnect, deadline): the
-    /// prefill side stops any worker work for it.
+    /// Cancels a submitted request (client disconnect, deadline): the prefill side stops any worker work for it.
     pub fn cancel(&self, req: u64) {
-        self.shared.send(&Msg::Abort {
-            req,
-            reason: "decode side cancelled".into(),
-        });
+        self.shared.send(&Msg::Abort { req, reason: "decode side cancelled".into() });
         self.session.lock().expect("pd session lock").cancelled(req);
     }
 
@@ -192,17 +134,12 @@ impl PdClient {
         out
     }
 
-    /// Blocks for one action or the timeout (single-request tests and
-    /// the offline path).
+    /// Blocks for one action or the timeout (single-request tests and the offline path).
     ///
     /// # Errors
     /// Never returns an error; `None` on timeout or reader exit.
     pub fn recv_timeout(&self, to: std::time::Duration) -> Option<DecodeAction> {
-        self.actions
-            .lock()
-            .expect("pd action lock")
-            .recv_timeout(to)
-            .ok()
+        self.actions.lock().expect("pd action lock").recv_timeout(to).ok()
     }
 
     /// Link counters.
@@ -215,9 +152,7 @@ impl PdClient {
         self.session.lock().expect("pd session lock").inflight()
     }
 
-    /// Orderly shutdown: say bye and half-close our writing side. The
-    /// peer's reader drains, falls any pending requests back and
-    /// exits; our own reader exits once the peer reciprocates.
+    /// Orderly shutdown: say bye and half-close our writing side. The peer's reader drains, falls any pending requests back and exits; our own reader exits once the peer reciprocates.
     pub fn shutdown(&self) {
         self.shared.send(&Msg::Bye);
         self.shared.alive.store(false, Ordering::Release);
@@ -254,10 +189,7 @@ fn spawn_decode_reader(
                 Err(_) => break, // protocol violation: link dies
             };
             if let Msg::Unit { unit, .. } = &msg {
-                shared
-                    .counters
-                    .bytes_rx
-                    .fetch_add(unit.wire_bytes() as u64, Ordering::Relaxed);
+                shared.counters.bytes_rx.fetch_add(unit.wire_bytes() as u64, Ordering::Relaxed);
             }
             let actions = session.lock().expect("pd session lock").on_msg(&msg);
             match actions {
@@ -274,10 +206,7 @@ fn spawn_decode_reader(
                 }
                 Err(_) => {
                     // Protocol violation: flush fallbacks, then die.
-                    let acts = session
-                        .lock()
-                        .expect("pd session lock")
-                        .fall_back_all("pd protocol violation");
+                    let acts = session.lock().expect("pd session lock").fall_back_all("pd protocol violation");
                     for a in acts {
                         if tx.send(a).is_err() {
                             break;
@@ -288,10 +217,7 @@ fn spawn_decode_reader(
             }
         }
         // Link death: everything pending falls back.
-        let acts = session
-            .lock()
-            .expect("pd session lock")
-            .fall_back_all("pd link closed");
+        let acts = session.lock().expect("pd session lock").fall_back_all("pd link closed");
         for a in acts {
             if tx.send(a).is_err() {
                 break;
@@ -315,54 +241,27 @@ impl PdServerConn {
     /// Handshakes an accepted connection (version + geometry check).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on mismatch (the
-    /// stream is then unusable); [`deepinfer_core::Error::Io`] on
-    /// stream failure.
+    /// [`deepinfer_core::Error::InvalidArgument`] on mismatch (the stream is then unusable); [`deepinfer_core::Error::Io`] on stream failure.
     pub fn accept(mut stream: PdStream, geometry: &EngineGeometry) -> Result<PdServerConn> {
-        let hello = read_frame(&mut stream, DEFAULT_MAX_FRAME)?
-            .ok_or_else(|| Error::Io("pd accept: client closed".into()))?;
+        let hello =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME)?.ok_or_else(|| Error::Io("pd accept: client closed".into()))?;
         let (max_inflight, client_geom) = match Msg::decode(&hello, geometry)? {
-            Msg::Hello {
-                max_inflight,
-                geometry,
-            } => (max_inflight as usize, geometry),
-            other => {
-                return Err(Error::invalid(format!(
-                    "pd accept: expected Hello, got {other:?}"
-                )))
-            }
+            Msg::Hello { max_inflight, geometry } => (max_inflight as usize, geometry),
+            other => return Err(Error::invalid(format!("pd accept: expected Hello, got {other:?}"))),
         };
         if !geometry.compatible(&client_geom) {
-            let refused = Msg::Refused(format!(
-                "geometry mismatch: server {geometry:?} vs client {client_geom:?}"
-            ));
+            let refused = Msg::Refused(format!("geometry mismatch: server {geometry:?} vs client {client_geom:?}"));
             let _ = write_frame(&mut stream, &refused.encode());
             return Err(Error::invalid("pd geometry mismatch"));
         }
         write_frame(&mut stream, &Msg::Welcome.encode())?;
         let (rd, wr) = stream.split()?;
         let alive = Arc::new(AtomicBool::new(true));
-        let shared = Arc::new(Shared {
-            writer: wr,
-            alive: alive.clone(),
-            counters: Arc::new(LinkCounters::default()),
-        });
+        let shared = Arc::new(Shared { writer: wr, alive: alive.clone(), counters: Arc::new(LinkCounters::default()) });
         let session = Arc::new(Mutex::new(PrefillSide::new(max_inflight)));
         let (tx, actions) = std::sync::mpsc::sync_channel(ACTION_QUEUE);
-        spawn_prefill_reader(
-            rd,
-            shared.clone(),
-            session.clone(),
-            geometry.clone(),
-            tx,
-            alive,
-        );
-        Ok(PdServerConn {
-            shared,
-            session,
-            geometry: geometry.clone(),
-            actions,
-        })
+        spawn_prefill_reader(rd, shared.clone(), session.clone(), geometry.clone(), tx, alive);
+        Ok(PdServerConn { shared, session, geometry: geometry.clone(), actions })
     }
 
     /// Whether the connection is usable.
@@ -392,13 +291,9 @@ impl PdServerConn {
         self.actions.recv_timeout(to).ok()
     }
 
-    /// Rejects a request the session could not admit (capacity): the
-    /// decode side falls back to a local prefill.
+    /// Rejects a request the session could not admit (capacity): the decode side falls back to a local prefill.
     pub fn reject(&self, req: u64, reason: &str) {
-        self.shared.send(&Msg::Rejected {
-            req,
-            reason: reason.to_string(),
-        });
+        self.shared.send(&Msg::Rejected { req, reason: reason.to_string() });
         self.session.lock().expect("pd session lock").finished(req);
     }
 
@@ -411,25 +306,9 @@ impl PdServerConn {
             return Err(Error::Io("pd link is down".into()));
         }
         let wire = unit.wire_bytes() as u64;
-        self.shared.writer.with(|w| {
-            write_frame(
-                w,
-                &Msg::Unit {
-                    req,
-                    index,
-                    unit: unit.clone(),
-                }
-                .encode(),
-            )
-        })?;
-        self.shared
-            .counters
-            .frames_tx
-            .fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .counters
-            .bytes_tx
-            .fetch_add(wire, Ordering::Relaxed);
+        self.shared.writer.with(|w| write_frame(w, &Msg::Unit { req, index, unit: unit.clone() }.encode()))?;
+        self.shared.counters.frames_tx.fetch_add(1, Ordering::Relaxed);
+        self.shared.counters.bytes_tx.fetch_add(wire, Ordering::Relaxed);
         Ok(())
     }
 
@@ -441,9 +320,7 @@ impl PdServerConn {
         if !self.alive() {
             return Err(Error::Io("pd link is down".into()));
         }
-        self.shared
-            .writer
-            .with(|w| write_frame(w, &Msg::AnchorMsg { req, anchor }.encode()))
+        self.shared.writer.with(|w| write_frame(w, &Msg::AnchorMsg { req, anchor }.encode()))
     }
 
     /// Seals the transfer.
@@ -454,10 +331,7 @@ impl PdServerConn {
 
     /// Aborts a request this side could not complete.
     pub fn send_abort(&self, req: u64, reason: &str) {
-        self.shared.send(&Msg::Abort {
-            req,
-            reason: reason.to_string(),
-        });
+        self.shared.send(&Msg::Abort { req, reason: reason.to_string() });
         self.session.lock().expect("pd session lock").finished(req);
     }
 
@@ -473,20 +347,13 @@ impl PdServerConn {
 }
 
 impl PdServerConn {
-    /// A `Send + Sync` handle to this connection's writer and session
-    /// bookkeeping — what the serving engine threads hold to ship KV
-    /// units while the connection object itself (with its action
-    /// receiver) stays with the role coordinator that drains it.
+    /// A `Send + Sync` handle to this connection's writer and session bookkeeping — what the serving engine threads hold to ship KV units while the connection object itself (with its action receiver) stays with the role coordinator that drains it.
     pub fn handle(&self) -> PdConnHandle {
-        PdConnHandle {
-            shared: Arc::clone(&self.shared),
-            session: Arc::clone(&self.session),
-        }
+        PdConnHandle { shared: Arc::clone(&self.shared), session: Arc::clone(&self.session) }
     }
 }
 
-/// The engine-thread side of a [`PdServerConn`]: unit/anchor/commit
-/// shipping and admission bookkeeping, without the action receiver.
+/// The engine-thread side of a [`PdServerConn`]: unit/anchor/commit shipping and admission bookkeeping, without the action receiver.
 #[derive(Clone)]
 pub struct PdConnHandle {
     shared: Arc<Shared>,
@@ -499,45 +366,23 @@ impl PdConnHandle {
         self.shared.alive.load(Ordering::Acquire)
     }
 
-    /// Whether the decode peer still holds request `req` admitted (a
-    /// cancel removes it): the export path skips transfers for
-    /// cancelled requests instead of shipping unsolicited units.
+    /// Whether the decode peer still holds request `req` admitted (a cancel removes it): the export path skips transfers for cancelled requests instead of shipping unsolicited units.
     pub fn is_running(&self, req: u64) -> bool {
-        self.session
-            .lock()
-            .expect("pd session lock")
-            .is_running(req)
+        self.session.lock().expect("pd session lock").is_running(req)
     }
 
     /// Sends one KV unit for `req` at block `index`.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::Io`] when the write fails or the link
-    /// is down (the decode side then falls back).
+    /// [`deepinfer_core::Error::Io`] when the write fails or the link is down (the decode side then falls back).
     pub fn send_unit(&self, req: u64, index: u32, unit: KvUnit) -> Result<()> {
         if !self.alive() {
             return Err(Error::Io("pd link is down".into()));
         }
         let wire = unit.wire_bytes() as u64;
-        self.shared.writer.with(|w| {
-            write_frame(
-                w,
-                &Msg::Unit {
-                    req,
-                    index,
-                    unit: unit.clone(),
-                }
-                .encode(),
-            )
-        })?;
-        self.shared
-            .counters
-            .frames_tx
-            .fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .counters
-            .bytes_tx
-            .fetch_add(wire, Ordering::Relaxed);
+        self.shared.writer.with(|w| write_frame(w, &Msg::Unit { req, index, unit: unit.clone() }.encode()))?;
+        self.shared.counters.frames_tx.fetch_add(1, Ordering::Relaxed);
+        self.shared.counters.bytes_tx.fetch_add(wire, Ordering::Relaxed);
         Ok(())
     }
 
@@ -549,9 +394,7 @@ impl PdConnHandle {
         if !self.alive() {
             return Err(Error::Io("pd link is down".into()));
         }
-        self.shared
-            .writer
-            .with(|w| write_frame(w, &Msg::AnchorMsg { req, anchor }.encode()))
+        self.shared.writer.with(|w| write_frame(w, &Msg::AnchorMsg { req, anchor }.encode()))
     }
 
     /// Seals the transfer and frees the admission slot.
@@ -562,10 +405,7 @@ impl PdConnHandle {
 
     /// Aborts a request this side could not complete.
     pub fn send_abort(&self, req: u64, reason: &str) {
-        self.shared.send(&Msg::Abort {
-            req,
-            reason: reason.to_string(),
-        });
+        self.shared.send(&Msg::Abort { req, reason: reason.to_string() });
         self.session.lock().expect("pd session lock").finished(req);
     }
 
@@ -631,26 +471,14 @@ mod tests {
     use crate::transport::duplex;
 
     fn geom() -> EngineGeometry {
-        EngineGeometry::Snapshot {
-            n_self: 1,
-            n_cross: 1,
-            head_dim: 4,
-            hidden: 8,
-            index_dim: 8,
-            swa_window: 4,
-        }
+        EngineGeometry::Snapshot { n_self: 1, n_cross: 1, head_dim: 4, hidden: 8, index_dim: 8, swa_window: 4 }
     }
 
     fn unit(i: u8) -> KvUnit {
-        KvUnit::Snapshot {
-            len: 2,
-            bytes: vec![i; 8],
-        }
+        KvUnit::Snapshot { len: 2, bytes: vec![i; 8] }
     }
 
-    /// Connects a client and a server over an in-memory duplex with
-    /// the acceptor on its own thread (the handshake is blocking on
-    /// both carriers).
+    /// Connects a client and a server over an in-memory duplex with the acceptor on its own thread (the handshake is blocking on both carriers).
     fn pair() -> (PdClient, PdServerConn) {
         let (client_stream, server_stream) = duplex();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -665,10 +493,8 @@ mod tests {
             let _ = tx.send(Ok(conn));
         });
         let client = PdClient::connect(client_stream, &geom(), 4).expect("client handshake");
-        let server = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("server handshake")
-            .expect("server accept");
+        let server =
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("server handshake").expect("server accept");
         (client, server)
     }
 
@@ -677,38 +503,15 @@ mod tests {
         let (client, server) = pair();
 
         assert!(client.submit(1, &[10, 11, 12]));
-        let act = server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(
-            act,
-            PrefillAction::Run {
-                req: 1,
-                tokens: vec![10, 11, 12]
-            }
-        );
+        let act = server.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(act, PrefillAction::Run { req: 1, tokens: vec![10, 11, 12] });
         server.send_unit(1, 0, unit(0)).unwrap();
         server.send_unit(1, 1, unit(1)).unwrap();
-        server
-            .send_anchor(
-                1,
-                Anchor {
-                    logits: vec![1.0, 2.0],
-                    hidden: vec![0.5],
-                },
-            )
-            .unwrap();
+        server.send_anchor(1, Anchor { logits: vec![1.0, 2.0], hidden: vec![0.5] }).unwrap();
         server.send_commit(1, 4);
-        let act = client
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let act = client.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         match act {
-            DecodeAction::Ready {
-                req,
-                units,
-                anchor: got_anchor,
-                n_tokens,
-            } => {
+            DecodeAction::Ready { req, units, anchor: got_anchor, n_tokens } => {
                 assert_eq!(req, 1);
                 assert_eq!(units, vec![unit(0), unit(1)]);
                 assert_eq!(got_anchor.logits, vec![1.0, 2.0]);
@@ -725,36 +528,23 @@ mod tests {
     #[test]
     fn geometry_mismatch_is_refused() {
         let (client_stream, server_stream) = duplex();
-        let other = EngineGeometry::Snapshot {
-            n_self: 2,
-            n_cross: 1,
-            head_dim: 4,
-            hidden: 8,
-            index_dim: 8,
-            swa_window: 4,
-        };
+        let other =
+            EngineGeometry::Snapshot { n_self: 2, n_cross: 1, head_dim: 4, hidden: 8, index_dim: 8, swa_window: 4 };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(PdServerConn::accept(server_stream, &geom()));
         });
         assert!(PdClient::connect(client_stream, &other, 1).is_err());
-        assert!(rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-            .is_err());
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err());
     }
 
     #[test]
     fn server_abort_falls_back_on_client() {
         let (client, server) = pair();
         client.submit(7, &[1]);
-        server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        server.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         server.send_abort(7, "worker exploded");
-        let act = client
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let act = client.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(matches!(act, DecodeAction::Fallback { req: 7, .. }));
     }
 
@@ -763,12 +553,8 @@ mod tests {
         let (client, server) = pair();
         client.submit(1, &[1]);
         client.submit(2, &[2]);
-        server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        server.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        server.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         drop(server);
         let mut fallbacks = 0;
         while let Some(a) = client.recv_timeout(std::time::Duration::from_secs(5)) {
@@ -785,14 +571,10 @@ mod tests {
     fn cancel_reaches_the_server() {
         let (client, server) = pair();
         assert!(client.submit(5, &[1, 2]));
-        let act = server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let act = server.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(matches!(act, PrefillAction::Run { req: 5, .. }));
         client.cancel(5);
-        let act = server
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let act = server.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(act, PrefillAction::Cancel { req: 5 });
     }
 
@@ -800,11 +582,7 @@ mod tests {
     fn ping_is_ponged_and_shutdown_is_orderly() {
         let (client, server) = pair();
         // Inject a Ping through the client's writer.
-        client
-            .shared
-            .writer
-            .with(|w| write_frame(w, &Msg::Ping.encode()))
-            .unwrap();
+        client.shared.writer.with(|w| write_frame(w, &Msg::Ping.encode())).unwrap();
         // The server's reader replies Pong; the client's reader folds
         // it silently. Give both threads a beat.
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -816,27 +594,16 @@ mod tests {
 
     #[test]
     fn tcp_loopback_link_roundtrip() {
-        let l = crate::transport::PdAddr::Tcp("127.0.0.1".into(), 0)
-            .listen()
-            .unwrap();
+        let l = crate::transport::PdAddr::Tcp("127.0.0.1".into(), 0).listen().unwrap();
         let addr = l.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let stream = l.accept().unwrap();
             let conn = PdServerConn::accept(stream, &geom()).unwrap();
-            let act = conn
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
+            let act = conn.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             match act {
                 PrefillAction::Run { req, tokens } => {
                     conn.send_unit(req, 0, unit(0)).unwrap();
-                    conn.send_anchor(
-                        req,
-                        Anchor {
-                            logits: vec![3.0],
-                            hidden: vec![0.1],
-                        },
-                    )
-                    .unwrap();
+                    conn.send_anchor(req, Anchor { logits: vec![3.0], hidden: vec![0.1] }).unwrap();
                     conn.send_commit(req, tokens.len());
                 }
                 other => panic!("expected Run, got {other:?}"),
@@ -845,9 +612,7 @@ mod tests {
         });
         let client = PdClient::connect(addr.connect().unwrap(), &geom(), 2).unwrap();
         assert!(client.submit(42, &[5, 6]));
-        let act = client
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        let act = client.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(matches!(act, DecodeAction::Ready { req: 42, .. }));
         client.shutdown();
         let conn = server.join().unwrap();

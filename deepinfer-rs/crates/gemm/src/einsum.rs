@@ -1,10 +1,6 @@
 //! The FlashMLA fused-kernel epilogue einsum: `"bhr,hdr->bhd"`.
 //!
-//! `q` is `[b, h, r]` e4m3 with e8m0 scales (recipe `(1, 1, 32)`, produced
-//! by `deepinfer_fp8::per_token_cast_row`); `w` is the permuted `Wv`
-//! projection `[h, d, r]` e4m3 with **e4m3** scales per
-//! `(h, d, r-group)` (FlashMLA's FP4-adjacent Wv recipe — scales are
-//! dequantized with `e4m3_to_f32`, not `e8m0_to_f32`).
+//! `q` is `[b, h, r]` e4m3 with e8m0 scales (recipe `(1, 1, 32)`, produced by `deepinfer_fp8::per_token_cast_row`); `w` is the permuted `Wv` projection `[h, d, r]` e4m3 with **e4m3** scales per `(h, d, r-group)` (FlashMLA's FP4-adjacent Wv recipe — scales are dequantized with `e4m3_to_f32`, not `e8m0_to_f32`).
 
 use crate::util::{dequant_e4m3, par_rows, prod};
 use deepinfer_core::format::{e4m3_to_f32, e8m0_to_f32};
@@ -13,23 +9,15 @@ use std::sync::Arc;
 
 /// FP8 einsum `"bhr,hdr->bhd"` (FlashMLA fused-kernel epilogue).
 ///
-/// `q`: `[b, h, r]` e4m3 bytes with `q_sf`: `[b, h, ceil(r/group)]` e8m0
-/// bytes; `w`: `[h, d, r]` e4m3 bytes with `w_sf`:
-/// `[h, d, ceil(r/group)]` **e4m3** bytes. Returns `[b, h, d]` f32 with
+/// `q`: `[b, h, r]` e4m3 bytes with `q_sf`: `[b, h, ceil(r/group)]` e8m0 bytes; `w`: `[h, d, r]` e4m3 bytes with `w_sf`: `[h, d, ceil(r/group)]` **e4m3** bytes. Returns `[b, h, d]` f32 with
 ///
-/// `out[b][h][d] = sum over r-blocks of deq(q_sf) * e4m3_to_f32(w_sf) *
-/// sum_{r in block} e4m3_to_f32(q) * e4m3_to_f32(w)`,
+/// `out[b][h][d] = sum over r-blocks of deq(q_sf) * e4m3_to_f32(w_sf) * sum_{r in block} e4m3_to_f32(q) * e4m3_to_f32(w)`,
 ///
-/// accumulated in f32 with fixed ascending order over blocks and `r`.
-/// The final r-block may be partial (ceil semantics), matching the
-/// `ceil(r/group)` scale layout. `(b, h)` pairs are computed as disjoint
-/// output rows on the global thread pool (bit-deterministic).
+/// accumulated in f32 with fixed ascending order over blocks and `r`. The final r-block may be partial (ceil semantics), matching the `ceil(r/group)` scale layout. `(b, h)` pairs are computed as disjoint output rows on the global thread pool (bit-deterministic).
 ///
 /// # Errors
 ///
-/// `group == 0`, or any buffer length mismatch
-/// (`q = b*h*r`, `q_sf = b*h*ceil(r/group)`, `w = h*d*r`,
-/// `w_sf = h*d*ceil(r/group)`), or an overflowing dimension product.
+/// `group == 0`, or any buffer length mismatch (`q = b*h*r`, `q_sf = b*h*ceil(r/group)`, `w = h*d*r`, `w_sf = h*d*ceil(r/group)`), or an overflowing dimension product.
 pub fn fp8_einsum_bhr_hdr_bhd(
     q: &[u8],
     q_sf: &[u8],
@@ -50,24 +38,14 @@ pub fn fp8_einsum_bhr_hdr_bhd(
     let out_len = prod(bh, d, "b*h*d")?;
     let w_len = prod(hd, r, "h*d*r")?;
     let wsf_len = prod(hd, rb, "h*d*r_blocks")?;
-    ensure!(
-        q.len() == q_len,
-        DimensionMismatch,
-        "q has {} bytes, expected b*h*r = {q_len}",
-        q.len()
-    );
+    ensure!(q.len() == q_len, DimensionMismatch, "q has {} bytes, expected b*h*r = {q_len}", q.len());
     ensure!(
         q_sf.len() == qsf_len,
         DimensionMismatch,
         "q_sf has {} scales, expected b*h*ceil(r/group) = {qsf_len}",
         q_sf.len()
     );
-    ensure!(
-        w.len() == w_len,
-        DimensionMismatch,
-        "w has {} bytes, expected h*d*r = {w_len}",
-        w.len()
-    );
+    ensure!(w.len() == w_len, DimensionMismatch, "w has {} bytes, expected h*d*r = {w_len}", w.len());
     ensure!(
         w_sf.len() == wsf_len,
         DimensionMismatch,
@@ -107,18 +85,13 @@ pub fn fp8_einsum_bhr_hdr_bhd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deepinfer_core::format::{
-        e4m3_to_f32, e8m0_to_f32, f32_to_e4m3_rne, f32_to_e8m0, E8M0Round,
-    };
+    use deepinfer_core::format::{e4m3_to_f32, e8m0_to_f32, f32_to_e4m3_rne, f32_to_e8m0, E8M0Round};
     use deepinfer_core::prop::{prop, random_vec};
     use deepinfer_core::rng::Philox;
     use deepinfer_core::Result;
     use deepinfer_fp8::per_token_cast_row;
 
-    /// Per-token-group e4m3 + e8m0 quantization that tolerates a partial
-    /// final group (ceil semantics), mirroring `per_token_cast_row` for
-    /// full groups — used to build q rows whose length is not a multiple
-    /// of the group.
+    /// Per-token-group e4m3 + e8m0 quantization that tolerates a partial final group (ceil semantics), mirroring `per_token_cast_row` for full groups — used to build q rows whose length is not a multiple of the group.
     fn quantize_q_row_ceil(x: &[f32], group: usize) -> (Vec<u8>, Vec<u8>) {
         let rb = x.len().div_ceil(group);
         let mut values = vec![0u8; x.len()];
@@ -133,23 +106,17 @@ mod tests {
                 }
             }
             let amax = if amax.is_finite() { amax } else { f32::MAX };
-            let sb = if amax <= 0.0 {
-                0u8
-            } else {
-                f32_to_e8m0(amax / 448.0, E8M0Round::Ceil).unwrap_or(0)
-            };
+            let sb = if amax <= 0.0 { 0u8 } else { f32_to_e8m0(amax / 448.0, E8M0Round::Ceil).unwrap_or(0) };
             let s = e8m0_to_f32(sb);
             scales[g] = sb;
             for (kk, &v) in seg.iter().enumerate() {
-                values[g * group + kk] =
-                    f32_to_e4m3_rne(if v.is_nan() { 0.0 } else { v } / s, true);
+                values[g * group + kk] = f32_to_e4m3_rne(if v.is_nan() { 0.0 } else { v } / s, true);
             }
         }
         (values, scales)
     }
 
-    /// Quantizes one w row with the FlashMLA Wv recipe: per-group e4m3
-    /// scale `e4m3_rne(amax/6)` clamped to [2^-9, 448], e4m3 values.
+    /// Quantizes one w row with the FlashMLA Wv recipe: per-group e4m3 scale `e4m3_rne(amax/6)` clamped to [2^-9, 448], e4m3 values.
     fn quantize_w_row(x: &[f32], group: usize) -> Result<(Vec<u8>, Vec<u8>)> {
         let rb = x.len().div_ceil(group);
         let mut values = vec![0u8; x.len()];
@@ -168,15 +135,13 @@ mod tests {
             let s = e4m3_to_f32(s_byte);
             scales[g] = s_byte;
             for (kk, &v) in seg.iter().enumerate() {
-                values[g * group + kk] =
-                    f32_to_e4m3_rne(if v.is_nan() { 0.0 } else { v } / s, true);
+                values[g * group + kk] = f32_to_e4m3_rne(if v.is_nan() { 0.0 } else { v } / s, true);
             }
         }
         Ok((values, scales))
     }
 
-    /// Elementwise-dequantized f32 reference (per-element scale application,
-    /// plain dot over r — a different association than the kernel).
+    /// Elementwise-dequantized f32 reference (per-element scale application, plain dot over r — a different association than the kernel).
     fn einsum_reference(
         q: &[u8],
         q_sf: &[u8],
@@ -230,13 +195,9 @@ mod tests {
             w_bytes.extend_from_slice(&wv);
             wsf_bytes.extend_from_slice(&ws);
         }
-        let out = fp8_einsum_bhr_hdr_bhd(
-            &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-        )?;
+        let out = fp8_einsum_bhr_hdr_bhd(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group)?;
         assert_eq!(out.len(), b * h * d);
-        let reference = einsum_reference(
-            &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-        );
+        let reference = einsum_reference(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group);
         for (idx, (&o, &rf)) in out.iter().zip(reference.iter()).enumerate() {
             let tol = 1e-3 * (1.0 + rf.abs());
             assert!(
@@ -246,9 +207,7 @@ mod tests {
             );
         }
         // Determinism.
-        let out2 = fp8_einsum_bhr_hdr_bhd(
-            &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-        )?;
+        let out2 = fp8_einsum_bhr_hdr_bhd(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group)?;
         assert_eq!(out, out2);
         Ok(())
     }
@@ -278,12 +237,8 @@ mod tests {
             w_bytes.extend_from_slice(&wv);
             wsf_bytes.extend_from_slice(&ws);
         }
-        let out = fp8_einsum_bhr_hdr_bhd(
-            &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-        )?;
-        let reference = einsum_reference(
-            &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-        );
+        let out = fp8_einsum_bhr_hdr_bhd(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group)?;
+        let reference = einsum_reference(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group);
         for (idx, (&o, &rf)) in out.iter().zip(reference.iter()).enumerate() {
             let tol = 1e-3 * (1.0 + rf.abs());
             assert!((o - rf).abs() <= tol, "index {idx}: {o} vs {rf}");
@@ -339,19 +294,13 @@ mod tests {
                 w_bytes.extend_from_slice(&wv);
                 wsf_bytes.extend_from_slice(&ws);
             }
-            let out = fp8_einsum_bhr_hdr_bhd(
-                &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-            )?;
-            let reference = einsum_reference(
-                &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-            );
+            let out = fp8_einsum_bhr_hdr_bhd(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group)?;
+            let reference = einsum_reference(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group);
             for (idx, (&o, &rf)) in out.iter().zip(reference.iter()).enumerate() {
                 let tol = 1e-3 * (1.0 + rf.abs());
                 ensure!((o - rf).abs() <= tol, Internal, "idx {idx}: {o} vs {rf}");
             }
-            let out2 = fp8_einsum_bhr_hdr_bhd(
-                &q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group,
-            )?;
+            let out2 = fp8_einsum_bhr_hdr_bhd(&q_bytes, &qsf_bytes, &w_bytes, &wsf_bytes, b, h, d, r, group)?;
             ensure!(out == out2, Internal, "nondeterministic");
             Ok(())
         });

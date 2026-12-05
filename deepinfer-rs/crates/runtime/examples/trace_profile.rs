@@ -1,5 +1,4 @@
-//! Whole-system profiling harness — the Chrome-trace producer of the
-//! DeepInfer profiling pipeline.
+//! Whole-system profiling harness — the Chrome-trace producer of the DeepInfer profiling pipeline.
 //!
 //! Two lanes (see `docs/PROFILING.md`):
 //!
@@ -23,13 +22,10 @@
 //!   which the attribution script reads to build its model baseline.
 //!
 //! ```text
-//! cargo run --release -p deepinfer-runtime --example trace_profile -- --mode live --out trace.json
-//! cargo run --release -p deepinfer-runtime --example trace_profile -- --mode modeled --preset b200 --fmt fp8
+//! cargo run --release -p deepinfer-runtime --example trace_profile -- --mode live --out trace.json cargo run --release -p deepinfer-runtime --example trace_profile -- --mode modeled --preset b200 --fmt fp8
 //! ```
 //!
-//! Without a GPU (and without `--gpu`) the live lane runs the CPU gold
-//! path — the same auto-skip contract as the test suite and
-//! `golden_run`.
+//! Without a GPU (and without `--gpu`) the live lane runs the CPU gold path — the same auto-skip contract as the test suite and `golden_run`.
 
 use std::fmt::Write as _;
 
@@ -68,9 +64,7 @@ struct Json {
 
 impl Json {
     fn new() -> Json {
-        Json {
-            buf: String::from("{"),
-        }
+        Json { buf: String::from("{") }
     }
     fn key(&mut self, k: &str) {
         if !self.buf.ends_with('{') && !self.buf.ends_with('[') && !self.buf.ends_with(',') {
@@ -209,13 +203,11 @@ const V41_FLASH_JSON: &str = r#"{
 }"#;
 
 fn flash_config() -> ModelConfig {
-    let json = deepinfer_core::json::Json::parse(V41_FLASH_JSON)
-        .expect("the pinned V4.1-Flash document parses");
+    let json = deepinfer_core::json::Json::parse(V41_FLASH_JSON).expect("the pinned V4.1-Flash document parses");
     ModelConfig::from_json(&json).expect("the pinned V4.1-Flash config validates")
 }
 
-/// The mirror shape of a config (the standard-attention-form fields the
-/// Python-side mirror and the roofline bridge use).
+/// The mirror shape of a config (the standard-attention-form fields the Python-side mirror and the roofline bridge use).
 fn mirror_shape(cfg: &ModelConfig) -> String {
     let mut j = Json::new();
     j.int("n_layers", cfg.n_layers);
@@ -267,11 +259,7 @@ fn emit_ledger_at(
             &op.name,
             *ts_us,
             dur,
-            &[
-                ("src", "modeled"),
-                ("binding", op.binding(spec).as_str()),
-                ("step", step),
-            ],
+            &[("src", "modeled"), ("binding", op.binding(spec).as_str()), ("step", step)],
         );
         *ts_us += dur;
         total += dur;
@@ -281,22 +269,14 @@ fn emit_ledger_at(
 
 fn run_modeled(a: &Args) {
     let Some(spec) = gpu_preset(&a.preset) else {
-        eprintln!(
-            "unknown --preset `{}` (b200 | h100 | mi300x | rtx5090)",
-            a.preset
-        );
+        eprintln!("unknown --preset `{}` (b200 | h100 | mi300x | rtx5090)", a.preset);
         std::process::exit(2);
     };
     let (fmt, kv_bpe) = fmt_spec(&a.fmt);
     let prompt = if a.prompt == 0 { 8192 } else { a.prompt };
     let gen = if a.max_tokens == 0 { 256 } else { a.max_tokens };
     let cfg = flash_config();
-    let sched = SchedSpec {
-        prompt_len: prompt,
-        batch: 1,
-        fmt,
-        kv_bytes_per_elem: kv_bpe,
-    };
+    let sched = SchedSpec { prompt_len: prompt, batch: 1, fmt, kv_bytes_per_elem: kv_bpe };
 
     deepinfer_prof::init();
     let mut ts = 0.0f64;
@@ -335,12 +315,7 @@ fn run_modeled(a: &Args) {
 
     // Summary.
     let (w, q, k) = pre.totals();
-    println!(
-        "modeled lane: {} / {} ({}), prompt {prompt}, decode {gen}, batch 1",
-        cfg_label(&cfg),
-        a.preset,
-        a.fmt
-    );
+    println!("modeled lane: {} / {} ({}), prompt {prompt}, decode {gen}, batch 1", cfg_label(&cfg), a.preset, a.fmt);
     println!(
         "  prefill: W {w:.3e} FLOP, Q {q:.3e} B, {k} kernel groups -> TTFT floor {pre_us:.1} us (Proofline T_stage form: {:.1} us)",
         pre.stage_us(spec)
@@ -370,21 +345,13 @@ fn run_modeled(a: &Args) {
             name,
             total,
             kernels,
-            dec_last
-                .ops()
-                .iter()
-                .find(|o| o.name == *name)
-                .map(|o| o.binding(spec).as_str())
-                .unwrap_or("?")
+            dec_last.ops().iter().find(|o| o.name == *name).map(|o| o.binding(spec).as_str()).unwrap_or("?")
         );
     }
     println!("  e2e floor: {:.3} ms", (pre_us + tpot_us) / 1000.0);
 
     // Trace + sidecar.
-    let out = a
-        .out
-        .clone()
-        .unwrap_or_else(|| format!("trace-deepinfer-modeled-{}-{}.json", a.preset, a.fmt));
+    let out = a.out.clone().unwrap_or_else(|| format!("trace-deepinfer-modeled-{}-{}.json", a.preset, a.fmt));
     write_out(&out, &deepinfer_prof::write_trace_json(&report));
     let mut side = Json::new();
     side.str("mode", "modeled");
@@ -406,10 +373,7 @@ fn run_modeled(a: &Args) {
 }
 
 fn cfg_label(cfg: &ModelConfig) -> String {
-    format!(
-        "{}L ({} self + {} cross), d {}",
-        cfg.n_layers, cfg.n_self_layers, cfg.n_cross_layers, cfg.hidden_size
-    )
+    format!("{}L ({} self + {} cross), d {}", cfg.n_layers, cfg.n_self_layers, cfg.n_cross_layers, cfg.hidden_size)
 }
 
 fn sidecar_path(out: &str) -> String {
@@ -458,14 +422,11 @@ fn run_live(a: &Args) {
             .iter()
             .find_map(|b| {
                 Gpu::new(*b).ok().and_then(|g| {
-                    g.device_count()
-                        .ok()
-                        .and_then(|n| (n > 0).then(|| g.device(0).ok().map(|d| (g, d))).flatten())
+                    g.device_count().ok().and_then(|n| (n > 0).then(|| g.device(0).ok().map(|d| (g, d))).flatten())
                 })
             })
             .expect("probed above");
-        let mut model =
-            DeviceModel::random_init(&cfg, 42, &d, Precision::F32).expect("device model init");
+        let mut model = DeviceModel::random_init(&cfg, 42, &d, Precision::F32).expect("device model init");
         let p = deepinfer_gpu::nvtx::scope("trace_profile_live");
         let _ = p;
         {
@@ -478,22 +439,12 @@ fn run_live(a: &Args) {
             let logits = model.decode_step(1, tok).expect("gpu decode");
             tok = argmax(&logits);
         }
-        device_note = format!(
-            "backend {}, device `{}`",
-            g.backend().name(),
-            d.props().name
-        );
+        device_note = format!("backend {}, device `{}`", g.backend().name(), d.props().name);
     } else {
         let mut model = DeepSeekModel::random_init(&cfg, 42).expect("model init");
         let env = Env::default();
-        let params = deepinfer_sampler::SamplingParams {
-            max_tokens,
-            ..Default::default()
-        };
-        let req = deepinfer_runtime::GenerateRequest {
-            prompt: prompt.clone(),
-            params,
-        };
+        let params = deepinfer_sampler::SamplingParams { max_tokens, ..Default::default() };
+        let req = deepinfer_runtime::GenerateRequest { prompt: prompt.clone(), params };
         let out = deepinfer_runtime::generate(&mut model, vec![req], 1, &env).expect("generation");
         let _ = out;
     }
@@ -514,25 +465,16 @@ fn run_live(a: &Args) {
     if !device_note.is_empty() {
         println!("  device: {device_note}");
     }
-    println!(
-        "  wall: {:.1} us over {} events",
-        report.wall_us,
-        report.events.len()
-    );
+    println!("  wall: {:.1} us over {} events", report.wall_us, report.events.len());
     println!("  top work spans (total us / calls; step markers excluded):");
-    for (name, total, n) in names
-        .iter()
-        .filter(|(name, _, _)| !name.starts_with("ProfilerStep#") && name != "prefill")
-        .take(8)
+    for (name, total, n) in
+        names.iter().filter(|(name, _, _)| !name.starts_with("ProfilerStep#") && name != "prefill").take(8)
     {
         println!("    {name:>22} {total:>10.1} us  x{n}");
     }
 
     // Trace + sidecar.
-    let out_path = a
-        .out
-        .clone()
-        .unwrap_or_else(|| "trace-deepinfer-live.json".to_string());
+    let out_path = a.out.clone().unwrap_or_else(|| "trace-deepinfer-live.json".to_string());
     write_out(&out_path, &deepinfer_prof::write_trace_json(&report));
     let mut side = Json::new();
     side.str("mode", "live");
@@ -545,12 +487,7 @@ fn run_live(a: &Args) {
     side.raw_field("shape", &mirror_shape(&cfg));
     let sidecar = a.sidecar.clone().unwrap_or_else(|| sidecar_path(&out_path));
     write_out(&sidecar, &side.finish());
-    println!(
-        "wrote {} ({} events) + {}",
-        out_path,
-        report.events.len(),
-        sidecar
-    );
+    println!("wrote {} ({} events) + {}", out_path, report.events.len(), sidecar);
 }
 
 fn argmax(logits: &[f32]) -> u32 {

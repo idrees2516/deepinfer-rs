@@ -1,8 +1,4 @@
-//! Distribution-guardrail benchmark: the SOL double-sliced distance and
-//! the representation-space MMD at realistic evaluation sizes (the D5
-//! profiling lane; the SOL estimator collapses the per-direction
-//! sequence means into two centroid vectors, so its cost is linear in
-//! the sequences per direction, not per (direction, GP, sequence)).
+//! Distribution-guardrail benchmark: the SOL double-sliced distance and the representation-space MMD at realistic evaluation sizes (the D5 profiling lane; the SOL estimator collapses the per-direction sequence means into two centroid vectors, so its cost is linear in the sequences per direction, not per (direction, GP, sequence)).
 //!
 //! ```text
 //! cargo run --release -p deepinfer-core --example dists_bench \
@@ -22,12 +18,7 @@ fn main() {
     let gps: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(16);
     let grid: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(64);
 
-    let params = SolParams {
-        directions,
-        gp_samples: gps,
-        grid,
-        gp_lengthscale: 0.25,
-    };
+    let params = SolParams { directions, gp_samples: gps, grid, gp_lengthscale: 0.25 };
 
     // Two feature distributions: b is a shifted variant of a.
     let make = |seed: u64, shift: f32| -> Vec<Vec<Vec<f32>>> {
@@ -59,13 +50,8 @@ fn main() {
     // MMD (token-level pooled features, capped for runtime: every
     // observation pairs with every other — O(m^2) in the pooled count).
     let mmd_take = 1024.min(tokens * seqs);
-    let pool = |d: &Vec<Vec<Vec<f32>>>| -> Vec<Vec<f32>> {
-        d.iter()
-            .flat_map(|s| s.iter())
-            .take(mmd_take)
-            .cloned()
-            .collect()
-    };
+    let pool =
+        |d: &Vec<Vec<Vec<f32>>>| -> Vec<Vec<f32>> { d.iter().flat_map(|s| s.iter()).take(mmd_take).cloned().collect() };
     let pa = pool(&a);
     let pb = pool(&b);
     let ra: Vec<&[f32]> = pa.iter().map(|s| s.as_slice()).collect();

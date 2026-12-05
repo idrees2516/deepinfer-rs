@@ -1,32 +1,14 @@
 //! The paged multi-sequence serving engine (`impl DeviceModel`).
 //!
-//! The single-sequence paths carve contiguous ranges out of flat arenas;
-//! this engine gives the same model a **paged device cache** — per-layer
-//! pools of 64-token pages shared by every attached sequence, per-sequence
-//! page tables on the device, and the batched `di_serve_*` kernel family
-//! (one launch covers the whole batch; per-slot geometry comes from a
-//! device cell block, so nothing here needs a host readback). Sequences
-//! attach, prefill, decode together, roll back and detach independently:
+//! The single-sequence paths carve contiguous ranges out of flat arenas; this engine gives the same model a **paged device cache** — per-layer pools of 64-token pages shared by every attached sequence, per-sequence page tables on the device, and the batched `di_serve_*` kernel family (one launch covers the whole batch; per-slot geometry comes from a device cell block, so nothing here needs a host readback). Sequences attach, prefill, decode together, roll back and detach independently:
 //!
 //! ```text
-//! serve_attach(1); serve_prefill(1, prompt);
-//! serve_attach(2); serve_prefill(2, prompt);
-//! loop { serve_decode(&[(1, tok1), (2, tok2)])?; sample(); }
-//! serve_detach(1);   // pages return to the pool
+//! serve_attach(1); serve_prefill(1, prompt); serve_attach(2); serve_prefill(2, prompt); loop { serve_decode(&[(1, tok1), (2, tok2)])?; sample(); } serve_detach(1);   // pages return to the pool
 //! ```
 //!
-//! Page indices are global: every layer's five pools (kv, k_raw, k_norm,
-//! k_u8, feat) have identical page geometry, so one physical page id
-//! addresses the same logical page in each of them and one shared free
-//! list tracks ownership.
+//! Page indices are global: every layer's five pools (kv, k_raw, k_norm, k_u8, feat) have identical page geometry, so one physical page id addresses the same logical page in each of them and one shared free list tracks ownership.
 //!
-//! The engine keeps the single-sequence path untouched (its CUDA-graph
-//! decode capture operates on the flat arenas); both share weights, the
-//! JIT library and the eager kernels. Numerics: every serve kernel is a
-//! port of the corresponding arena kernel with the page indirection added,
-//! so the CPU reference remains the golden oracle (the multi-sequence
-//! golden test compares against the single-sequence device path, which is
-//! itself CPU-validated).
+//! The engine keeps the single-sequence path untouched (its CUDA-graph decode capture operates on the flat arenas); both share weights, the JIT library and the eager kernels. Numerics: every serve kernel is a port of the corresponding arena kernel with the page indirection added, so the CPU reference remains the golden oracle (the multi-sequence golden test compares against the single-sequence device path, which is itself CPU-validated).
 
 use std::collections::BTreeMap;
 
@@ -35,8 +17,7 @@ use deepinfer_gpu::Buffer;
 use deepinfer_kernels::{CacheFormat as DevCacheFormat, GemmDType, ServeCellIn};
 
 use crate::device_model::{
-    kv_row_bytes, DeviceModel, MoeW, Precision, DEVICE_MAX_PREFILL_TOKENS, MOE_ALIGN,
-    MOE_CHUNK_TOKENS,
+    kv_row_bytes, DeviceModel, MoeW, Precision, DEVICE_MAX_PREFILL_TOKENS, MOE_ALIGN, MOE_CHUNK_TOKENS,
 };
 use crate::prefix_cache::{ksf_seg_range, GpuPrefixTree, PrefixCacheStats, RingSnap};
 
@@ -45,25 +26,16 @@ const PAGE: usize = deepinfer_kernels::SERVE_PAGE;
 /// Prefill chunk of the serve engine (matches the MoE prefill chunk).
 pub const SERVE_CHUNK: usize = MOE_CHUNK_TOKENS;
 
-/// One device-sampled decode result: the sampled token plus the
-/// speculative-decoding anchor hidden row (the `[vocab]` logits never
-/// reach the host — see [`DeviceModel::serve_decode_sampled`]).
+/// One device-sampled decode result: the sampled token plus the speculative-decoding anchor hidden row (the `[vocab]` logits never reach the host — see [`DeviceModel::serve_decode_sampled`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampledOut {
     /// The sampled token id.
     pub token: u32,
-    /// Residual hidden state at the sampled position (the MTP draft
-    /// input; `[hidden]`).
+    /// Residual hidden state at the sampled position (the MTP draft input; `[hidden]`).
     pub hidden: Vec<f32>,
 }
 
-/// An in-flight device-sampled decode step (P0-5): the slim outputs are
-/// on their way back through asynchronous D2H copies guarded by an
-/// event, so the engine thread can queue further GPU work (the step's
-/// prefill chunks) before consuming them — the vLLM-V1 overlap shape,
-/// one step deep, without speculative scheduling. Produced by
-/// [`DeviceModel::serve_decode_sampled_stage`], consumed by
-/// [`DeviceModel::serve_decode_sampled_finish`].
+/// An in-flight device-sampled decode step (P0-5): the slim outputs are on their way back through asynchronous D2H copies guarded by an event, so the engine thread can queue further GPU work (the step's prefill chunks) before consuming them — the vLLM-V1 overlap shape, one step deep, without speculative scheduling. Produced by [`DeviceModel::serve_decode_sampled_stage`], consumed by [`DeviceModel::serve_decode_sampled_finish`].
 pub struct SampledStep {
     toks: Vec<u32>,
     status: Vec<i32>,
@@ -73,15 +45,10 @@ pub struct SampledStep {
     tokens: Vec<u32>,
 }
 
-/// Worst-case aligned-contiguous MoE staging rows for `rows` tokens:
-/// every pair lands in some expert segment, each segment is padded up to
-/// `align` — the bound the graph path preallocates and the grouped GEMMs
-/// are launched at.
+/// Worst-case aligned-contiguous MoE staging rows for `rows` tokens: every pair lands in some expert segment, each segment is padded up to `align` — the bound the graph path preallocates and the grouped GEMMs are launched at.
 fn moe_prefill_bound(rows: usize, ki: usize, e: usize, align: usize) -> usize {
     let pairs = rows * ki;
-    (pairs + 127 * pairs.min(e))
-        .next_multiple_of(align)
-        .max(align)
+    (pairs + 127 * pairs.min(e)).next_multiple_of(align).max(align)
 }
 
 /// One pool: `[total_pages, PAGE, row_bytes]`.
@@ -100,14 +67,8 @@ impl Pool {
             .checked_mul(PAGE)
             .and_then(|r| r.checked_mul(row_bytes))
             .ok_or_else(|| Error::CapacityExceeded("pool size overflows".into()))?;
-        let buf = dev
-            .alloc(bytes)
-            .map_err(|e| Error::CapacityExceeded(format!("paged pool ({bytes} B): {e}")))?;
-        Ok(Pool {
-            buf,
-            row_bytes,
-            total_pages,
-        })
+        let buf = dev.alloc(bytes).map_err(|e| Error::CapacityExceeded(format!("paged pool ({bytes} B): {e}")))?;
+        Ok(Pool { buf, row_bytes, total_pages })
     }
 }
 
@@ -130,14 +91,11 @@ struct ServeSeq {
     k_sf: Buffer,
     /// Per cross layer: `[swa_window, hidden]` f32 ring.
     rings: Vec<Buffer>,
-    /// Full token history (the prefix-cache key; truncated on
-    /// rollback exactly like `len`).
+    /// Full token history (the prefix-cache key; truncated on rollback exactly like `len`).
     tokens: Vec<u32>,
-    /// Rows `[0..shared)` sit on tree-leased pages: content frozen,
-    /// writes trigger copy-on-write (see `serve_prefix_cow`).
+    /// Rows `[0..shared)` sit on tree-leased pages: content frozen, writes trigger copy-on-write (see `serve_prefix_cow`).
     shared: usize,
-    /// Rows `[0..inserted)` of the current token history are already
-    /// radix-tree nodes (block-aligned; the insert starting point).
+    /// Rows `[0..inserted)` of the current token history are already radix-tree nodes (block-aligned; the insert starting point).
     inserted: usize,
 }
 
@@ -240,18 +198,13 @@ struct ServeWs {
 /// The paged-cache state of a [`DeviceModel`].
 pub(crate) struct PagedState {
     layers: Vec<LayerPools>,
-    /// The one shared allocation policy over all pages (page ids are
-    /// global across layers/kinds): upstream `7008148`'s freelist
-    /// (default; behavior-identical with the historical `Vec` stack) or
-    /// buddy (`DEEPINFER_KV_BLOCK_ALLOCATOR`).
+    /// The one shared allocation policy over all pages (page ids are global across layers/kinds): upstream `7008148`'s freelist (default; behavior-identical with the historical `Vec` stack) or buddy (`DEEPINFER_KV_BLOCK_ALLOCATOR`).
     alloc: crate::block_alloc::BlockAllocator,
-    /// Per-page lease counts: a page is free iff its count is 0.
-    /// Lease holders: attached sequences and radix-tree nodes.
+    /// Per-page lease counts: a page is free iff its count is 0. Lease holders: attached sequences and radix-tree nodes.
     refs: Vec<u32>,
     /// The prefix cache (block-granular radix tree over the pools).
     prefix: GpuPrefixTree,
-    /// Device bytes one page id holds (all layers, all five pools) —
-    /// the ring-snapshot cost converter for the tree budget.
+    /// Device bytes one page id holds (all layers, all five pools) — the ring-snapshot cost converter for the tree budget.
     page_units_bytes: usize,
     seqs: BTreeMap<u32, ServeSeq>,
     max_seqs: usize,
@@ -292,27 +245,14 @@ impl DeviceModel {
     // Configuration and sequence lifecycle
     // ------------------------------------------------------------------
 
-    /// Configure the paged serving caches: `max_seqs` concurrent
-    /// sequences, each up to `max_len` tokens, sharing per-layer pools of
-    /// `pages_per_layer` 64-token pages (per cache kind).
+    /// Configure the paged serving caches: `max_seqs` concurrent sequences, each up to `max_len` tokens, sharing per-layer pools of `pages_per_layer` 64-token pages (per cache kind).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on degenerate geometry or when sequences
-    /// are still attached; [`Error::CapacityExceeded`] when an allocation
-    /// fails.
-    pub fn serve_configure(
-        &mut self,
-        max_seqs: usize,
-        max_len: usize,
-        pages_per_layer: usize,
-    ) -> Result<()> {
+    /// [`Error::InvalidArgument`] on degenerate geometry or when sequences are still attached; [`Error::CapacityExceeded`] when an allocation fails.
+    pub fn serve_configure(&mut self, max_seqs: usize, max_len: usize, pages_per_layer: usize) -> Result<()> {
         ensure!(max_seqs >= 1, InvalidArgument, "max_seqs must be >= 1");
         ensure!(max_len >= 1, InvalidArgument, "max_len must be >= 1");
-        ensure!(
-            pages_per_layer >= 1,
-            InvalidArgument,
-            "pages_per_layer must be >= 1"
-        );
+        ensure!(pages_per_layer >= 1, InvalidArgument, "pages_per_layer must be >= 1");
         ensure!(
             self.paged.seqs.is_empty(),
             InvalidArgument,
@@ -370,8 +310,7 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Allocate the serve scratch (`rows` = decode batch bound; the score
-    /// matrices cover the prefill chunk).
+    /// Allocate the serve scratch (`rows` = decode batch bound; the score matrices cover the prefill chunk).
     fn build_serve_ws(&self, rows: usize) -> Result<ServeWs> {
         let cfg = &self.cfg;
         let dev = &self.dev;
@@ -395,26 +334,18 @@ impl DeviceModel {
         // can serve (score_rows tokens).
         let mpf_bound = moe_prefill_bound(score_rows, ki, e, MOE_ALIGN);
         let f = |n: usize| -> Result<Buffer> {
-            dev.alloc(n.max(1) * 4)
-                .map_err(|er| Error::CapacityExceeded(format!("serve workspace: {er}")))
+            dev.alloc(n.max(1) * 4).map_err(|er| Error::CapacityExceeded(format!("serve workspace: {er}")))
         };
         let b = |n: usize| -> Result<Buffer> {
-            dev.alloc(n.max(1))
-                .map_err(|er| Error::CapacityExceeded(format!("serve workspace: {er}")))
+            dev.alloc(n.max(1)).map_err(|er| Error::CapacityExceeded(format!("serve workspace: {er}")))
         };
         let splits = topk.div_ceil(deepinfer_kernels::DECODE_CHUNK).max(1);
         // P1-7: resolve the megakernel weight dtype once (per-layer
         // tables follow). -1 disables the fused path.
         let mega_wdtype = {
-            let dt = self
-                .self_layers
-                .first()
-                .map(|(w, _)| deepinfer_kernels::mega_wdtype(w.fused_qkv.dtype))
-                .unwrap_or(-1);
-            let uniform = self
-                .self_layers
-                .iter()
-                .all(|(w, _)| w.fused_qkv.dtype == w.q_b.dtype);
+            let dt =
+                self.self_layers.first().map(|(w, _)| deepinfer_kernels::mega_wdtype(w.fused_qkv.dtype)).unwrap_or(-1);
+            let uniform = self.self_layers.iter().all(|(w, _)| w.fused_qkv.dtype == w.q_b.dtype);
             let geo_ok = (hd - cfg.rope_dim) % 2 == 0 && hd % 32 == 0 && cfg.rope_dim >= 2;
             if dt >= 0 && uniform && geo_ok {
                 let elt: usize = match dt {
@@ -436,8 +367,7 @@ impl DeviceModel {
         };
         let l_cnt = cfg.n_self_layers;
         let p64 = |vals: &[u64]| -> Result<Buffer> {
-            dev.alloc_from(vals)
-                .map_err(|er| Error::CapacityExceeded(format!("mega tables: {er}")))
+            dev.alloc_from(vals).map_err(|er| Error::CapacityExceeded(format!("mega tables: {er}")))
         };
         let mut t_norm = Vec::with_capacity(l_cnt);
         let mut t_qkv = Vec::with_capacity(l_cnt);
@@ -458,14 +388,7 @@ impl DeviceModel {
             );
             t_qkv_sf.push(w.fused_qkv.sf.as_ref().map(|b| b.ptr()).unwrap_or(0));
             t_kvn.push(w.kv_norm.ptr());
-            t_qb.push(
-                w.q_b
-                    .raw
-                    .as_ref()
-                    .map(|b| b.ptr())
-                    .or_else(|| w.q_b.q.as_ref().map(|b| b.ptr()))
-                    .unwrap_or(0),
-            );
+            t_qb.push(w.q_b.raw.as_ref().map(|b| b.ptr()).or_else(|| w.q_b.q.as_ref().map(|b| b.ptr())).unwrap_or(0));
             t_qb_sf.push(w.q_b.sf.as_ref().map(|b| b.ptr()).unwrap_or(0));
         }
         for pools in &self.paged.layers {
@@ -517,29 +440,13 @@ impl DeviceModel {
             moe_drops: b(4)?,
             moe_perm: f(e * cap * hidden)?,
             moe_map: b(score_rows * ki * 4)?,
-            moe_aq: if fp8 {
-                Some(b(e * cap * hidden)?)
-            } else {
-                None
-            },
-            moe_asf: if fp8 {
-                Some(b(e * cap * (hidden / 128))?)
-            } else {
-                None
-            },
+            moe_aq: if fp8 { Some(b(e * cap * hidden)?) } else { None },
+            moe_asf: if fp8 { Some(b(e * cap * (hidden / 128))?) } else { None },
             moe_act: f(e * cap * 2 * inter)?,
             moe_silu: f(e * cap * inter)?,
             moe_aq2: if fp8 { Some(b(e * cap * inter)?) } else { None },
-            moe_asf2: if fp8 {
-                Some(b(e * cap * (inter / 128).max(1))?)
-            } else {
-                None
-            },
-            moe_a16: if fp8 {
-                None
-            } else {
-                Some(f(e * cap * 2 * inter)?)
-            },
+            moe_asf2: if fp8 { Some(b(e * cap * (inter / 128).max(1))?) } else { None },
+            moe_a16: if fp8 { None } else { Some(f(e * cap * 2 * inter)?) },
             moe_down: f(e * cap * hidden)?,
             moe_y: f(score_rows * hidden)?,
             topk_w: f(score_rows * ki)?,
@@ -553,33 +460,13 @@ impl DeviceModel {
             // Graph-safe prefill-MoE staging at the worst-case bound of
             // the largest forward the workspace serves (score_rows).
             mpf_perm: f(mpf_bound * hidden)?,
-            mpf_aq: if fp8 {
-                Some(b(mpf_bound * hidden)?)
-            } else {
-                None
-            },
-            mpf_asf: if fp8 {
-                Some(b(mpf_bound * (hidden / 128).max(1))?)
-            } else {
-                None
-            },
-            mpf_a16: if fp8 {
-                None
-            } else {
-                Some(f(mpf_bound * hidden)?)
-            },
+            mpf_aq: if fp8 { Some(b(mpf_bound * hidden)?) } else { None },
+            mpf_asf: if fp8 { Some(b(mpf_bound * (hidden / 128).max(1))?) } else { None },
+            mpf_a16: if fp8 { None } else { Some(f(mpf_bound * hidden)?) },
             mpf_act: f(mpf_bound * 2 * inter)?,
             mpf_silu: f(mpf_bound * inter)?,
-            mpf_aq2: if fp8 {
-                Some(b(mpf_bound * inter)?)
-            } else {
-                None
-            },
-            mpf_asf2: if fp8 {
-                Some(b(mpf_bound * (inter / 128).max(1))?)
-            } else {
-                None
-            },
+            mpf_aq2: if fp8 { Some(b(mpf_bound * inter)?) } else { None },
+            mpf_asf2: if fp8 { Some(b(mpf_bound * (inter / 128).max(1))?) } else { None },
             mpf_down: f(mpf_bound * hidden)?,
             mega_wdtype,
             mega_norm: p64(&t_norm)?,
@@ -595,15 +482,9 @@ impl DeviceModel {
     /// Attach a sequence to the paged engine (idempotent).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] before [`DeviceModel::serve_configure`];
-    /// [`Error::CapacityExceeded`] when the batch is full or an allocation
-    /// fails.
+    /// [`Error::InvalidArgument`] before [`DeviceModel::serve_configure`]; [`Error::CapacityExceeded`] when the batch is full or an allocation fails.
     pub fn serve_attach(&mut self, seq: u32) -> Result<()> {
-        ensure!(
-            !self.paged.layers.is_empty(),
-            InvalidArgument,
-            "call serve_configure first"
-        );
+        ensure!(!self.paged.layers.is_empty(), InvalidArgument, "call serve_configure first");
         if self.paged.seqs.contains_key(&seq) {
             return Ok(());
         }
@@ -618,9 +499,8 @@ impl DeviceModel {
         let max_blocks = (self.paged.max_len / qb).max(1);
         let tbl = self.dev.alloc(self.paged.max_pages_per_seq.max(1) * 4)?;
         let k_sf = self.dev.alloc(max_blocks)?;
-        let rings: Result<Vec<Buffer>> = (0..cfg.n_cross_layers)
-            .map(|_| self.dev.alloc(cfg.swa_window.max(1) * cfg.hidden_size * 4))
-            .collect();
+        let rings: Result<Vec<Buffer>> =
+            (0..cfg.n_cross_layers).map(|_| self.dev.alloc(cfg.swa_window.max(1) * cfg.hidden_size * 4)).collect();
         self.paged.seqs.insert(
             seq,
             ServeSeq {
@@ -637,34 +517,17 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Detach a sequence; its page leases drop (pages shared with the
-    /// radix tree or other sequences survive until their last lease
-    /// ends; only then do they return to the free pool).
+    /// Detach a sequence; its page leases drop (pages shared with the radix tree or other sequences survive until their last lease ends; only then do they return to the free pool).
     ///
-    /// Under the buddy policy the detach takes upstream `7008148`'s
-    /// `free_blocks_nolock` shape: the table is walked from the tail
-    /// and each maximal suffix of pages whose final lease just dropped
-    /// is freed through one batch call (the buddy run fast path). The
-    /// freelist default keeps the historical per-page ascending release
-    /// so the modeled traces stay byte-identical.
+    /// Under the buddy policy the detach takes upstream `7008148`'s `free_blocks_nolock` shape: the table is walked from the tail and each maximal suffix of pages whose final lease just dropped is freed through one batch call (the buddy run fast path). The freelist default keeps the historical per-page ascending release so the modeled traces stay byte-identical.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for an unknown sequence.
     pub fn serve_detach(&mut self, seq: u32) -> Result<()> {
-        let s = self
-            .paged
-            .seqs
-            .remove(&seq)
-            .ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
-        if matches!(
-            self.paged.alloc,
-            crate::block_alloc::BlockAllocator::Buddy(_)
-        ) {
-            crate::block_alloc::free_refcounted(
-                &s.pages,
-                &mut self.paged.refs,
-                &mut self.paged.alloc,
-            );
+        let s =
+            self.paged.seqs.remove(&seq).ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
+        if matches!(self.paged.alloc, crate::block_alloc::BlockAllocator::Buddy(_)) {
+            crate::block_alloc::free_refcounted(&s.pages, &mut self.paged.refs, &mut self.paged.alloc);
         } else {
             for p in s.pages {
                 self.release_page(p);
@@ -683,20 +546,13 @@ impl DeviceModel {
         self.paged.seqs.contains_key(&seq)
     }
 
-    /// Roll back `n` cached rows of an attached sequence (page tables keep
-    /// their entries; re-appended rows overwrite their slots, exactly like
-    /// the arena rollback). Tree-leased rows stay frozen: if a later append
-    /// re-enters the shared region the affected pages are copied-on-write,
-    /// so the radix tree's snapshots never see overwritten content.
+    /// Roll back `n` cached rows of an attached sequence (page tables keep their entries; re-appended rows overwrite their slots, exactly like the arena rollback). Tree-leased rows stay frozen: if a later append re-enters the shared region the affected pages are copied-on-write, so the radix tree's snapshots never see overwritten content.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] for an unknown sequence or `n > len`.
     pub fn serve_rollback(&mut self, seq: u32, n: usize) -> Result<()> {
-        let s = self
-            .paged
-            .seqs
-            .get_mut(&seq)
-            .ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
+        let s =
+            self.paged.seqs.get_mut(&seq).ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
         ensure!(n <= s.len, InvalidArgument, "rollback beyond cached length");
         s.len -= n;
         // Blocks at or beyond the new length will be re-appended with
@@ -711,13 +567,7 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Grow `seq`'s page table to cover `total` rows and upload it.
-    /// Page grants run through the pressure valve: when the policy
-    /// holds no free page, radix-tree leaves are evicted before the
-    /// call fails. Appends prefer the sequence's current tail page
-    /// via `allocate_next` (upstream's contiguity-preserving
-    /// `allocate_next_nolock`; the freelist default ignores the tail,
-    /// matching the historical stack exactly).
+    /// Grow `seq`'s page table to cover `total` rows and upload it. Page grants run through the pressure valve: when the policy holds no free page, radix-tree leaves are evicted before the call fails. Appends prefer the sequence's current tail page via `allocate_next` (upstream's contiguity-preserving `allocate_next_nolock`; the freelist default ignores the tail, matching the historical stack exactly).
     fn serve_ensure_pages(&mut self, seq: u32, total: usize) -> Result<()> {
         let need = total.div_ceil(PAGE);
         ensure!(
@@ -727,11 +577,8 @@ impl DeviceModel {
             self.paged.max_pages_per_seq
         );
         let have = {
-            let s = self
-                .paged
-                .seqs
-                .get(&seq)
-                .ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
+            let s =
+                self.paged.seqs.get(&seq).ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
             s.pages.len()
         };
         if need > have {
@@ -768,14 +615,10 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Pop a page from the allocation policy; when it holds no free
-    /// page, evict radix-tree leaves (the prefix cache is the pressure
-    /// valve — live sequences always outrank cached prefixes) until a
-    /// page frees.
+    /// Pop a page from the allocation policy; when it holds no free page, evict radix-tree leaves (the prefix cache is the pressure valve — live sequences always outrank cached prefixes) until a page frees.
     ///
     /// # Errors
-    /// [`Error::CapacityExceeded`] when the pools are exhausted even
-    /// after evicting the whole tree.
+    /// [`Error::CapacityExceeded`] when the pools are exhausted even after evicting the whole tree.
     fn serve_alloc_page(&mut self) -> Result<u32> {
         if let Some(p) = self.paged.alloc.allocate_single() {
             return Ok(p);
@@ -801,11 +644,7 @@ impl DeviceModel {
         )))
     }
 
-    /// Grant one page, preferring `last + 1` when the policy can
-    /// (upstream `allocate_next`; the freelist default grants its stack
-    /// top regardless). When the policy holds no free page this is
-    /// exactly [`DeviceModel::serve_alloc_page`] (eviction valve
-    /// included).
+    /// Grant one page, preferring `last + 1` when the policy can (upstream `allocate_next`; the freelist default grants its stack top regardless). When the policy holds no free page this is exactly [`DeviceModel::serve_alloc_page`] (eviction valve included).
     ///
     /// # Errors
     /// [`Error::CapacityExceeded`] as [`DeviceModel::serve_alloc_page`].
@@ -816,9 +655,7 @@ impl DeviceModel {
         self.serve_alloc_page()
     }
 
-    /// Drop one lease on `p`; the page returns to the allocation
-    /// policy iff that was the last one. Returns whether the page was
-    /// freed.
+    /// Drop one lease on `p`; the page returns to the allocation policy iff that was the last one. Returns whether the page was freed.
     fn release_page(&mut self, p: u32) -> bool {
         let r = &mut self.paged.refs[p as usize];
         if *r > 0 {
@@ -836,19 +673,10 @@ impl DeviceModel {
     // GPU prefix caching (block radix tree over the shared pools)
     // ------------------------------------------------------------------
 
-    /// Upstream `to_device` (`csrc/copy_streams.cpp`): one shared
-    /// device allocation for the whole batch, small sources coalesced
-    /// into one staging DMA, large ones direct, then the compute
-    /// stream waits on one event. The dedicated copy stream (upstream
-    /// `7008148`: one per single-device worker, created lazily on
-    /// first use) is preferred; a driver that declines extra streams
-    /// falls back to the compute stream. Returns the shared parent
-    /// allocation plus the per-source views (empty sources yield no
-    /// view), which must stay owned together.
+    /// Upstream `to_device` (`csrc/copy_streams.cpp`): one shared device allocation for the whole batch, small sources coalesced into one staging DMA, large ones direct, then the compute stream waits on one event. The dedicated copy stream (upstream `7008148`: one per single-device worker, created lazily on first use) is preferred; a driver that declines extra streams falls back to the compute stream. Returns the shared parent allocation plus the per-source views (empty sources yield no view), which must stay owned together.
     ///
     /// # Errors
-    /// As [`crate::copy_stream::to_device`] (allocation, DMA or event
-    /// failure).
+    /// As [`crate::copy_stream::to_device`] (allocation, DMA or event failure).
     fn serve_copy_batch(&mut self, sources: &[Vec<u8>]) -> Result<(Buffer, Vec<Option<Buffer>>)> {
         let refs: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
         if self.copy_stream.is_none() {
@@ -860,36 +688,21 @@ impl DeviceModel {
         }
     }
 
-    /// Configure the GPU prefix cache: at most `budget_tokens` prompt
-    /// tokens of shared pages plus ring snapshots (0 disables; the
-    /// default after [`DeviceModel::serve_configure`]). The budget is
-    /// honest about device bytes: a node costs its page plus its ring
-    /// snapshot, both counted in page-units, so ring-heavy configs
-    /// cache proportionally fewer blocks. Call after every
-    /// `serve_configure` (reconfiguration resets the budget to 0).
+    /// Configure the GPU prefix cache: at most `budget_tokens` prompt tokens of shared pages plus ring snapshots (0 disables; the default after [`DeviceModel::serve_configure`]). The budget is honest about device bytes: a node costs its page plus its ring snapshot, both counted in page-units, so ring-heavy configs cache proportionally fewer blocks. Call after every `serve_configure` (reconfiguration resets the budget to 0).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] before [`DeviceModel::serve_configure`].
     pub fn serve_prefix_configure(&mut self, budget_tokens: usize) -> Result<()> {
-        ensure!(
-            !self.paged.layers.is_empty(),
-            InvalidArgument,
-            "call serve_configure first"
-        );
-        let ring_bytes =
-            self.cfg.n_cross_layers * self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
+        ensure!(!self.paged.layers.is_empty(), InvalidArgument, "call serve_configure first");
+        let ring_bytes = self.cfg.n_cross_layers * self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
         let ring_units = ring_bytes / self.paged.page_units_bytes.max(1);
-        self.paged
-            .prefix
-            .set_budget(budget_tokens.div_ceil(PAGE), ring_units);
+        self.paged.prefix.set_budget(budget_tokens.div_ceil(PAGE), ring_units);
         // P1-6: the host-memory spill tier — `DEEPINFER_PREFIX_L2_BYTES`
         // overrides; the default is 25% of the token budget's device
         // footprint (the LMCache-style CPU-memory L2).
         let default_l2 = (budget_tokens.div_ceil(PAGE)) * self.paged.page_units_bytes / 4;
-        let l2_budget = std::env::var("DEEPINFER_PREFIX_L2_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(default_l2);
+        let l2_budget =
+            std::env::var("DEEPINFER_PREFIX_L2_BYTES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_l2);
         self.paged.l2.set_budget(l2_budget);
         for p in self.paged.prefix.evict_to_budget() {
             self.release_page(p);
@@ -897,9 +710,7 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// The prefix-cache counters (hits, reused tokens, inserts,
-    /// evictions, live nodes, budget) — the GPU analogue of the CPU
-    /// server's `PrefixIndex` gauges.
+    /// The prefix-cache counters (hits, reused tokens, inserts, evictions, live nodes, budget) — the GPU analogue of the CPU server's `PrefixIndex` gauges.
     pub fn serve_prefix_stats(&self) -> PrefixCacheStats {
         let mut st = self.paged.prefix.stats();
         let (spills, pageins) = self.paged.l2.counters();
@@ -911,40 +722,21 @@ impl DeviceModel {
         st
     }
 
-    /// Drop every cached prefix (tree leases end; pages shared with
-    /// live sequences survive them). The budget and the allocation
-    /// pressure valve manage the tree automatically — this is for
-    /// benchmarks and cache-off measurements.
+    /// Drop every cached prefix (tree leases end; pages shared with live sequences survive them). The budget and the allocation pressure valve manage the tree automatically — this is for benchmarks and cache-off measurements.
     pub fn serve_prefix_reset(&mut self) {
         for p in self.paged.prefix.clear() {
             self.release_page(p);
         }
     }
 
-    /// Enables or disables **serve-graph capture** (P0-2): decode steps
-    /// at a bucketed batch width and single-slot prefill/verify chunks at
-    /// a bucketed length are captured once into a CUDA/HIP graph on
-    /// first use and replayed as a single launch afterwards — SGLang's
-    /// "breakable prefill graphs" shape, applied to the paged engine.
+    /// Enables or disables **serve-graph capture** (P0-2): decode steps at a bucketed batch width and single-slot prefill/verify chunks at a bucketed length are captured once into a CUDA/HIP graph on first use and replayed as a single launch afterwards — SGLang's "breakable prefill graphs" shape, applied to the paged engine.
     ///
-    /// Graph safety rests on the existing kernel contract: every
-    /// per-step scalar (positions, lengths, window bounds, page tables)
-    /// is read from device cells the kernels dereference at replay time,
-    /// the MoE prefill block stages into persistent bound-sized buffers
-    /// with device-resident segment offsets (no host readback), and the
-    /// token/cell uploads stay outside the captured region. Decode
-    /// batches are padded with inert cells (`active = 0`) up to the
-    /// bucket width — every pool-writing kernel guards on the active
-    /// flag, and pad slots borrow slot 0's page tables so no pointer is
-    /// ever stale.
+    /// Graph safety rests on the existing kernel contract: every per-step scalar (positions, lengths, window bounds, page tables) is read from device cells the kernels dereference at replay time, the MoE prefill block stages into persistent bound-sized buffers with device-resident segment offsets (no host readback), and the token/cell uploads stay outside the captured region. Decode batches are padded with inert cells (`active = 0`) up to the bucket width — every pool-writing kernel guards on the active flag, and pad slots borrow slot 0's page tables so no pointer is ever stale.
     ///
-    /// Non-bucketed shapes (mixed-batch prefill, tail chunks) keep the
-    /// eager path. Rollbacks stay exact: graphs read the position and
-    /// page tables from device memory every replay.
+    /// Non-bucketed shapes (mixed-batch prefill, tail chunks) keep the eager path. Rollbacks stay exact: graphs read the position and page tables from device memory every replay.
     ///
     /// # Errors
-    /// [`Error::Internal`] when enabling on a driver without graph
-    /// capture support.
+    /// [`Error::Internal`] when enabling on a driver without graph capture support.
     pub fn enable_serve_graph(&mut self, on: bool) -> Result<()> {
         if on && !deepinfer_gpu::graph_supported(&self.dev) {
             return Err(Error::internal(
@@ -958,22 +750,17 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Whether serve-graph capture is enabled (see
-    /// [`DeviceModel::enable_serve_graph`]).
+    /// Whether serve-graph capture is enabled (see [`DeviceModel::enable_serve_graph`]).
     pub fn serve_graph_enabled(&self) -> bool {
         self.paged.serve_graph_on
     }
 
-    /// Number of captured serve graphs (the `(sq, b)` bucket table size —
-    /// a capacity/telemetry gauge).
+    /// Number of captured serve graphs (the `(sq, b)` bucket table size — a capacity/telemetry gauge).
     pub fn serve_graphs_captured(&self) -> usize {
         self.paged.graphs.len()
     }
 
-    /// The paged-serve pool geometry for P/D link handshakes (P2-11):
-    /// `(layers, row_bytes per pool kind layer-major, ring_bytes,
-    /// cross_layers)` — `None` before [`Self::serve_configure`]. The
-    /// page size is [`PAGE`] (`deepinfer_kernels::SERVE_PAGE`).
+    /// The paged-serve pool geometry for P/D link handshakes (P2-11): `(layers, row_bytes per pool kind layer-major, ring_bytes, cross_layers)` — `None` before [`Self::serve_configure`]. The page size is [`PAGE`] (`deepinfer_kernels::SERVE_PAGE`).
     pub fn serve_pool_geometry(&self) -> Option<(usize, Vec<usize>, usize, usize)> {
         let lp = self.paged.layers.first()?;
         let mut row_bytes = Vec::with_capacity(self.paged.layers.len() * 5);
@@ -983,26 +770,14 @@ impl DeviceModel {
             }
         }
         let ring_bytes = self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
-        let cross = self
-            .paged
-            .seqs
-            .values()
-            .next()
-            .map_or_else(|| self.cfg.n_cross_layers, |s| s.rings.len());
+        let cross = self.paged.seqs.values().next().map_or_else(|| self.cfg.n_cross_layers, |s| s.rings.len());
         let _ = lp;
         Some((self.paged.layers.len(), row_bytes, ring_bytes, cross))
     }
 
-    /// Match and adopt a cached prefix for a **fresh** sequence: shares
-    /// the radix path's pages (bumping their leases), uploads the page
-    /// table, restores the `k_sf` scale prefix and copies the ring
-    /// snapshot — a handful of pointer writes and device-to-device
-    /// copies replacing a compute-bound prefill. Returns the restored
-    /// row count (a page-aligned 0 when the cache misses).
+    /// Match and adopt a cached prefix for a **fresh** sequence: shares the radix path's pages (bumping their leases), uploads the page table, restores the `k_sf` scale prefix and copies the ring snapshot — a handful of pointer writes and device-to-device copies replacing a compute-bound prefill. Returns the restored row count (a page-aligned 0 when the cache misses).
     ///
-    /// The restored state is bit-identical to a cold prefill of the
-    /// same tokens at the same chunk boundary: the pages hold the
-    /// donor's exact rows and the rings its exact window.
+    /// The restored state is bit-identical to a cold prefill of the same tokens at the same chunk boundary: the pages hold the donor's exact rows and the rings its exact window.
     fn serve_prefix_restore(&mut self, seq: u32, tokens: &[u32]) -> Result<usize> {
         if !self.paged.prefix.enabled() || tokens.is_empty() {
             return Ok(0);
@@ -1066,14 +841,7 @@ impl DeviceModel {
         Ok(rows)
     }
 
-    /// Insert the sequence's newly completed blocks into the radix
-    /// tree: pages leased (frozen), `k_sf` segments read back, ring
-    /// snapshots copied. Called after every committed prefill chunk and
-    /// decode step; speculative-verify chunks never insert (their rows
-    /// are reversible). Blocks another sequence already cached are
-    /// skipped (LRU-touched, no new lease). Ring allocation failures
-    /// degrade the node to a walk-through (not a match endpoint)
-    /// rather than failing the step.
+    /// Insert the sequence's newly completed blocks into the radix tree: pages leased (frozen), `k_sf` segments read back, ring snapshots copied. Called after every committed prefill chunk and decode step; speculative-verify chunks never insert (their rows are reversible). Blocks another sequence already cached are skipped (LRU-touched, no new lease). Ring allocation failures degrade the node to a walk-through (not a match endpoint) rather than failing the step.
     fn serve_prefix_insert(&mut self, seq: u32) -> Result<()> {
         if !self.paged.prefix.enabled() {
             return Ok(());
@@ -1109,11 +877,7 @@ impl DeviceModel {
             return Ok(()); // history desync: never cache wrong tokens
         }
         // Leading blocks already present (ours or another sequence's).
-        let start = self
-            .paged
-            .prefix
-            .shared_blocks(&tokens)
-            .max(inserted / PAGE);
+        let start = self.paged.prefix.shared_blocks(&tokens).max(inserted / PAGE);
         let qb = self.cfg.dsa.quant_block;
         let ring_bytes = self.cfg.swa_window.max(1) * self.cfg.hidden_size * 4;
         let mut done = start * PAGE;
@@ -1134,8 +898,7 @@ impl DeviceModel {
             let rings = if n_rings == 0 {
                 Some(Vec::new()) // zero cross layers: a valid endpoint
             } else {
-                let bufs: Result<Vec<Buffer>> =
-                    (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
+                let bufs: Result<Vec<Buffer>> = (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
                 match bufs {
                     Ok(dst) => {
                         let s = &self.paged.seqs[&seq];
@@ -1153,12 +916,7 @@ impl DeviceModel {
             };
             let p = pages[b];
             self.paged.refs[p as usize] += 1; // the tree lease
-            if self
-                .paged
-                .prefix
-                .insert_block(&tokens, b, p, seg, rings.map(RingSnap::independent))
-                .is_err()
-            {
+            if self.paged.prefix.insert_block(&tokens, b, p, seg, rings.map(RingSnap::independent)).is_err() {
                 // Never fail the serving step for a cache insert.
                 self.release_page(p);
                 break;
@@ -1175,13 +933,7 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Evict LRU leaves down to the tree budget, **spilling** each
-    /// victim to the host-memory L2 tier first (P1-6): the page content
-    /// of all five pools for every self layer, the `k_sf` segment and
-    /// the ring snapshots are read back once and stored under the
-    /// block's chained hash — a later VRAM miss pages them back in
-    /// instead of recomputing the prefill. A disabled tier drops the
-    /// pages exactly as before.
+    /// Evict LRU leaves down to the tree budget, **spilling** each victim to the host-memory L2 tier first (P1-6): the page content of all five pools for every self layer, the `k_sf` segment and the ring snapshots are read back once and stored under the block's chained hash — a later VRAM miss pages them back in instead of recomputing the prefill. A disabled tier drops the pages exactly as before.
     fn serve_prefix_evict_to_budget(&mut self) -> Result<()> {
         while self.paged.prefix.over_budget() {
             let Some(victim) = self.paged.prefix.lru_leaf_idx() else {
@@ -1198,8 +950,7 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Read one victim node's page content back and store it in the L2
-    /// tier under its chained hash.
+    /// Read one victim node's page content back and store it in the L2 tier under its chained hash.
     fn spill_l2(&mut self, victim: usize) -> Result<()> {
         let hash = self.paged.prefix.node_hash(victim);
         let page = self.paged.prefix.node_page(victim) as usize;
@@ -1230,23 +981,11 @@ impl DeviceModel {
             }
             None => None,
         };
-        self.paged.l2.store(
-            hash,
-            crate::prefix_cache::L2Blob {
-                block,
-                k_sf,
-                pools,
-                rings,
-                last_used: 0,
-            },
-        );
+        self.paged.l2.store(hash, crate::prefix_cache::L2Blob { block, k_sf, pools, rings, last_used: 0 });
         Ok(())
     }
 
-    /// Page the deepest surviving L2 chain of `tokens` (starting at
-    /// block `from`, up to `limit` blocks) back into fresh VRAM pages,
-    /// re-creating the radix nodes so the normal restore path matches
-    /// them. Returns the number of blocks restored into the tree.
+    /// Page the deepest surviving L2 chain of `tokens` (starting at block `from`, up to `limit` blocks) back into fresh VRAM pages, re-creating the radix nodes so the normal restore path matches them. Returns the number of blocks restored into the tree.
     fn serve_prefix_l2_page_in(&mut self, tokens: &[u32], from: usize, limit: usize) -> usize {
         if !self.paged.l2.enabled() || from >= limit {
             return from;
@@ -1281,10 +1020,7 @@ impl DeviceModel {
             // Restore the pool content.
             let mut ok = true;
             for (li, lp) in self.paged.layers.iter().enumerate() {
-                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat].into_iter().enumerate() {
                     let idx = li * 5 + ki;
                     let Some(bytes) = blob.pools.get(idx) else {
                         ok = false;
@@ -1319,8 +1055,7 @@ impl DeviceModel {
             let rings = match &blob.rings {
                 None => None,
                 Some(rs) => {
-                    let bufs: Result<Vec<Buffer>> =
-                        (0..rs.len()).map(|_| self.dev.alloc(ring_bytes)).collect();
+                    let bufs: Result<Vec<Buffer>> = (0..rs.len()).map(|_| self.dev.alloc(ring_bytes)).collect();
                     match bufs {
                         Ok(dst) => {
                             for (d, bytes) in dst.iter().zip(rs.iter()) {
@@ -1346,13 +1081,7 @@ impl DeviceModel {
             if self
                 .paged
                 .prefix
-                .insert_block(
-                    tokens,
-                    b,
-                    page,
-                    blob.k_sf.clone(),
-                    rings.map(RingSnap::independent),
-                )
+                .insert_block(tokens, b, page, blob.k_sf.clone(), rings.map(RingSnap::independent))
                 .is_err()
             {
                 self.release_page(page);
@@ -1364,46 +1093,21 @@ impl DeviceModel {
     }
 
     /// **P2-11 (P/D disaggregation): export** the first
-    /// `tokens.len() / PAGE` blocks of an attached sequence as
-    /// transferable [`PrefixBlock`]s — the page content of all five
-    /// pools per layer, the `k_sf` scale segment closing inside each
-    /// block, and (for the final block, the restore endpoint) the
-    /// SWA-ring snapshot bytes. Called by the prefill-role engine
-    /// after a prompt's chunks complete; the bytes cross a
-    /// `deepinfer-pd` link as `KvUnit::PagedBlock` payloads.
+    /// `tokens.len() / PAGE` blocks of an attached sequence as transferable [`PrefixBlock`]s — the page content of all five pools per layer, the `k_sf` scale segment closing inside each block, and (for the final block, the restore endpoint) the SWA-ring snapshot bytes. Called by the prefill-role engine after a prompt's chunks complete; the bytes cross a `deepinfer-pd` link as `KvUnit::PagedBlock` payloads.
     ///
-    /// Endpoint rings come from the radix node the insert path
-    /// snapshotted at the block's completion when it still exists,
-    /// else from the live sequence rings when the prompt is exactly
-    /// block-aligned (the live window is then the endpoint window);
-    /// otherwise the final block ships ring-less and the importing
-    /// side restores fewer blocks (correct, just less reuse).
+    /// Endpoint rings come from the radix node the insert path snapshotted at the block's completion when it still exists, else from the live sequence rings when the prompt is exactly block-aligned (the live window is then the endpoint window); otherwise the final block ships ring-less and the importing side restores fewer blocks (correct, just less reuse).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or
-    /// short sequence; [`deepinfer_core::Error::Io`] on readback.
-    pub fn serve_pd_export(
-        &mut self,
-        seq: u32,
-        tokens: &[u32],
-    ) -> Result<Vec<crate::prefix_cache::L2Blob>> {
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or short sequence; [`deepinfer_core::Error::Io`] on readback.
+    pub fn serve_pd_export(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<crate::prefix_cache::L2Blob>> {
         self.serve_pd_export_from(seq, tokens, 0)
     }
 
     /// **On-the-fly streaming twin of [`Self::serve_pd_export`]**
-    /// (P2-11 follow-up): exports blocks `[from_block,
-    /// tokens.len() / PAGE)` only. The prefill-role engine calls this
-    /// as each chunk finalizes new complete blocks, shipping every
-    /// range exactly once and passing the returned block count along
-    /// as the next call's `from_block` — block N's bytes cross the
-    /// link while chunk N+1 is still computing. The final block
-    /// (endpoint rings included) is whatever call's range ends at
-    /// `tokens.len() / PAGE`, so a chunk-by-chunk stream and a
-    /// transfer-at-completion export produce byte-identical units.
+    /// (P2-11 follow-up): exports blocks `[from_block, tokens.len() / PAGE)` only. The prefill-role engine calls this as each chunk finalizes new complete blocks, shipping every range exactly once and passing the returned block count along as the next call's `from_block` — block N's bytes cross the link while chunk N+1 is still computing. The final block (endpoint rings included) is whatever call's range ends at `tokens.len() / PAGE`, so a chunk-by-chunk stream and a transfer-at-completion export produce byte-identical units.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or
-    /// short sequence; [`deepinfer_core::Error::Io`] on readback.
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or short sequence; [`deepinfer_core::Error::Io`] on readback.
     pub fn serve_pd_export_from(
         &mut self,
         seq: u32,
@@ -1412,18 +1116,12 @@ impl DeviceModel {
     ) -> Result<Vec<crate::prefix_cache::L2Blob>> {
         let (len, pages, n_rings, ksf_len) = {
             let Some(s) = self.paged.seqs.get(&seq) else {
-                return Err(Error::invalid(format!(
-                    "serve_pd_export: sequence {seq} is not attached"
-                )));
+                return Err(Error::invalid(format!("serve_pd_export: sequence {seq} is not attached")));
             };
             (s.len, s.pages.clone(), s.rings.len(), s.k_sf.len())
         };
         let nb = tokens.len() / PAGE;
-        ensure!(
-            from_block <= nb,
-            InvalidArgument,
-            "serve_pd_export: from_block {from_block} beyond {nb} blocks"
-        );
+        ensure!(from_block <= nb, InvalidArgument, "serve_pd_export: from_block {from_block} beyond {nb} blocks");
         ensure!(
             nb * PAGE <= len,
             InvalidArgument,
@@ -1503,37 +1201,20 @@ impl DeviceModel {
     }
 
     /// **P2-11 (P/D disaggregation): import** a remotely prefilled
-    /// block chain into the (empty, attached) sequence `seq`: every
-    /// block gets a fresh page with its pool content uploaded, the
-    /// blocks become radix-tree nodes (so other sequences share them),
-    /// and the sequence adopts the chain exactly as
-    /// [`Self::serve_prefix_restore`] would — either fully (a
-    /// block-aligned prompt whose final block carries rings: the
-    /// caller then continues from the transferred anchor with zero
-    /// local prefill) or partially (the caller prefills the remaining
-    /// suffix locally). Returns the imported row count.
+    /// block chain into the (empty, attached) sequence `seq`: every block gets a fresh page with its pool content uploaded, the blocks become radix-tree nodes (so other sequences share them), and the sequence adopts the chain exactly as [`Self::serve_prefix_restore`] would — either fully (a block-aligned prompt whose final block carries rings: the caller then continues from the transferred anchor with zero local prefill) or partially (the caller prefills the remaining suffix locally). Returns the imported row count.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or
-    /// non-empty sequence, a block/tokens mismatch or pool-geometry
-    /// mismatch; [`deepinfer_core::Error::CapacityExceeded`] when no
-    /// page is free.
+    /// [`deepinfer_core::Error::InvalidArgument`] on an unknown or non-empty sequence, a block/tokens mismatch or pool-geometry mismatch; [`deepinfer_core::Error::CapacityExceeded`] when no page is free.
     pub fn serve_pd_import(
         &mut self,
         seq: u32,
         tokens: &[u32],
         blocks: &[crate::prefix_cache::L2Blob],
     ) -> Result<usize> {
-        ensure!(
-            !blocks.is_empty(),
-            InvalidArgument,
-            "serve_pd_import: empty block chain"
-        );
+        ensure!(!blocks.is_empty(), InvalidArgument, "serve_pd_import: empty block chain");
         {
             let Some(s) = self.paged.seqs.get(&seq) else {
-                return Err(Error::invalid(format!(
-                    "serve_pd_import: sequence {seq} is not attached"
-                )));
+                return Err(Error::invalid(format!("serve_pd_import: sequence {seq} is not attached")));
             };
             ensure!(
                 s.len == 0 && s.pages.is_empty(),
@@ -1567,10 +1248,7 @@ impl DeviceModel {
             );
             // Pool-geometry check before any allocation.
             for (li, lp) in self.paged.layers.iter().enumerate() {
-                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat].into_iter().enumerate() {
                     let want = PAGE * pool.row_bytes;
                     let got = blob.pools.get(li * 5 + ki).map(|v| v.len()).unwrap_or(0);
                     ensure!(
@@ -1583,10 +1261,7 @@ impl DeviceModel {
             let page = self.serve_alloc_page()?;
             let mut ok = true;
             for (li, lp) in self.paged.layers.iter().enumerate() {
-                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (ki, pool) in [&lp.kv, &lp.k_raw, &lp.k_norm, &lp.k_u8, &lp.feat].into_iter().enumerate() {
                     let bytes = PAGE * pool.row_bytes;
                     let view = pool.buf.slice(page as usize * bytes, bytes)?;
                     let src = &blob.pools[li * 5 + ki];
@@ -1627,10 +1302,9 @@ impl DeviceModel {
             let matched = rs.iter().all(|v| v.len() == ring_bytes);
             if matched {
                 match self.serve_copy_batch(rs) {
-                    Ok((parent, views)) => Some(RingSnap {
-                        bufs: views.into_iter().flatten().collect(),
-                        parent: Some(parent),
-                    }),
+                    Ok((parent, views)) => {
+                        Some(RingSnap { bufs: views.into_iter().flatten().collect(), parent: Some(parent) })
+                    }
                     Err(_) => {
                         for &p in &pages {
                             self.release_page(p);
@@ -1642,8 +1316,7 @@ impl DeviceModel {
                 // Snapshot geometry mismatch (legacy walk-through):
                 // buffers without uploads, exactly the previous
                 // behavior for mismatched ring sizes.
-                let bufs: Result<Vec<Buffer>> =
-                    (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
+                let bufs: Result<Vec<Buffer>> = (0..n_rings).map(|_| self.dev.alloc(ring_bytes)).collect();
                 match bufs {
                     Ok(dst) => Some(RingSnap::independent(dst)),
                     Err(_) => None, // VRAM pressure: walk-through import
@@ -1658,12 +1331,7 @@ impl DeviceModel {
         // tree takes the page leases). Failure rolls the pages back.
         for (i, b) in (start..nb).enumerate() {
             let rings = if b + 1 == nb { ring_bufs.take() } else { None };
-            if self
-                .paged
-                .prefix
-                .insert_block(tokens, b, pages[i], blocks[b].k_sf.clone(), rings)
-                .is_err()
-            {
+            if self.paged.prefix.insert_block(tokens, b, pages[i], blocks[b].k_sf.clone(), rings).is_err() {
                 for &p in &pages {
                     self.release_page(p);
                 }
@@ -1685,11 +1353,7 @@ impl DeviceModel {
                 let rows = nb * PAGE;
                 let tbl_words: Vec<i32> = all_pages.iter().map(|&p| p as i32).collect();
                 {
-                    let s = self
-                        .paged
-                        .seqs
-                        .get_mut(&seq)
-                        .ok_or_else(|| Error::invalid("sequence vanished"))?;
+                    let s = self.paged.seqs.get_mut(&seq).ok_or_else(|| Error::invalid("sequence vanished"))?;
                     s.pages = all_pages;
                     s.tokens = tokens[..rows].to_vec();
                     s.shared = rows;
@@ -1716,13 +1380,7 @@ impl DeviceModel {
         self.serve_prefix_restore(seq, tokens)
     }
 
-    /// Copy-on-write guard: appends starting at `pos0` that would
-    /// rewrite tree-frozen rows get fresh private pages (full-page
-    /// device copies; the tail rows are stale but always rewritten
-    /// before any reader can see them). The old pages stay leased by
-    /// the radix tree with their frozen content intact. Blocks whose
-    /// frozen content the re-append reproduces exactly (the scheduler
-    /// rewind case: same prompt re-prefilled) skip the copy.
+    /// Copy-on-write guard: appends starting at `pos0` that would rewrite tree-frozen rows get fresh private pages (full-page device copies; the tail rows are stale but always rewritten before any reader can see them). The old pages stay leased by the radix tree with their frozen content intact. Blocks whose frozen content the re-append reproduces exactly (the scheduler rewind case: same prompt re-prefilled) skip the copy.
     fn serve_prefix_cow(&mut self, seq: u32, pos0: usize) -> Result<()> {
         let (shared_blocks, tokens) = {
             let Some(s) = self.paged.seqs.get(&seq) else {
@@ -1736,11 +1394,7 @@ impl DeviceModel {
         }
         // Leading blocks whose cached content the current history
         // reproduces exactly: rewrites there are no-ops on the pages.
-        let matched = self
-            .paged
-            .prefix
-            .matching_blocks(&tokens)
-            .min(shared_blocks);
+        let matched = self.paged.prefix.matching_blocks(&tokens).min(shared_blocks);
         let from = fb.max(matched);
         if from >= shared_blocks {
             return Ok(()); // identical rewrite (rewind): nothing to do
@@ -1787,39 +1441,26 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// Upload the per-slot pointer tables (`tbl_ptrs`, `sf_ptrs`,
-    /// `ring_ptrs [n_cross][B]`) and the host cells, then run the fanout.
+    /// Upload the per-slot pointer tables (`tbl_ptrs`, `sf_ptrs`, `ring_ptrs [n_cross][B]`) and the host cells, then run the fanout.
     fn serve_begin_step(&self, slots: &[(u32, ServeCellIn)]) -> Result<()> {
-        let ws = self
-            .paged
-            .ws
-            .as_ref()
-            .ok_or_else(|| Error::internal("serve workspace missing"))?;
+        let ws = self.paged.ws.as_ref().ok_or_else(|| Error::internal("serve workspace missing"))?;
         let b = slots.len();
-        ensure!(
-            b <= ws_rows_bound(self),
-            InvalidArgument,
-            "batch exceeds max_seqs"
-        );
+        ensure!(b <= ws_rows_bound(self), InvalidArgument, "batch exceeds max_seqs");
         let mut in_cells = Vec::with_capacity(b * 5);
         let mut tbl = Vec::with_capacity(b);
         let mut sf = Vec::with_capacity(b);
         let mut rings = vec![0u64; self.cfg.n_cross_layers * b];
         for (i, (seq, cell)) in slots.iter().enumerate() {
             in_cells.extend_from_slice(&cell.words());
-            let s = self
-                .paged
-                .seqs
-                .get(seq)
-                .ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
+            let s =
+                self.paged.seqs.get(seq).ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))?;
             tbl.push(s.tbl.ptr());
             sf.push(s.k_sf.ptr());
             for (l, ring) in s.rings.iter().enumerate() {
                 rings[l * b + i] = ring.ptr();
             }
         }
-        self.stream
-            .write_async(&self.dev, &ws.cells_in, &in_cells)?;
+        self.stream.write_async(&self.dev, &ws.cells_in, &in_cells)?;
         self.stream.write_async(&self.dev, &ws.tbl_ptrs, &tbl)?;
         self.stream.write_async(&self.dev, &ws.sf_ptrs, &sf)?;
         self.stream.write_async(&self.dev, &ws.ring_ptrs, &rings)?;
@@ -1840,13 +1481,10 @@ impl DeviceModel {
     // Prefill (one sequence, chunked; caches written through pages)
     // ------------------------------------------------------------------
 
-    /// Prefill an attached sequence with `tokens`, returning the final
-    /// position's logits. Chunks of [`SERVE_CHUNK`] tokens; the caches grow
-    /// page by page.
+    /// Prefill an attached sequence with `tokens`, returning the final position's logits. Chunks of [`SERVE_CHUNK`] tokens; the caches grow page by page.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for unknown sequences / bad tokens;
-    /// [`Error::CapacityExceeded`] when the page budget or max_len is hit.
+    /// [`Error::InvalidArgument`] for unknown sequences / bad tokens; [`Error::CapacityExceeded`] when the page budget or max_len is hit.
     pub fn serve_prefill(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), InvalidArgument, "prefill needs tokens");
         ensure!(
@@ -1856,25 +1494,16 @@ impl DeviceModel {
             tokens.len()
         );
         for &t in tokens {
-            ensure!(
-                (t as usize) < self.cfg.vocab_size,
-                OutOfRange,
-                "token {t} outside the vocabulary"
-            );
+            ensure!((t as usize) < self.cfg.vocab_size, OutOfRange, "token {t} outside the vocabulary");
         }
         let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "serve_prefill")?;
         prof.arg("tokens", tokens.len().to_string());
         let mut logits = Vec::new();
         // Fresh sequence: adopt any cached prefix (page sharing) before
         // the first chunk; the suffix prefill starts at `skip`.
-        let skip = if take_seq_len(&self.paged, seq)? == 0 {
-            self.serve_prefix_restore(seq, tokens)?
-        } else {
-            0
-        };
+        let skip = if take_seq_len(&self.paged, seq)? == 0 { self.serve_prefix_restore(seq, tokens)? } else { 0 };
         let mut done = skip;
-        while done < tokens.len() {
-            let take = SERVE_CHUNK.min(tokens.len() - done);
+        for take in self.prefill_chunk_plan(tokens.len() - skip) {
             let chunk = &tokens[done..done + take];
             let rows = self.serve_chunk_rows(seq, chunk)?;
             self.serve_prefix_insert(seq)?;
@@ -1887,27 +1516,16 @@ impl DeviceModel {
         Ok(logits)
     }
 
-    /// [`DeviceModel::serve_prefill`] with the full speculative-decoding
-    /// anchor: the final position's logits **and** residual hidden state
-    /// (see [`crate::model::ForwardOut`]).
+    /// [`DeviceModel::serve_prefill`] with the full speculative-decoding anchor: the final position's logits **and** residual hidden state (see [`crate::model::ForwardOut`]).
     ///
     /// # Errors
     /// Same as [`DeviceModel::serve_prefill`].
-    pub fn serve_prefill_out(
-        &mut self,
-        seq: u32,
-        tokens: &[u32],
-    ) -> Result<crate::model::ForwardOut> {
+    pub fn serve_prefill_out(&mut self, seq: u32, tokens: &[u32]) -> Result<crate::model::ForwardOut> {
         let mut last = None;
         // Fresh sequence: adopt any cached prefix before chunking.
-        let skip = if take_seq_len(&self.paged, seq)? == 0 {
-            self.serve_prefix_restore(seq, tokens)?
-        } else {
-            0
-        };
+        let skip = if take_seq_len(&self.paged, seq)? == 0 { self.serve_prefix_restore(seq, tokens)? } else { 0 };
         let mut done = skip;
-        while done < tokens.len() {
-            let take = SERVE_CHUNK.min(tokens.len() - done);
+        for take in self.prefill_chunk_plan(tokens.len() - skip) {
             let chunk = &tokens[done..done + take];
             let (logits, hidden) = self.serve_chunk_rows_out(seq, chunk)?;
             self.serve_prefix_insert(seq)?;
@@ -1919,9 +1537,7 @@ impl DeviceModel {
         last.ok_or_else(|| Error::invalid("serve_prefill_out requires tokens"))
     }
 
-    /// One prefill/verify chunk (B = 1 slot, sq = chunk): runs the shared
-    /// serve forward and reads **every** position's logit row plus the
-    /// last position's residual hidden state.
+    /// One prefill/verify chunk (B = 1 slot, sq = chunk): runs the shared serve forward and reads **every** position's logit row plus the last position's residual hidden state.
     fn serve_chunk_rows_out(&mut self, seq: u32, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
         let rows = self.serve_chunk_rows(seq, tokens)?;
         let hidden = self.read_last_hidden(tokens.len())?;
@@ -1929,9 +1545,7 @@ impl DeviceModel {
         Ok((logits, hidden))
     }
 
-    /// Reads the residual hidden state of the last row from the serve
-    /// workspace (`ws.h` keeps the pre-final-norm residual; the final
-    /// norm writes into `ws.x`).
+    /// Reads the residual hidden state of the last row from the serve workspace (`ws.h` keeps the pre-final-norm residual; the final norm writes into `ws.x`).
     fn read_last_hidden(&self, sq: usize) -> Result<Vec<f32>> {
         let hidden = self.cfg.hidden_size;
         let ws = self.paged.ws.as_ref().expect("configured");
@@ -1942,55 +1556,25 @@ impl DeviceModel {
         Ok(out)
     }
 
-    /// Speculative-verification forward for the paged serve engine: the
-    /// whole draft chain `tokens` runs as **one chunked multi-row
-    /// forward** (B = 1 slot, sq = chain length) and every per-position
-    /// logit row is read back. Row `j` is the distribution over the token
-    /// after `tokens[j]` — the verification contract
-    /// `deepinfer_mtp::verify_greedy` / `verify_stochastic` expect when
-    /// prefixed with the anchor row. The sequence advances by
-    /// `tokens.len()`; rejected tails roll back with
-    /// [`DeviceModel::serve_rollback`].
+    /// Speculative-verification forward for the paged serve engine: the whole draft chain `tokens` runs as **one chunked multi-row forward** (B = 1 slot, sq = chain length) and every per-position logit row is read back. Row `j` is the distribution over the token after `tokens[j]` — the verification contract `deepinfer_mtp::verify_greedy` / `verify_stochastic` expect when prefixed with the anchor row. The sequence advances by `tokens.len()`; rejected tails roll back with [`DeviceModel::serve_rollback`].
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] for unknown sequences / bad tokens /
-    /// an empty chain; [`Error::CapacityExceeded`] over the page or
-    /// position bounds.
+    /// [`Error::InvalidArgument`] for unknown sequences / bad tokens / an empty chain; [`Error::CapacityExceeded`] over the page or position bounds.
     pub fn serve_verify(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-        ensure!(
-            !tokens.is_empty(),
-            InvalidArgument,
-            "verify needs draft tokens"
-        );
+        ensure!(!tokens.is_empty(), InvalidArgument, "verify needs draft tokens");
         for &t in tokens {
-            ensure!(
-                (t as usize) < self.cfg.vocab_size,
-                OutOfRange,
-                "token {t} outside the vocabulary"
-            );
+            ensure!((t as usize) < self.cfg.vocab_size, OutOfRange, "token {t} outside the vocabulary");
         }
         self.serve_chunk_rows(seq, tokens)
     }
 
     /// **Slim speculative verification** (G5, the P0-1 mirror for the
-    /// DSpark loop): runs the same verify forward as
-    /// [`DeviceModel::serve_verify`] but reads back only the `[chain]`
-    /// per-row argmax picks (plus statuses) — the `[chain, vocab]` logits
-    /// never leave the device. At DeepSeek vocabulary this cuts the
-    /// per-round D2H from `chain × ~517 KB` to `chain × 4 B`, removing
-    /// the largest remaining host stall of the speculative loop.
+    /// DSpark loop): runs the same verify forward as [`DeviceModel::serve_verify`] but reads back only the `[chain]` per-row argmax picks (plus statuses) — the `[chain, vocab]` logits never leave the device. At DeepSeek vocabulary this cuts the per-round D2H from `chain × ~517 KB` to `chain × 4 B`, removing the largest remaining host stall of the speculative loop.
     ///
-    /// `anchor_pick` is the cap-masked argmax of the host-side anchor
-    /// row (the distribution over `drafts[0]`); the returned
-    /// `(accepted, next_token)` is exactly
-    /// `deepinfer_mtp::verify_greedy` over `[anchor, rows..]`.
-    /// Stochastic verification, grammar masks, penalties and logprob
-    /// reporting need the raw rows — those requests take the
-    /// [`DeviceModel::serve_verify`] path (the engine routes).
+    /// `anchor_pick` is the cap-masked argmax of the host-side anchor row (the distribution over `drafts[0]`); the returned `(accepted, next_token)` is exactly `deepinfer_mtp::verify_greedy` over `[anchor, rows..]`. Stochastic verification, grammar masks, penalties and logprob reporting need the raw rows — those requests take the [`DeviceModel::serve_verify`] path (the engine routes).
     ///
     /// # Errors
-    /// Same as [`DeviceModel::serve_verify`], plus
-    /// [`Error::Numerical`] when a consulted row has no finite logit.
+    /// Same as [`DeviceModel::serve_verify`], plus [`Error::Numerical`] when a consulted row has no finite logit.
     pub fn serve_verify_greedy_slim(
         &mut self,
         seq: u32,
@@ -1999,17 +1583,9 @@ impl DeviceModel {
         cap: usize,
     ) -> Result<(usize, u32)> {
         let cfg = self.cfg.clone();
-        ensure!(
-            !drafts.is_empty(),
-            InvalidArgument,
-            "verify needs draft tokens"
-        );
+        ensure!(!drafts.is_empty(), InvalidArgument, "verify needs draft tokens");
         for &t in drafts {
-            ensure!(
-                (t as usize) < cfg.vocab_size,
-                OutOfRange,
-                "token {t} outside the vocabulary"
-            );
+            ensure!((t as usize) < cfg.vocab_size, OutOfRange, "token {t} outside the vocabulary");
         }
         let sq = self.serve_chunk_forward(seq, drafts)?;
         {
@@ -2033,17 +1609,14 @@ impl DeviceModel {
         self.dev.read(&ws.ver_stat.slice(0, sq * 4)?, &mut stats)?;
         for (j, st) in stats.iter().enumerate() {
             if *st == 1 {
-                return Err(Error::Numerical(format!(
-                    "serve_verify_greedy_slim: verify row {j} has no finite logit"
-                )));
+                return Err(Error::Numerical(format!("serve_verify_greedy_slim: verify row {j} has no finite logit")));
             }
         }
         let picks: Vec<u32> = picks.iter().map(|&p| p as u32).collect();
         deepinfer_mtp::verify_greedy_from_picks(drafts, anchor_pick, &picks)
     }
 
-    /// One prefill/verify chunk (B = 1 slot, sq = chunk): runs the shared
-    /// serve forward and reads **every** position's logit row.
+    /// One prefill/verify chunk (B = 1 slot, sq = chunk): runs the shared serve forward and reads **every** position's logit row.
     fn serve_chunk_rows(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         let cfg = self.cfg.clone();
         let sq = self.serve_chunk_forward(seq, tokens)?;
@@ -2053,20 +1626,14 @@ impl DeviceModel {
         let mut out = Vec::with_capacity(sq);
         for j in 0..sq {
             let mut logits = vec![0.0f32; cfg.vocab_size];
-            let row = ws
-                .logits
-                .slice(j * cfg.vocab_size * 4, cfg.vocab_size * 4)?;
+            let row = ws.logits.slice(j * cfg.vocab_size * 4, cfg.vocab_size * 4)?;
             self.dev.read(&row, &mut logits)?;
             out.push(logits);
         }
         Ok(out)
     }
 
-    /// The forward half of [`DeviceModel::serve_chunk_rows`] (B = 1
-    /// slot, sq = chunk) without any logits readback: page guards,
-    /// copy-on-write, the step prologue (whole-history re-quant — the
-    /// CPU prefill semantics), the token staging and the forward
-    /// itself, plus the sequence bookkeeping. Returns `sq`.
+    /// The forward half of [`DeviceModel::serve_chunk_rows`] (B = 1 slot, sq = chunk) without any logits readback: page guards, copy-on-write, the step prologue (whole-history re-quant — the CPU prefill semantics), the token staging and the forward itself, plus the sequence bookkeeping. Returns `sq`.
     fn serve_chunk_forward(&mut self, seq: u32, tokens: &[u32]) -> Result<usize> {
         let cfg = self.cfg.clone();
         let s = take_seq_len(&self.paged, seq)?;
@@ -2092,24 +1659,13 @@ impl DeviceModel {
         let sqnb = 0i32;
         self.serve_begin_step(&[(
             seq,
-            ServeCellIn {
-                active: 1,
-                pos: pos0 as i32,
-                len: pos0 as i32,
-                sq: sq as i32,
-                sqnb,
-            },
+            ServeCellIn { active: 1, pos: pos0 as i32, len: pos0 as i32, sq: sq as i32, sqnb },
         )])?;
         let b = 1usize;
         self.stage_serve_tokens(tokens)?;
         self.serve_forward_step(sq, b)?;
         self.paged.seqs.get_mut(&seq).expect("attached").len = total;
-        self.paged
-            .seqs
-            .get_mut(&seq)
-            .expect("attached")
-            .tokens
-            .extend_from_slice(tokens);
+        self.paged.seqs.get_mut(&seq).expect("attached").tokens.extend_from_slice(tokens);
         Ok(sq)
     }
 
@@ -2117,31 +1673,19 @@ impl DeviceModel {
     // Decode (the batched hot loop)
     // ------------------------------------------------------------------
 
-    /// One batched decode step: every `(sequence, token)` pair advances by
-    /// one position; returns the per-sequence logits in batch order.
+    /// One batched decode step: every `(sequence, token)` pair advances by one position; returns the per-sequence logits in batch order.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on unknown sequences / empty batch /
-    /// bad tokens; [`Error::CapacityExceeded`] when the page budget is hit.
+    /// [`Error::InvalidArgument`] on unknown sequences / empty batch / bad tokens; [`Error::CapacityExceeded`] when the page budget is hit.
     pub fn serve_decode(&mut self, batch: &[(u32, u32)]) -> Result<Vec<Vec<f32>>> {
-        Ok(self
-            .serve_decode_out(batch)?
-            .into_iter()
-            .map(|o| o.logits)
-            .collect())
+        Ok(self.serve_decode_out(batch)?.into_iter().map(|o| o.logits).collect())
     }
 
-    /// [`DeviceModel::serve_decode`] with the full speculative-decoding
-    /// anchor: per-sequence `(logits, residual hidden)` in batch order
-    /// (see [`crate::model::ForwardOut`]) — the hidden row feeds the
-    /// host-side MTP draft step between decodes.
+    /// [`DeviceModel::serve_decode`] with the full speculative-decoding anchor: per-sequence `(logits, residual hidden)` in batch order (see [`crate::model::ForwardOut`]) — the hidden row feeds the host-side MTP draft step between decodes.
     ///
     /// # Errors
     /// Same as [`DeviceModel::serve_decode`].
-    pub fn serve_decode_out(
-        &mut self,
-        batch: &[(u32, u32)],
-    ) -> Result<Vec<crate::model::ForwardOut>> {
+    pub fn serve_decode_out(&mut self, batch: &[(u32, u32)]) -> Result<Vec<crate::model::ForwardOut>> {
         ensure!(!batch.is_empty(), InvalidArgument, "decode batch is empty");
         let cfg = self.cfg.clone();
         for &(seq, t) in batch {
@@ -2150,11 +1694,7 @@ impl DeviceModel {
                 InvalidArgument,
                 "sequence {seq} is not attached to the serve engine"
             );
-            ensure!(
-                (t as usize) < cfg.vocab_size,
-                OutOfRange,
-                "token {t} outside the vocabulary"
-            );
+            ensure!((t as usize) < cfg.vocab_size, OutOfRange, "token {t} outside the vocabulary");
         }
         // Deduplicate sequences (one row per sequence per step).
         let mut slots: Vec<(u32, ServeCellIn)> = Vec::with_capacity(batch.len());
@@ -2180,11 +1720,7 @@ impl DeviceModel {
             // Copy-on-write guard (a rewound sequence re-entering its
             // tree-frozen region) before any page is granted.
             self.serve_prefix_cow(*seq, cell.len as usize)?;
-            ensure!(
-                total <= self.paged.max_len,
-                CapacityExceeded,
-                "sequence {seq} would exceed the serve cache bound"
-            );
+            ensure!(total <= self.paged.max_len, CapacityExceeded, "sequence {seq} would exceed the serve cache bound");
             ensure!(
                 total <= cfg.max_position_embeddings,
                 CapacityExceeded,
@@ -2197,25 +1733,14 @@ impl DeviceModel {
         let mut padded = slots.clone();
         let anchor_seq = padded[0].0;
         while padded.len() < b_eff {
-            padded.push((
-                anchor_seq,
-                ServeCellIn {
-                    active: 0,
-                    pos: 0,
-                    len: 0,
-                    sq: 1,
-                    sqnb: 0,
-                },
-            ));
+            padded.push((anchor_seq, ServeCellIn { active: 0, pos: 0, len: 0, sq: 1, sqnb: 0 }));
         }
         let mut prof = crate::gpu_span::gpu_span(&self.dev, &self.stream, "serve_decode_step")?;
         prof.arg("batch", b.to_string());
         prof.arg("width", b_eff.to_string());
         self.serve_begin_step(&padded)?;
-        let mut tokens: Vec<u32> = slots
-            .iter()
-            .map(|(seq, _)| batch.iter().find(|&&(s, _)| s == *seq).expect("present").1)
-            .collect();
+        let mut tokens: Vec<u32> =
+            slots.iter().map(|(seq, _)| batch.iter().find(|&&(s, _)| s == *seq).expect("present").1).collect();
         tokens.resize(b_eff, 0);
         self.stage_serve_tokens(&tokens)?;
         self.serve_forward_step(1, b_eff)?;
@@ -2226,9 +1751,7 @@ impl DeviceModel {
         let mut out = Vec::with_capacity(b);
         for i in 0..b {
             let mut logits = vec![0.0f32; cfg.vocab_size];
-            let row = ws
-                .logits
-                .slice(i * cfg.vocab_size * 4, cfg.vocab_size * 4)?;
+            let row = ws.logits.slice(i * cfg.vocab_size * 4, cfg.vocab_size * 4)?;
             self.dev.read(&row, &mut logits)?;
             let mut hidden = vec![0.0f32; cfg.hidden_size];
             let hrow = ws.h.slice(i * cfg.hidden_size * 4, cfg.hidden_size * 4)?;
@@ -2247,27 +1770,12 @@ impl DeviceModel {
         Ok(out)
     }
 
-    /// One batched decode step with **on-device sampling** (P0-1): the
-    /// forward runs exactly like [`DeviceModel::serve_decode_out`], then
-    /// the device sampler consumes `ws.logits` in place and only the
-    /// `[B]` token ids, statuses and the per-sequence anchor hidden rows
-    /// come back — at DeepSeek vocabulary the per-step D2H traffic drops
-    /// from `[B, vocab]` f32 (~516 KB/seq) to `[B, hidden + 2]` (~28
-    /// KB/seq), removing the dominant host stall of the plain decode
-    /// path.
+    /// One batched decode step with **on-device sampling** (P0-1): the forward runs exactly like [`DeviceModel::serve_decode_out`], then the device sampler consumes `ws.logits` in place and only the `[B]` token ids, statuses and the per-sequence anchor hidden rows come back — at DeepSeek vocabulary the per-step D2H traffic drops from `[B, vocab]` f32 (~516 KB/seq) to `[B, hidden + 2]` (~28 KB/seq), removing the dominant host stall of the plain decode path.
     ///
-    /// The per-row `params` carry `{temperature, top_p, min_p, u, cap,
-    /// top_k}`; the uniform `u` must be pre-drawn by the caller from the
-    /// request's Philox stream (greedy rows should pass any value — no
-    /// host RNG is consumed for them, matching the CPU sampler's
-    /// contract). Grammar-constrained requests cannot use this path
-    /// (their masks live on the host); the caller falls back to
-    /// [`DeviceModel::serve_decode_out`].
+    /// The per-row `params` carry `{temperature, top_p, min_p, u, cap, top_k}`; the uniform `u` must be pre-drawn by the caller from the request's Philox stream (greedy rows should pass any value — no host RNG is consumed for them, matching the CPU sampler's contract). Grammar-constrained requests cannot use this path (their masks live on the host); the caller falls back to [`DeviceModel::serve_decode_out`].
     ///
     /// # Errors
-    /// Same as [`DeviceModel::serve_decode_out`], plus
-    /// [`Error::Numerical`] when a row's distribution is degenerate (the
-    /// CPU sampler's "no finite logit" / "no positive mass" cases).
+    /// Same as [`DeviceModel::serve_decode_out`], plus [`Error::Numerical`] when a row's distribution is degenerate (the CPU sampler's "no finite logit" / "no positive mass" cases).
     pub fn serve_decode_sampled(
         &mut self,
         batch: &[(u32, u32)],
@@ -2277,18 +1785,10 @@ impl DeviceModel {
         self.serve_decode_sampled_finish(step)
     }
 
-    /// [`DeviceModel::serve_decode_sampled`] split in two (P0-5): stage
-    /// launches the forward, the device sampler and the event-guarded
-    /// slim readback, then returns **without waiting** — the caller may
-    /// queue more GPU work (this step's prefill chunks) before
-    /// [`DeviceModel::serve_decode_sampled_finish`] consumes the
-    /// results. Dropping the staged step is safe (the granted pages are
-    /// simply re-used by the next forward), but the sequence lengths
-    /// only advance at finish.
+    /// [`DeviceModel::serve_decode_sampled`] split in two (P0-5): stage launches the forward, the device sampler and the event-guarded slim readback, then returns **without waiting** — the caller may queue more GPU work (this step's prefill chunks) before [`DeviceModel::serve_decode_sampled_finish`] consumes the results. Dropping the staged step is safe (the granted pages are simply re-used by the next forward), but the sequence lengths only advance at finish.
     ///
     /// # Errors
-    /// Same as [`DeviceModel::serve_decode_sampled`], raised before any
-    /// GPU work for validation failures.
+    /// Same as [`DeviceModel::serve_decode_sampled`], raised before any GPU work for validation failures.
     pub fn serve_decode_sampled_stage(
         &mut self,
         batch: &[(u32, u32)],
@@ -2309,11 +1809,7 @@ impl DeviceModel {
                 InvalidArgument,
                 "sequence {seq} is not attached to the serve engine"
             );
-            ensure!(
-                (t as usize) < cfg.vocab_size,
-                OutOfRange,
-                "token {t} outside the vocabulary"
-            );
+            ensure!((t as usize) < cfg.vocab_size, OutOfRange, "token {t} outside the vocabulary");
             let p = &params[i];
             // CPU `SamplingParams::validate` invariants (the host sampler
             // rejects these before touching the stream).
@@ -2374,11 +1870,7 @@ impl DeviceModel {
         for (seq, cell) in &slots {
             let total = cell.len as usize + 1;
             self.serve_prefix_cow(*seq, cell.len as usize)?;
-            ensure!(
-                total <= self.paged.max_len,
-                CapacityExceeded,
-                "sequence {seq} would exceed the serve cache bound"
-            );
+            ensure!(total <= self.paged.max_len, CapacityExceeded, "sequence {seq} would exceed the serve cache bound");
             ensure!(
                 total <= cfg.max_position_embeddings,
                 CapacityExceeded,
@@ -2391,16 +1883,7 @@ impl DeviceModel {
         let mut padded = slots.clone();
         let anchor_seq = padded[0].0;
         while padded.len() < b_eff {
-            padded.push((
-                anchor_seq,
-                ServeCellIn {
-                    active: 0,
-                    pos: 0,
-                    len: 0,
-                    sq: 1,
-                    sqnb: 0,
-                },
-            ));
+            padded.push((anchor_seq, ServeCellIn { active: 0, pos: 0, len: 0, sq: 1, sqnb: 0 }));
         }
         self.serve_begin_step(&padded)?;
         let mut tokens: Vec<u32> = Vec::with_capacity(b_eff);
@@ -2420,8 +1903,7 @@ impl DeviceModel {
             for p in &slot_params {
                 words.extend_from_slice(&p.words());
             }
-            self.stream
-                .write_async(&self.dev, &ws.samp_params, &words)?;
+            self.stream.write_async(&self.dev, &ws.samp_params, &words)?;
             deepinfer_kernels::sampler::sample_topp(
                 &self.k,
                 &ws.logits,
@@ -2435,77 +1917,43 @@ impl DeviceModel {
             let mut toks = vec![0u32; b];
             let mut status = vec![0i32; b];
             let mut hidden = vec![0.0f32; b * cfg.hidden_size];
-            self.stream
-                .read_async(&self.dev, &ws.samp_tok.slice(0, b * 4)?, &mut toks)?;
-            self.stream
-                .read_async(&self.dev, &ws.samp_status.slice(0, b * 4)?, &mut status)?;
+            self.stream.read_async(&self.dev, &ws.samp_tok.slice(0, b * 4)?, &mut toks)?;
+            self.stream.read_async(&self.dev, &ws.samp_status.slice(0, b * 4)?, &mut status)?;
             for (i, chunk) in hidden.chunks_mut(cfg.hidden_size).enumerate() {
                 let hrow = ws.h.slice(i * cfg.hidden_size * 4, cfg.hidden_size * 4)?;
                 self.stream.read_async(&self.dev, &hrow, chunk)?;
             }
             let event = self.dev.event()?;
             event.record(&self.stream)?;
-            Ok(SampledStep {
-                toks,
-                status,
-                hidden,
-                event,
-                slots,
-                tokens,
-            })
+            Ok(SampledStep { toks, status, hidden, event, slots, tokens })
         }
     }
 
-    /// The consuming half of [`DeviceModel::serve_decode_sampled_stage`]:
-    /// wait on the readback event, validate the sampler statuses,
-    /// assemble the results and apply the sequence bookkeeping.
+    /// The consuming half of [`DeviceModel::serve_decode_sampled_stage`]: wait on the readback event, validate the sampler statuses, assemble the results and apply the sequence bookkeeping.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::Numerical`] on a degenerate row (the
-    /// CPU sampler's error cases).
+    /// [`deepinfer_core::Error::Numerical`] on a degenerate row (the CPU sampler's error cases).
     pub fn serve_decode_sampled_finish(&mut self, step: SampledStep) -> Result<Vec<SampledOut>> {
-        let SampledStep {
-            toks,
-            status,
-            hidden,
-            event,
-            slots,
-            tokens,
-        } = step;
+        let SampledStep { toks, status, hidden, event, slots, tokens } = step;
         let cfg = self.cfg.clone();
         let b = slots.len();
         event.synchronize()?;
         for &st in status.iter() {
             match st {
                 0 => {}
-                1 => {
-                    return Err(Error::Numerical(
-                        "serve_decode_sampled: no finite logit survives masking".into(),
-                    ))
-                }
+                1 => return Err(Error::Numerical("serve_decode_sampled: no finite logit survives masking".into())),
                 2 => {
                     return Err(Error::Numerical(
                         "serve_decode_sampled: filtered distribution has no positive mass".into(),
                     ))
                 }
-                3 => {
-                    return Err(Error::Numerical(
-                        "serve_decode_sampled: invalid uniform".into(),
-                    ))
-                }
-                other => {
-                    return Err(Error::internal(format!(
-                        "serve_decode_sampled: unknown sampler status {other}"
-                    )))
-                }
+                3 => return Err(Error::Numerical("serve_decode_sampled: invalid uniform".into())),
+                other => return Err(Error::internal(format!("serve_decode_sampled: unknown sampler status {other}"))),
             }
         }
         let mut out = Vec::with_capacity(b);
         for (i, chunk) in hidden.chunks(cfg.hidden_size).enumerate().take(b) {
-            out.push(SampledOut {
-                token: toks[i],
-                hidden: chunk.to_vec(),
-            });
+            out.push(SampledOut { token: toks[i], hidden: chunk.to_vec() });
         }
         for ((seq, cell), tok) in slots.iter().zip(tokens.iter()) {
             let s = self.paged.seqs.get_mut(seq).expect("attached");
@@ -2522,28 +1970,13 @@ impl DeviceModel {
     // The shared forward (sq rows per slot, B slots)
     // ------------------------------------------------------------------
 
-    /// The serve forward over the paged caches. `tokens` (already staged
-    /// or given) are embedded into `ws.h`; layers run exactly like the
-    /// single-sequence paths but with `di_serve_*` kernels and the shared
-    /// pools. `anchor` is any attached sequence (unused except for the
-    /// cross-layer pools which read the LAST self layer of each slot's own
-    /// caches — the page tables carry the indirection).
-    /// Stage this step's input tokens into the workspace (outside any
-    /// graph capture — an H2D memcpy must not be baked into a replay).
+    /// The serve forward over the paged caches. `tokens` (already staged or given) are embedded into `ws.h`; layers run exactly like the single-sequence paths but with `di_serve_*` kernels and the shared pools. `anchor` is any attached sequence (unused except for the cross-layer pools which read the LAST self layer of each slot's own caches — the page tables carry the indirection). Stage this step's input tokens into the workspace (outside any graph capture — an H2D memcpy must not be baked into a replay).
     fn stage_serve_tokens(&self, tokens: &[u32]) -> Result<()> {
-        let ws = self
-            .paged
-            .ws
-            .as_ref()
-            .ok_or_else(|| Error::internal("serve ws"))?;
+        let ws = self.paged.ws.as_ref().ok_or_else(|| Error::internal("serve ws"))?;
         self.stream.write_async(&self.dev, &ws.tokens, tokens)
     }
 
-    /// Whether `(sq, b)` has a serve-graph bucket: decode steps at a
-    /// bucketed batch width (powers of two above 8, every width up to 8,
-    /// plus `max_seqs`), and single-slot prefill/verify chunks at a
-    /// bucketed `sq` (the `SERVE_CHUNK` ladder plus the DSpark chain
-    /// lengths). Everything else runs eager.
+    /// Whether `(sq, b)` has a serve-graph bucket: decode steps at a bucketed batch width (powers of two above 8, every width up to 8, plus `max_seqs`), and single-slot prefill/verify chunks at a bucketed `sq` (the `SERVE_CHUNK` ladder plus the DSpark chain lengths). Everything else runs eager.
     fn serve_graph_bucket(sq: usize, b: usize, max_seqs: usize) -> bool {
         if sq == 1 {
             // Decode family: b is its own bucket when small, a power of
@@ -2559,20 +1992,10 @@ impl DeviceModel {
         // Prefill chunks (the SERVE_CHUNK ladder) and DSpark verify
         // chains (2..=8 tokens).
         const PREFILL_BUCKETS: [usize; 4] = [64, 128, 256, 512];
-        sq == 2
-            || sq == 3
-            || sq == 4
-            || sq == 5
-            || sq == 6
-            || sq == 7
-            || sq == 8
-            || PREFILL_BUCKETS.contains(&sq)
+        sq == 2 || sq == 3 || sq == 4 || sq == 5 || sq == 6 || sq == 7 || sq == 8 || PREFILL_BUCKETS.contains(&sq)
     }
 
-    /// The decode batch width to run at when serve graphs are on: the
-    /// smallest bucketed width `>= b` (padding cells are inert — every
-    /// pool-writing kernel guards on `active == 0`, and the pad slots
-    /// borrow slot 0's page tables so no pointer is ever stale).
+    /// The decode batch width to run at when serve graphs are on: the smallest bucketed width `>= b` (padding cells are inert — every pool-writing kernel guards on `active == 0`, and the pad slots borrow slot 0's page tables so no pointer is ever stale).
     fn serve_graph_pad_width(&self, b: usize) -> usize {
         if !self.paged.serve_graph_on || b > self.paged.max_seqs {
             return b;
@@ -2587,11 +2010,7 @@ impl DeviceModel {
         w
     }
 
-    /// Run one serve forward, replaying the captured graph for `(sq, b)`
-    /// when one exists and capturing it on first use (the capture call
-    /// itself records; the immediate launch executes it). Cell, page-table
-    /// and token staging must already be on the device — only kernel
-    /// launches live in the graph.
+    /// Run one serve forward, replaying the captured graph for `(sq, b)` when one exists and capturing it on first use (the capture call itself records; the immediate launch executes it). Cell, page-table and token staging must already be on the device — only kernel launches live in the graph.
     fn serve_forward_step(&mut self, sq: usize, b: usize) -> Result<()> {
         if self.paged.serve_graph_on
             && Self::serve_graph_bucket(sq, b, self.paged.max_seqs)
@@ -2616,11 +2035,7 @@ impl DeviceModel {
     fn run_serve_forward(&self, sq: usize, b: usize) -> Result<()> {
         let cfg = &self.cfg;
         let s = &self.stream;
-        let ws = self
-            .paged
-            .ws
-            .as_ref()
-            .ok_or_else(|| Error::internal("serve ws"))?;
+        let ws = self.paged.ws.as_ref().ok_or_else(|| Error::internal("serve ws"))?;
         let rows = sq * b;
         let hidden = cfg.hidden_size;
         let hd = cfg.head_dim;
@@ -2637,10 +2052,8 @@ impl DeviceModel {
 
         // Embedding gather + positions (tokens already staged by the
         // caller — the staging memcpy stays outside graph captures).
-        self.k
-            .gather_indexed(&self.root.embed, &ws.h, &ws.tokens, rows, hidden * 4, s)?;
-        self.k
-            .serve_pos_fill(&ws.cells, &ws.pos_kv, &ws.pos_q, b, sq, cfg.n_heads, s)?;
+        self.k.gather_indexed(&self.root.embed, &ws.h, &ws.tokens, rows, hidden * 4, s)?;
+        self.k.serve_pos_fill(&ws.cells, &ws.pos_kv, &ws.pos_q, b, sq, cfg.n_heads, s)?;
 
         let fmt = match self.fmt {
             DevCacheFormat::F32 => deepinfer_kernels::CacheFormat::F32,
@@ -2651,9 +2064,8 @@ impl DeviceModel {
         // rmsnorm -> fused_qkv GEMV -> latent-norm -> rope(kv) -> paged KV
         // encode -> q_b GEMV -> rope(q) for EVERY layer (grid.y). Opt-in
         // (DEEPINFER_MEGAKERNEL=1), BS <= 4 low-latency regime.
-        let mega = std::env::var("DEEPINFER_MEGAKERNEL").ok().as_deref() == Some("1")
-            && ws.mega_wdtype >= 0
-            && rows <= 4;
+        let mega =
+            std::env::var("DEEPINFER_MEGAKERNEL").ok().as_deref() == Some("1") && ws.mega_wdtype >= 0 && rows <= 4;
         if mega {
             self.k.mega_self_block(
                 &ws.h,
@@ -2692,8 +2104,7 @@ impl DeviceModel {
                 // The megakernel already produced ws.q and the paged KV
                 // rows for this layer; continue with the DSA indexer.
             } else {
-                self.k
-                    .rmsnorm(&ws.h, &w.attn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
+                self.k.rmsnorm(&ws.h, &w.attn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
                 self.gemm(&w.fused_qkv, &ws.x, &ws.fused, rows)?;
                 self.k.copy_cols(
                     &ws.fused,
@@ -2706,75 +2117,18 @@ impl DeviceModel {
                     cfg.q_lora_rank,
                     s,
                 )?;
-                self.k.copy_cols(
-                    &ws.fused,
-                    &ws.kv_rows,
-                    rows,
-                    cfg.q_lora_rank + hd,
-                    hd,
-                    cfg.q_lora_rank,
-                    0,
-                    hd,
-                    s,
-                )?;
-                self.k.rmsnorm_latent(
-                    &ws.kv_rows,
-                    &w.kv_norm,
-                    rows,
-                    hd,
-                    latent,
-                    crate::weights::V41_RMS_EPS,
-                    s,
-                )?;
-                self.k.rope(
-                    &self.root.rope_cs,
-                    &ws.pos_kv,
-                    &ws.kv_rows,
-                    rows,
-                    hd,
-                    latent,
-                    half,
-                    false,
-                    s,
-                )?;
+                self.k.copy_cols(&ws.fused, &ws.kv_rows, rows, cfg.q_lora_rank + hd, hd, cfg.q_lora_rank, 0, hd, s)?;
+                self.k.rmsnorm_latent(&ws.kv_rows, &w.kv_norm, rows, hd, latent, crate::weights::V41_RMS_EPS, s)?;
+                self.k.rope(&self.root.rope_cs, &ws.pos_kv, &ws.kv_rows, rows, hd, latent, half, false, s)?;
                 self.gemm(&w.q_b, &ws.qa, &ws.q, rows)?;
-                self.k.rope(
-                    &self.root.rope_cs,
-                    &ws.pos_q,
-                    &ws.q,
-                    rows * cfg.n_heads,
-                    hd,
-                    latent,
-                    half,
-                    false,
-                    s,
-                )?;
+                self.k.rope(&self.root.rope_cs, &ws.pos_q, &ws.q, rows * cfg.n_heads, hd, latent, half, false, s)?;
                 // Paged cache writes.
-                self.k.serve_kv_encode(
-                    &ws.kv_rows,
-                    &pools.kv.buf,
-                    &ws.tbl_ptrs,
-                    &ws.cells,
-                    hd,
-                    fmt,
-                    sq,
-                    b,
-                    s,
-                )?;
+                self.k.serve_kv_encode(&ws.kv_rows, &pools.kv.buf, &ws.tbl_ptrs, &ws.cells, hd, fmt, sq, b, s)?;
             } // end of the non-mega block
               // DSA indexer.
             self.gemm(&w.wq, &ws.h, &ws.q_idx, rows)?;
             self.gemm(&w.wk, &ws.h, &ws.k_new, rows)?;
-            self.k.serve_append_rows(
-                &ws.k_new,
-                &pools.k_raw.buf,
-                &ws.tbl_ptrs,
-                &ws.cells,
-                idx_dim,
-                sq,
-                b,
-                s,
-            )?;
+            self.k.serve_append_rows(&ws.k_new, &pools.k_raw.buf, &ws.tbl_ptrs, &ws.cells, idx_dim, sq, b, s)?;
             self.k.serve_append_norm_rows(
                 &ws.k_new,
                 &pools.k_norm.buf,
@@ -2800,16 +2154,7 @@ impl DeviceModel {
                 b,
                 s,
             )?;
-            self.k.serve_conv_gated_norm(
-                &pools.feat.buf,
-                &ws.tbl_ptrs,
-                &ws.cells,
-                &w.conv_gain,
-                idx_dim,
-                sq,
-                b,
-                s,
-            )?;
+            self.k.serve_conv_gated_norm(&pools.feat.buf, &ws.tbl_ptrs, &ws.cells, &w.conv_gain, idx_dim, sq, b, s)?;
             let max_blocks = (self.paged.max_len / qb).max(1);
             self.k.serve_lightning_quant(
                 &pools.k_norm.buf,
@@ -2830,8 +2175,7 @@ impl DeviceModel {
                 let src = ws.q_idx.slice(0, bytes)?;
                 self.dev.memcpy_dtod_async(&dst, &src, s)?;
             }
-            self.k
-                .indexer_rmsnorm_per_head(&ws.q_idx_n, rows, nh, ihd, s)?;
+            self.k.indexer_rmsnorm_per_head(&ws.q_idx_n, rows, nh, ihd, s)?;
             let q_nblocks = sq / qb;
             self.k.lightning_quant(
                 &ws.q_idx_n,
@@ -2876,23 +2220,10 @@ impl DeviceModel {
                 s,
             )?;
             self.k.qmean(&ws.h, &ws.mean, rows, hidden, s)?;
-            self.k.gate_logits(
-                &ws.h,
-                &ws.mean,
-                &w.gate_proj,
-                &ws.gt,
-                &ws.gc,
-                rows,
-                hidden,
-                s,
-            )?;
-            self.k.serve_gate_blend(
-                &ws.gt, &ws.gc, &ws.conv, &ws.scores, &ws.cells, max_cols, sq, b, s,
-            )?;
-            self.k
-                .serve_causal_clip(&ws.scores, &ws.cells, max_cols, window, sq, b, s)?;
-            self.k
-                .fill_zero(&ws.cands, rows * self.geo.cands_cap * 8, s)?;
+            self.k.gate_logits(&ws.h, &ws.mean, &w.gate_proj, &ws.gt, &ws.gc, rows, hidden, s)?;
+            self.k.serve_gate_blend(&ws.gt, &ws.gc, &ws.conv, &ws.scores, &ws.cells, max_cols, sq, b, s)?;
+            self.k.serve_causal_clip(&ws.scores, &ws.cells, max_cols, window, sq, b, s)?;
+            self.k.fill_zero(&ws.cands, rows * self.geo.cands_cap * 8, s)?;
             self.k.serve_block_preselect(
                 &ws.scores,
                 &ws.cands,
@@ -2905,17 +2236,7 @@ impl DeviceModel {
                 b,
                 s,
             )?;
-            self.k.serve_topk(
-                &ws.cands,
-                &ws.sel,
-                &ws.cells,
-                self.geo.num_blocks,
-                self.geo.per,
-                topk,
-                sq,
-                b,
-                s,
-            )?;
+            self.k.serve_topk(&ws.cands, &ws.sel, &ws.cells, self.geo.num_blocks, self.geo.per, topk, sq, b, s)?;
             // Attention: sparse prefill (sq > 1) or split-KV decode (sq == 1).
             let last = cfg.n_self_layers - 1;
             let kv_pool = &self.paged.layers[last].kv.buf;
@@ -2976,33 +2297,13 @@ impl DeviceModel {
                 )?;
             }
             // O-RoPE + output projections + residual.
-            self.k.rope(
-                &self.root.rope_cs,
-                &ws.pos_q,
-                &ws.attn,
-                rows * cfg.n_heads,
-                hd,
-                latent,
-                half,
-                true,
-                s,
-            )?;
+            self.k.rope(&self.root.rope_cs, &ws.pos_q, &ws.attn, rows * cfg.n_heads, hd, latent, half, true, s)?;
             // Grouped wv: per group, gather the head columns, project into
             // `wv_g`, then scatter into the group-strided `wv_out` columns
             // (the same dance as the arena prefill, batch-general).
             let r = (cfg.n_heads / cfg.o_groups) * hd;
             for g in 0..cfg.o_groups {
-                self.k.copy_cols(
-                    &ws.attn,
-                    &ws.wv_tmp,
-                    rows,
-                    cfg.n_heads * hd,
-                    r,
-                    g * r,
-                    0,
-                    r,
-                    s,
-                )?;
+                self.k.copy_cols(&ws.attn, &ws.wv_tmp, rows, cfg.n_heads * hd, r, g * r, 0, r, s)?;
                 self.gemm(&w.wv[g], &ws.wv_tmp, &ws.wv_g, rows)?;
                 self.k.copy_cols(
                     &ws.wv_g,
@@ -3018,8 +2319,7 @@ impl DeviceModel {
             }
             self.gemm(&w.wo, &ws.wv_out, &ws.proj, rows)?;
             self.k.add(&ws.proj, &ws.h, rows * hidden, s)?;
-            self.k
-                .rmsnorm(&ws.h, &w.ffn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
+            self.k.rmsnorm(&ws.h, &w.ffn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
             if sq > 1 {
                 // Prefill: the aligned-contiguous MoE path on the shared
                 // activations (chunk <= MOE_CHUNK_TOKENS by construction).
@@ -3042,8 +2342,7 @@ impl DeviceModel {
             let sm = 1.0f32 / (hidden as f32).sqrt();
             for l in 0..cfg.n_cross_layers {
                 let w = &self.cross_layers[l];
-                self.k
-                    .rmsnorm(&ws.h, &w.attn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
+                self.k.rmsnorm(&ws.h, &w.attn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
                 self.k.serve_ring_append(
                     &ws.x,
                     &ws.ring_ptrs,
@@ -3078,17 +2377,7 @@ impl DeviceModel {
                     s,
                 )?;
                 self.gemm(&w.q_proj, &ws.x, &ws.q, rows)?;
-                self.k.rope(
-                    &self.root.rope_cs,
-                    &ws.pos_q,
-                    &ws.q,
-                    rows * cfg.n_heads,
-                    hd,
-                    latent,
-                    half,
-                    false,
-                    s,
-                )?;
+                self.k.rope(&self.root.rope_cs, &ws.pos_q, &ws.q, rows * cfg.n_heads, hd, latent, half, false, s)?;
                 self.k.serve_prefill_dense(
                     &ws.q,
                     kv_pool,
@@ -3103,22 +2392,11 @@ impl DeviceModel {
                     b,
                     s,
                 )?;
-                self.k.rope(
-                    &self.root.rope_cs,
-                    &ws.pos_q,
-                    &ws.attn,
-                    rows * cfg.n_heads,
-                    hd,
-                    latent,
-                    half,
-                    true,
-                    s,
-                )?;
+                self.k.rope(&self.root.rope_cs, &ws.pos_q, &ws.attn, rows * cfg.n_heads, hd, latent, half, true, s)?;
                 self.gemm(&w.o_proj, &ws.attn, &ws.proj, rows)?;
                 self.k.add(&ws.proj, &ws.h, rows * hidden, s)?;
                 self.k.add(&ws.swa_out, &ws.h, rows * hidden, s)?;
-                self.k
-                    .rmsnorm(&ws.h, &w.ffn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
+                self.k.rmsnorm(&ws.h, &w.ffn_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
                 if sq > 1 {
                     self.serve_moe_prefill(&w.moe, rows, ws)?;
                 } else {
@@ -3129,15 +2407,7 @@ impl DeviceModel {
         }
 
         // Final norm + LM head.
-        self.k.rmsnorm(
-            &ws.h,
-            &self.root.final_norm,
-            &ws.x,
-            rows,
-            hidden,
-            cfg.rms_eps,
-            s,
-        )?;
+        self.k.rmsnorm(&ws.h, &self.root.final_norm, &ws.x, rows, hidden, cfg.rms_eps, s)?;
         self.gemm(&self.root.lm_head, &ws.x, &ws.logits, rows)?;
         Ok(())
     }
@@ -3146,19 +2416,11 @@ impl DeviceModel {
     // MoE over the serve workspace
     // ------------------------------------------------------------------
 
-    /// Aligned-contiguous MoE for prefill rows (the arena `moe_prefill`
-    /// flow — router, aligned dispatch, grouped GEMMs, combine) over the
+    /// Aligned-contiguous MoE for prefill rows (the arena `moe_prefill` flow — router, aligned dispatch, grouped GEMMs, combine) over the
     /// **persistent bound-sized staging** in the serve workspace: no
-    /// per-call allocations and no host readback, so the whole block is
-    /// CUDA/HIP-graph capturable (P0-2). The dispatch zeroes the perm
-    /// buffer up to the worst-case bound; the grouped GEMMs launch at the
-    /// same bound and exit per-segment from the device-resident offsets,
-    /// so replays never depend on the actual per-expert counts.
+    /// per-call allocations and no host readback, so the whole block is CUDA/HIP-graph capturable (P0-2). The dispatch zeroes the perm buffer up to the worst-case bound; the grouped GEMMs launch at the same bound and exit per-segment from the device-resident offsets, so replays never depend on the actual per-expert counts.
     #[allow(clippy::too_many_arguments)]
-    /// The grouped-contiguous FP8 GEMM with the **tcgen05 fast path**
-    /// (G4): the MoE prefill hot path on the 5th-gen tensor cores,
-    /// with the dense path's sticky fallback to the portable grouped
-    /// kernel on the first driver/JIT rejection.
+    /// The grouped-contiguous FP8 GEMM with the **tcgen05 fast path** (G4): the MoE prefill hot path on the 5th-gen tensor cores, with the dense path's sticky fallback to the portable grouped kernel on the first driver/JIT rejection.
     fn serve_gemm_fp8_grouped(
         &self,
         a: &Buffer,
@@ -3176,19 +2438,7 @@ impl DeviceModel {
             && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
             && m_total % 128 == 0
         {
-            match self.k.gemm_fp8_grouped_nt_sm100(
-                a,
-                a_sf,
-                b,
-                b_sf,
-                m_offsets,
-                d,
-                m_total,
-                n,
-                k,
-                g,
-                &self.stream,
-            ) {
+            match self.k.gemm_fp8_grouped_nt_sm100(a, a_sf, b, b_sf, m_offsets, d, m_total, n, k, g, &self.stream) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
@@ -3196,30 +2446,14 @@ impl DeviceModel {
                             "[deepinfer] tcgen05 grouped GEMM rejected ({e});                              falling back to the portable kernel (sticky)"
                         );
                     }
-                    self.tcgen05_off
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.tcgen05_off.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
-        self.k.gemm_fp8_grouped_nt(
-            a,
-            a_sf,
-            b,
-            b_sf,
-            m_offsets,
-            d,
-            m_total,
-            n,
-            k,
-            g,
-            &self.stream,
-        )
+        self.k.gemm_fp8_grouped_nt(a, a_sf, b, b_sf, m_offsets, d, m_total, n, k, g, &self.stream)
     }
 
-    /// The grouped-masked FP8 GEMM with the **tcgen05 fast path** (G4):
-    /// the MoE decode hot path. `cap % 128 != 0` shapes keep the
-    /// portable masked kernel (a shape property, not a failure); the
-    /// sticky flag covers driver/JIT rejections like the dense path.
+    /// The grouped-masked FP8 GEMM with the **tcgen05 fast path** (G4): the MoE decode hot path. `cap % 128 != 0` shapes keep the portable masked kernel (a shape property, not a failure); the sticky flag covers driver/JIT rejections like the dense path.
     fn serve_gemm_fp8_grouped_masked(
         &self,
         a: &Buffer,
@@ -3233,23 +2467,9 @@ impl DeviceModel {
         k: usize,
         g: usize,
     ) -> Result<()> {
-        if self.k.tcgen05_available()
-            && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed)
-            && cap % 128 == 0
+        if self.k.tcgen05_available() && !self.tcgen05_off.load(std::sync::atomic::Ordering::Relaxed) && cap % 128 == 0
         {
-            match self.k.gemm_fp8_grouped_masked_nt_sm100(
-                a,
-                a_sf,
-                b,
-                b_sf,
-                masked_m,
-                d,
-                cap,
-                n,
-                k,
-                g,
-                &self.stream,
-            ) {
+            match self.k.gemm_fp8_grouped_masked_nt_sm100(a, a_sf, b, b_sf, masked_m, d, cap, n, k, g, &self.stream) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     if std::env::var("DEEPINFER_JIT_DEBUG").ok().as_deref() == Some("1") {
@@ -3257,8 +2477,7 @@ impl DeviceModel {
                             "[deepinfer] tcgen05 masked grouped GEMM rejected ({e});                              falling back to the portable kernel (sticky)"
                         );
                     }
-                    self.tcgen05_off
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.tcgen05_off.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -3292,16 +2511,7 @@ impl DeviceModel {
         let silu = ws.mpf_silu.slice(0, bound * inter * 4)?;
         let down = ws.mpf_down.slice(0, bound * hidden * 4)?;
         self.gemm(&m.router, &ws.x, &ws.router_logits, rows)?;
-        self.k.moe_route(
-            &ws.router_logits,
-            m.router_bias.as_ref(),
-            &ws.topk_w,
-            &ws.topk_idx,
-            rows,
-            e,
-            ki,
-            s,
-        )?;
+        self.k.moe_route(&ws.router_logits, m.router_bias.as_ref(), &ws.topk_w, &ws.topk_idx, rows, e, ki, s)?;
         self.k.moe_dispatch_bound(
             &ws.x,
             &ws.topk_idx,
@@ -3322,8 +2532,7 @@ impl DeviceModel {
             GemmDType::Fp8 => {
                 let aq = ws.mpf_aq.as_ref().unwrap();
                 let asf = ws.mpf_asf.as_ref().unwrap();
-                self.k
-                    .quant_per_token_group(&perm, aq, asf, bound, hidden, 128, s)?;
+                self.k.quant_per_token_group(&perm, aq, asf, bound, hidden, 128, s)?;
                 self.serve_gemm_fp8_grouped(
                     aq,
                     asf,
@@ -3390,8 +2599,7 @@ impl DeviceModel {
             GemmDType::Fp8 => {
                 let aq = ws.mpf_aq2.as_ref().unwrap();
                 let asf = ws.mpf_asf2.as_ref().unwrap();
-                self.k
-                    .quant_per_token_group(&silu, aq, asf, bound, inter, 128, s)?;
+                self.k.quant_per_token_group(&silu, aq, asf, bound, inter, 128, s)?;
                 self.serve_gemm_fp8_grouped(
                     aq,
                     asf,
@@ -3454,16 +2662,7 @@ impl DeviceModel {
                 )?;
             }
         }
-        self.k.moe_combine(
-            &down,
-            &ws.moe_map,
-            &ws.topk_w,
-            &ws.moe_y,
-            rows,
-            hidden,
-            ki,
-            s,
-        )?;
+        self.k.moe_combine(&down, &ws.moe_map, &ws.topk_w, &ws.moe_y, rows, hidden, ki, s)?;
         // Shared experts reuse the routed staging's head rows as scratch
         // (combine has already consumed them).
         for (gu, dn) in &m.shared {
@@ -3489,16 +2688,7 @@ impl DeviceModel {
         let rows = e * cap;
         let s = &self.stream;
         self.gemm(&m.router, &ws.x, &ws.router_logits, tokens)?;
-        self.k.moe_route(
-            &ws.router_logits,
-            m.router_bias.as_ref(),
-            &ws.topk_w,
-            &ws.topk_idx,
-            tokens,
-            e,
-            ki,
-            s,
-        )?;
+        self.k.moe_route(&ws.router_logits, m.router_bias.as_ref(), &ws.topk_w, &ws.topk_idx, tokens, e, ki, s)?;
         self.k.moe_dispatch_masked(
             &ws.x,
             &ws.topk_idx,
@@ -3533,8 +2723,7 @@ impl DeviceModel {
             GemmDType::Fp8 => {
                 let aq = ws.moe_aq.as_ref().unwrap();
                 let asf = ws.moe_asf.as_ref().unwrap();
-                self.k
-                    .quant_per_token_group(&ws.moe_perm, aq, asf, rows, hidden, 128, s)?;
+                self.k.quant_per_token_group(&ws.moe_perm, aq, asf, rows, hidden, 128, s)?;
                 self.serve_gemm_fp8_grouped_masked(
                     aq,
                     asf,
@@ -3583,15 +2772,7 @@ impl DeviceModel {
                 )?;
             }
         }
-        self.k.silu_mul_masked(
-            &ws.moe_act,
-            &ws.moe_silu,
-            &ws.moe_counters,
-            cap,
-            e,
-            inter,
-            s,
-        )?;
+        self.k.silu_mul_masked(&ws.moe_act, &ws.moe_silu, &ws.moe_counters, cap, e, inter, s)?;
         match m.routed_down.dtype {
             GemmDType::Nvfp4 => {
                 self.k.gemm_grouped_masked_nt(
@@ -3612,8 +2793,7 @@ impl DeviceModel {
             GemmDType::Fp8 => {
                 let aq = ws.moe_aq2.as_ref().unwrap();
                 let asf = ws.moe_asf2.as_ref().unwrap();
-                self.k
-                    .quant_per_token_group(&ws.moe_silu, aq, asf, rows, inter, 128, s)?;
+                self.k.quant_per_token_group(&ws.moe_silu, aq, asf, rows, inter, 128, s)?;
                 self.serve_gemm_fp8_grouped_masked(
                     aq,
                     asf,
@@ -3628,10 +2808,8 @@ impl DeviceModel {
                 )?;
             }
             GemmDType::Bf16 => {
-                let a16_full = ws
-                    .moe_a16
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("BF16 staging missing for serve down"))?;
+                let a16_full =
+                    ws.moe_a16.as_ref().ok_or_else(|| Error::internal("BF16 staging missing for serve down"))?;
                 let a16 = a16_full.slice(0, rows * inter * 2)?;
                 self.k.f32_to_bf16(&ws.moe_silu, &a16, rows * inter, s)?;
                 self.k.gemm_grouped_masked_nt(
@@ -3666,16 +2844,7 @@ impl DeviceModel {
                 )?;
             }
         }
-        self.k.moe_combine(
-            &ws.moe_down,
-            &ws.moe_map,
-            &ws.topk_w,
-            &ws.moe_y,
-            tokens,
-            hidden,
-            ki,
-            s,
-        )?;
+        self.k.moe_combine(&ws.moe_down, &ws.moe_map, &ws.topk_w, &ws.moe_y, tokens, hidden, ki, s)?;
         for (gu, dn) in &m.shared {
             let su = ws.moe_act.slice(0, tokens * 2 * inter * 4)?;
             let so = ws.moe_silu.slice(0, tokens * inter * 4)?;
@@ -3695,8 +2864,50 @@ fn ws_rows_bound(m: &DeviceModel) -> usize {
 }
 
 fn take_seq_len(p: &PagedState, seq: u32) -> Result<usize> {
-    p.seqs
-        .get(&seq)
-        .map(|s| s.len)
-        .ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))
+    p.seqs.get(&seq).map(|s| s.len).ok_or_else(|| Error::invalid(format!("sequence {seq} is not attached")))
+}
+
+/// The prefill chunk ladder for a suffix of `total` tokens: the plain [`SERVE_CHUNK`] ladder, or — when serve-graph capture is on — the `deepinfer-graph` bucket plan (P0-2): whole capture buckets plus the padded tail bucket, so every chunk replays a captured CUDA/HIP graph instead of launching op by op (SGLang-style breakable prefill graphs; capture itself stays gated on `deepinfer_gpu::graph_supported`).
+fn prefill_chunk_plan(total: usize, graph_on: bool) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if !graph_on {
+        let mut v = Vec::new();
+        let mut rest = total;
+        while rest > 0 {
+            let t = SERVE_CHUNK.min(rest);
+            v.push(t);
+            rest -= t;
+        }
+        return v;
+    }
+    deepinfer_graph::plan_prefill(total).unwrap_or_default().into_iter().map(|(tokens, _bucket)| tokens).collect()
+}
+
+impl DeviceModel {
+    /// The device model's chunk plan: the bucket ladder when serve-graph capture is on (see [`prefill_chunk_plan`]).
+    fn prefill_chunk_plan(&self, total: usize) -> Vec<usize> {
+        prefill_chunk_plan(total, self.paged.serve_graph_on)
+    }
+}
+
+#[cfg(test)]
+mod graph_plan_tests {
+    use super::*;
+
+    #[test]
+    fn prefill_chunk_plan_is_the_bucket_ladder_when_graphs_on() {
+        // The plain ladder (graphs off): the SERVE_CHUNK cadence.
+        let plain = prefill_chunk_plan(3 * SERVE_CHUNK + 7, false);
+        assert_eq!(plain.len(), 4);
+        assert_eq!(plain.iter().sum::<usize>(), 3 * SERVE_CHUNK + 7);
+        // Graph mode: the deepinfer-graph bucket ladder (whole capture
+        // buckets plus the padded tail; see docs/NEXT-UPGRADES.md P0-2).
+        let plan = prefill_chunk_plan(10_000, true);
+        assert_eq!(plan, vec![8192, 1808]);
+        let small = prefill_chunk_plan(300, true);
+        assert_eq!(small, vec![300]);
+        assert!(prefill_chunk_plan(0, true).is_empty());
+    }
 }

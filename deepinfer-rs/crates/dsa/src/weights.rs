@@ -1,10 +1,6 @@
 //! Lightning-indexer weight storage and deterministic random initialization.
 //!
-//! The layouts mirror the DeepSeek-V3.2 indexer checkpoint tensors
-//! (arXiv:2509.07152, "Lightning Indexer"): a query/key projection into the
-//! index dim, per-query head weights consumed by the MQA-logits scoring
-//! kernel, a coefficient-gating projection, and one depthwise kernel per
-//! cascade entry.
+//! The layouts mirror the DeepSeek-V3.2 indexer checkpoint tensors (arXiv:2509.07152, "Lightning Indexer"): a query/key projection into the index dim, per-query head weights consumed by the MQA-logits scoring kernel, a coefficient-gating projection, and one depthwise kernel per cascade entry.
 
 use crate::config::LightningIndexerConfig;
 use deepinfer_core::norm::rms_mean_square;
@@ -17,31 +13,20 @@ pub struct LightningIndexerWeights {
     pub wq: Vec<f32>,
     /// Key projection `[num_heads*head_dim, hidden]`.
     pub wk: Vec<f32>,
-    /// Per-query head weights `[num_heads, num_heads*head_dim]`:
-    /// `w_i = weights_proj @ q_i` yields one scalar per head per query.
+    /// Per-query head weights `[num_heads, num_heads*head_dim]`: `w_i = weights_proj @ q_i` yields one scalar per head per query.
     pub weights_proj: Vec<f32>,
-    /// Coefficient-gating projection `[2, 2*hidden]`; after `sigmoid`, row 0
-    /// gates the thunder branch and row 1 the conv branch.
+    /// Coefficient-gating projection `[2, 2*hidden]`; after `sigmoid`, row 0 gates the thunder branch and row 1 the conv branch.
     pub gate_proj: Vec<f32>,
-    /// Cascade depthwise-conv kernels: one tap-weight vector per cascade
-    /// entry, `conv_weights[c].len() == config.conv_kernels[c]`.
+    /// Cascade depthwise-conv kernels: one tap-weight vector per cascade entry, `conv_weights[c].len() == config.conv_kernels[c]`.
     pub conv_weights: Vec<Vec<f32>>,
 }
 
 impl LightningIndexerWeights {
     /// Deterministic random initialization from `rng`.
     ///
-    /// Each buffer is filled with uniform values in `[-b, b]` with
-    /// `b = 1/sqrt(fan_in)` — fan-in `hidden` for `wq`/`wk`, the index dim
-    /// for `weights_proj`, `2*hidden` for `gate_proj`, and the kernel size
-    /// for each conv cascade. The generator is consumed in the fixed order
-    /// `wq`, `wk`, `weights_proj`, `gate_proj`, `conv_weights`, so identical
-    /// `(seed, stream)` pairs always produce bit-identical weights.
+    /// Each buffer is filled with uniform values in `[-b, b]` with `b = 1/sqrt(fan_in)` — fan-in `hidden` for `wq`/`wk`, the index dim for `weights_proj`, `2*hidden` for `gate_proj`, and the kernel size for each conv cascade. The generator is consumed in the fixed order `wq`, `wk`, `weights_proj`, `gate_proj`, `conv_weights`, so identical `(seed, stream)` pairs always produce bit-identical weights.
     ///
-    /// Degenerate configs (zero dims, or buffer sizes that overflow
-    /// `usize`) yield empty buffers instead of panicking;
-    /// [`crate::indexer_forward`] then rejects them with a
-    /// dimension-mismatch error.
+    /// Degenerate configs (zero dims, or buffer sizes that overflow `usize`) yield empty buffers instead of panicking; [`crate::indexer_forward`] then rejects them with a dimension-mismatch error.
     pub fn from_config(cfg: &LightningIndexerConfig, rng: &mut Philox) -> Self {
         let degenerate = || LightningIndexerWeights {
             wq: Vec::new(),
@@ -90,14 +75,9 @@ impl LightningIndexerWeights {
     }
 }
 
-/// Derives the per-dim gated-RMSNorm gain used by the conv branch from the
-/// key projection: `gain[r] = ||wk[r, :]||_2 / sqrt(hidden)` (the row RMS).
+/// Derives the per-dim gated-RMSNorm gain used by the conv branch from the key projection: `gain[r] = ||wk[r, :]||_2 / sqrt(hidden)` (the row RMS).
 ///
-/// Modeling choice (documented): upstream DSA carries a dedicated learnable
-/// per-dim `conv_norm_gain` vector for the gated RMSNorm of the cascade-conv
-/// features. The SPEC-mandated [`LightningIndexerWeights`] struct has no such
-/// field, so this port derives a deterministic per-dim gain from the key
-/// projection rows — the very features the conv branch normalizes.
+/// Modeling choice (documented): upstream DSA carries a dedicated learnable per-dim `conv_norm_gain` vector for the gated RMSNorm of the cascade-conv features. The SPEC-mandated [`LightningIndexerWeights`] struct has no such field, so this port derives a deterministic per-dim gain from the key projection rows — the very features the conv branch normalizes.
 pub fn conv_norm_gain_from_wk(wk: &[f32], index_dim: usize, hidden: usize) -> Vec<f32> {
     debug_assert_eq!(wk.len(), index_dim * hidden);
     let mut gain = vec![0.0f32; index_dim];
@@ -143,16 +123,10 @@ mod tests {
 
     #[test]
     fn from_config_degenerate_configs_do_not_panic() {
-        let bad = LightningIndexerConfig {
-            hidden_size: 0,
-            ..LightningIndexerConfig::v32_default(8)
-        };
+        let bad = LightningIndexerConfig { hidden_size: 0, ..LightningIndexerConfig::v32_default(8) };
         let w = LightningIndexerWeights::from_config(&bad, &mut Philox::new(1, 1));
         assert!(w.wq.is_empty() && w.wk.is_empty() && w.weights_proj.is_empty());
-        let huge = LightningIndexerConfig {
-            head_dim: usize::MAX,
-            ..LightningIndexerConfig::v32_default(8)
-        };
+        let huge = LightningIndexerConfig { head_dim: usize::MAX, ..LightningIndexerConfig::v32_default(8) };
         let w = LightningIndexerWeights::from_config(&huge, &mut Philox::new(1, 1));
         assert!(w.wq.is_empty());
     }
@@ -162,15 +136,7 @@ mod tests {
         // wk rows: [3, 4] -> RMS sqrt(12.5); [1, 0] -> RMS sqrt(0.5).
         let wk = [3.0f32, 4.0, 1.0, 0.0];
         let gain = conv_norm_gain_from_wk(&wk, 2, 2);
-        assert!(
-            (gain[0] - 12.5f32.sqrt()).abs() < 1e-6,
-            "gain[0] = {}",
-            gain[0]
-        );
-        assert!(
-            (gain[1] - 0.5f32.sqrt()).abs() < 1e-6,
-            "gain[1] = {}",
-            gain[1]
-        );
+        assert!((gain[0] - 12.5f32.sqrt()).abs() < 1e-6, "gain[0] = {}", gain[0]);
+        assert!((gain[1] - 0.5f32.sqrt()).abs() < 1e-6, "gain[1] = {}", gain[1]);
     }
 }

@@ -1,46 +1,27 @@
 //! The MSA2 indexer lookahead feeder (§2.1 Eq. 6, `m = 2`).
 //!
-//! To move index scoring and offloaded KV-block transfers off the
-//! decoding critical path, MSA2 computes the block selection for layer
-//! `n` at layer `n − m` (lookahead `m = 2`). The Index Branch input is
+//! To move index scoring and offloaded KV-block transfers off the decoding critical path, MSA2 computes the block selection for layer `n` at layer `n − m` (lookahead `m = 2`). The Index Branch input is
 //!
 //! ```text
 //! x^I_n = RMSNorm_n(x'_{n-m})   for n ≥ m,
 //!       = RMSNorm_n(x_n)        for n < m   (own attention input),
 //! ```
 //!
-//! where `x'_k` is the residual stream of layer `k` **after its
-//! attention block and before its MoE block** (a scheduling window of
-//! two MoE blocks and one attention block to overlap indexer
-//! computation with expert-parallel communication and asynchronous KV
-//! prefetch, §3.3.2 Figure 11), and `RMSNorm_n` is the attention-input
-//! normalization of layer `n`.
+//! where `x'_k` is the residual stream of layer `k` **after its attention block and before its MoE block** (a scheduling window of two MoE blocks and one attention block to overlap indexer computation with expert-parallel communication and asynchronous KV prefetch, §3.3.2 Figure 11), and `RMSNorm_n` is the attention-input normalization of layer `n`.
 //!
-//! Modeling note: Eq. 6 prints the `n < m` arm as `RMSNorm_n(x'_n)`,
-//! but §2.1's text resolves it — "the first `m` layers use their own
-//! attention inputs without lookahead", and §3.3.5: "the first two
-//! layers select blocks from their own inputs on the critical path" —
-//! so this port uses the layer's own attention input `x_n` (available
-//! before the layer's attention, breaking the would-be circular
-//! dependency on `x'_n`).
+//! Modeling note: Eq. 6 prints the `n < m` arm as `RMSNorm_n(x'_n)`, but §2.1's text resolves it — "the first `m` layers use their own attention inputs without lookahead", and §3.3.5: "the first two layers select blocks from their own inputs on the critical path" — so this port uses the layer's own attention input `x_n` (available before the layer's attention, breaking the would-be circular dependency on `x'_n`).
 //!
-//! [`LookaheadFeeder`] holds the last `m` observed pre-MoE residuals
-//! in **call order** (layers run ascending within a decode step, so
-//! the oldest entry at layer `n` is exactly `x'_{n-m}` — verified by
-//! the recorded layer ids) and maps them to per-layer index inputs
-//! under the target layer's `RMSNorm_n` gains.
+//! [`LookaheadFeeder`] holds the last `m` observed pre-MoE residuals in **call order** (layers run ascending within a decode step, so the oldest entry at layer `n` is exactly `x'_{n-m}` — verified by the recorded layer ids) and maps them to per-layer index inputs under the target layer's `RMSNorm_n` gains.
 
 use deepinfer_core::norm::rmsnorm;
 use deepinfer_core::{ensure, Result};
 use std::collections::VecDeque;
 
-/// The per-request lookahead ring: observes pre-MoE residuals
-/// `x'_n` and produces per-layer index inputs `x^I_n`.
+/// The per-request lookahead ring: observes pre-MoE residuals `x'_n` and produces per-layer index inputs `x^I_n`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LookaheadFeeder {
     lookahead: usize,
-    /// The last `lookahead` observed `(layer, x'_layer)` pairs, oldest
-    /// first (call order).
+    /// The last `lookahead` observed `(layer, x'_layer)` pairs, oldest first (call order).
     ring: VecDeque<(usize, Vec<f32>)>,
 }
 
@@ -50,15 +31,8 @@ impl LookaheadFeeder {
     /// # Errors
     /// [`deepinfer_core::Error::InvalidArgument`] on `lookahead == 0`.
     pub fn new(lookahead: usize) -> Result<Self> {
-        ensure!(
-            lookahead >= 1,
-            InvalidArgument,
-            "lookahead must be >= 1 (M4: 2)"
-        );
-        Ok(LookaheadFeeder {
-            lookahead,
-            ring: VecDeque::new(),
-        })
+        ensure!(lookahead >= 1, InvalidArgument, "lookahead must be >= 1 (M4: 2)");
+        Ok(LookaheadFeeder { lookahead, ring: VecDeque::new() })
     }
 
     /// The configured lookahead `m`.
@@ -66,30 +40,14 @@ impl LookaheadFeeder {
         self.lookahead
     }
 
-    /// Observes the pre-MoE residual `x'_layer` (the residual after
-    /// layer `layer`'s attention block, before its MoE block) — call
-    /// once per layer, in ascending layer order within each decode
-    /// step (see [`LookaheadFeeder::index_input`] for the
-    /// verified-by-construction ring semantics).
+    /// Observes the pre-MoE residual `x'_layer` (the residual after layer `layer`'s attention block, before its MoE block) — call once per layer, in ascending layer order within each decode step (see [`LookaheadFeeder::index_input`] for the verified-by-construction ring semantics).
     ///
-    /// The residual may be multi-row (a prefill observes `[n,
-    /// hidden]` rows; a decode step observes one row), but every
-    /// observation **currently in the ring** must share the same
-    /// length — a mid-phase width change is rejected (the ring's
-    /// entries are consumed as same-width rows). Phase boundaries
-    /// switch widths; call [`LookaheadFeeder::clear`] between them
-    /// (the serving seam clears at the prefill→decode boundary).
+    /// The residual may be multi-row (a prefill observes `[n, hidden]` rows; a decode step observes one row), but every observation **currently in the ring** must share the same length — a mid-phase width change is rejected (the ring's entries are consumed as same-width rows). Phase boundaries switch widths; call [`LookaheadFeeder::clear`] between them (the serving seam clears at the prefill→decode boundary).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::DimensionMismatch`] on an empty
-    /// residual or a width disagreement with the ring.
+    /// [`deepinfer_core::Error::DimensionMismatch`] on an empty residual or a width disagreement with the ring.
     pub fn observe(&mut self, layer: usize, x_prime: &[f32]) -> Result<()> {
-        ensure!(
-            !x_prime.is_empty(),
-            DimensionMismatch,
-            "x'_{} is empty",
-            layer
-        );
+        ensure!(!x_prime.is_empty(), DimensionMismatch, "x'_{} is empty", layer);
         if let Some((_, oldest)) = self.ring.front() {
             ensure!(
                 x_prime.len() == oldest.len(),
@@ -108,45 +66,25 @@ impl LookaheadFeeder {
         Ok(())
     }
 
-    /// Drops every ring entry — the phase-boundary reset (the
-    /// serving seam clears between prefill's `[n, hidden]`
-    /// observations and decode's `[hidden]` rows; the prefill
-    /// entries are never consumed by the decode loop, which plans
-    /// every pending layer from the current step's observations).
+    /// Drops every ring entry — the phase-boundary reset (the serving seam clears between prefill's `[n, hidden]` observations and decode's `[hidden]` rows; the prefill entries are never consumed by the decode loop, which plans every pending layer from the current step's observations).
     pub fn clear(&mut self) {
         self.ring.clear();
     }
 
-    /// Produces the index input of layer `n` under the layer's
-    /// attention-input normalization gains `norm_w`
-    /// (`RMSNorm_n`): the `n − m` pre-MoE residual for `n ≥ m` (the
-    /// ring entry with layer id `n − m`), or the layer's own
-    /// attention input `own_x_n` for `n < m`.
+    /// Produces the index input of layer `n` under the layer's attention-input normalization gains `norm_w` (`RMSNorm_n`): the `n − m` pre-MoE residual for `n ≥ m` (the ring entry with layer id `n − m`), or the layer's own attention input `own_x_n` for `n < m`.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] when the ring does
-    /// not hold `x'_{n-m}`; [`deepinfer_core::Error::DimensionMismatch`]
-    /// on an `own_x_n`/`norm_w` length disagreement.
-    pub fn index_input(
-        &self,
-        n: usize,
-        own_x_n: Option<&[f32]>,
-        norm_w: &[f32],
-    ) -> Result<Vec<f32>> {
+    /// [`deepinfer_core::Error::InvalidArgument`] when the ring does not hold `x'_{n-m}`; [`deepinfer_core::Error::DimensionMismatch`] on an `own_x_n`/`norm_w` length disagreement.
+    pub fn index_input(&self, n: usize, own_x_n: Option<&[f32]>, norm_w: &[f32]) -> Result<Vec<f32>> {
         ensure!(!norm_w.is_empty(), DimensionMismatch, "norm_w is empty");
         if n >= self.lookahead {
             let src_layer = n - self.lookahead;
-            let x = self
-                .ring
-                .iter()
-                .find(|(l, _)| *l == src_layer)
-                .map(|(_, x)| x)
-                .ok_or_else(|| {
-                    deepinfer_core::Error::InvalidArgument(format!(
-                        "x'_{src_layer} (needed by layer {n} at lookahead {}) is not in the ring; observe it first",
-                        self.lookahead
-                    ))
-                })?;
+            let x = self.ring.iter().find(|(l, _)| *l == src_layer).map(|(_, x)| x).ok_or_else(|| {
+                deepinfer_core::Error::InvalidArgument(format!(
+                    "x'_{src_layer} (needed by layer {n} at lookahead {}) is not in the ring; observe it first",
+                    self.lookahead
+                ))
+            })?;
             // Per-row RMSNorm (a prefill observes [n, hidden] rows; a
             // decode step one row of the same width).
             ensure!(
@@ -245,10 +183,7 @@ mod tests {
         let mut f = LookaheadFeeder::new(2).unwrap();
         f.observe(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
         f.observe(1, &[5.0, 6.0, 7.0, 8.0]).unwrap();
-        assert!(
-            f.observe(2, &[1.0, 2.0]).is_err(),
-            "a mid-phase width change is rejected"
-        );
+        assert!(f.observe(2, &[1.0, 2.0]).is_err(), "a mid-phase width change is rejected");
         f.clear();
         f.observe(0, &[1.0, 2.0]).unwrap();
         // Layer 2 reads the NEW x'_0: a 2-element row under the 2-wide
@@ -267,10 +202,7 @@ mod tests {
         // Width change rejected.
         assert!(f.observe(1, &[1.0]).is_err());
         // n < m without an own input is an error.
-        assert!(LookaheadFeeder::new(2)
-            .unwrap()
-            .index_input(1, None, &[1.0])
-            .is_err());
+        assert!(LookaheadFeeder::new(2).unwrap().index_input(1, None, &[1.0]).is_err());
         // Lookahead must be >= 1.
         assert!(LookaheadFeeder::new(0).is_err());
         // A layer not in the ring is rejected: observe layers 0 and

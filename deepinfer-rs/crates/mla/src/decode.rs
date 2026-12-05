@@ -1,20 +1,8 @@
-//! Sparse MLA decode with FlashMLA's exact semantics and split-K
-//! structure.
+//! Sparse MLA decode with FlashMLA's exact semantics and split-K structure.
 //!
-//! Ground truth: FlashMLA README — decode gathers the per-query selected
-//! KV rows (physical indices, `-1` invalid), scores them against the
-//! absorbed 512-dim query heads, and produces
-//! `out [b, s_q, n_heads, head_dim]` plus `lse [b, n_heads, s_q]`
-//! (natural log). Queries with no valid index yield a zero output row and
-//! `lse = +inf`.
+//! Ground truth: FlashMLA README — decode gathers the per-query selected KV rows (physical indices, `-1` invalid), scores them against the absorbed 512-dim query heads, and produces `out [b, s_q, n_heads, head_dim]` plus `lse [b, n_heads, s_q]` (natural log). Queries with no valid index yield a zero output row and `lse = +inf`.
 //!
-//! Paper-fidelity structure: the selected rows are processed in CHUNKS OF
-//! 64 (the FlashMLA page size) maintaining a running `(m, l, o)` state;
-//! each chunk computes its own partial `(m_c, l_c, o_c)` and is merged
-//! exactly like flash-decoding split-K:
-//! `m_new = max(m, m_c)`, `o = o*exp(m-m_new) + o_c*exp(m_c-m_new)`,
-//! `l = l*exp(m-m_new) + l_c*exp(m_c-m_new)`; finally `out = o / l` and
-//! `lse = m_new + ln(l)`.
+//! Paper-fidelity structure: the selected rows are processed in CHUNKS OF 64 (the FlashMLA page size) maintaining a running `(m, l, o)` state; each chunk computes its own partial `(m_c, l_c, o_c)` and is merged exactly like flash-decoding split-K: `m_new = max(m, m_c)`, `o = o*exp(m-m_new) + o_c*exp(m_c-m_new)`, `l = l*exp(m-m_new) + l_c*exp(m_c-m_new)`; finally `out = o / l` and `lse = m_new + ln(l)`.
 
 use crate::cache::MlaPagedCache;
 use deepinfer_core::math::{axpy, dot, scale};
@@ -39,13 +27,10 @@ pub(crate) const DECODE_CHUNK: usize = 64;
 ///   stable form `1 / (1 + exp(attn_sink - lse))`); the returned `lse` is
 ///   NOT modified.
 ///
-/// `n_heads` is inferred from `q.len() / (b * s_q * head_dim)` where
-/// `head_dim` is the cache's row width.
+/// `n_heads` is inferred from `q.len() / (b * s_q * head_dim)` where `head_dim` is the cache's row width.
 ///
 /// # Errors
-/// [`Error::DimensionMismatch`] on shape mismatches, [`Error::Numerical`]
-/// on non-finite inputs/scores, [`Error::InvalidArgument`] when decoding
-/// against an empty cache with a non-empty query buffer.
+/// [`Error::DimensionMismatch`] on shape mismatches, [`Error::Numerical`] on non-finite inputs/scores, [`Error::InvalidArgument`] when decoding against an empty cache with a non-empty query buffer.
 pub fn flash_mla_decode(
     q: &[f32],
     cache: &MlaPagedCache,
@@ -58,17 +43,10 @@ pub fn flash_mla_decode(
     out: &mut [f32],
     lse: &mut [f32],
 ) -> Result<()> {
-    ensure!(
-        sm_scale.is_finite(),
-        Numerical,
-        "sm_scale must be finite, got {sm_scale}"
-    );
-    let bs = b
-        .checked_mul(s_q)
-        .ok_or_else(|| Error::DimensionMismatch(format!("b*s_q overflows: {b} x {s_q}")))?;
-    let idx_len = bs
-        .checked_mul(topk)
-        .ok_or_else(|| Error::DimensionMismatch(format!("b*s_q*topk overflows: {bs} x {topk}")))?;
+    ensure!(sm_scale.is_finite(), Numerical, "sm_scale must be finite, got {sm_scale}");
+    let bs = b.checked_mul(s_q).ok_or_else(|| Error::DimensionMismatch(format!("b*s_q overflows: {b} x {s_q}")))?;
+    let idx_len =
+        bs.checked_mul(topk).ok_or_else(|| Error::DimensionMismatch(format!("b*s_q*topk overflows: {bs} x {topk}")))?;
     ensure!(
         indices.len() == idx_len,
         DimensionMismatch,
@@ -76,11 +54,7 @@ pub fn flash_mla_decode(
         indices.len()
     );
     if let Some(sk) = attn_sink {
-        ensure!(
-            sk.iter().all(|v| v.is_finite()),
-            Numerical,
-            "attn_sink contains non-finite values"
-        );
+        ensure!(sk.iter().all(|v| v.is_finite()), Numerical, "attn_sink contains non-finite values");
     }
     let d = match cache.head_dim() {
         Some(d) => d,
@@ -98,21 +72,11 @@ pub fn flash_mla_decode(
             return Ok(());
         }
     };
-    ensure!(
-        q.iter().all(|v| v.is_finite()),
-        Numerical,
-        "q contains non-finite values"
-    );
-    let bd = bs
-        .checked_mul(d)
-        .ok_or_else(|| Error::DimensionMismatch(format!("b*s_q*head_dim overflows: {bs} x {d}")))?;
+    ensure!(q.iter().all(|v| v.is_finite()), Numerical, "q contains non-finite values");
+    let bd =
+        bs.checked_mul(d).ok_or_else(|| Error::DimensionMismatch(format!("b*s_q*head_dim overflows: {bs} x {d}")))?;
     let h = if bs == 0 {
-        ensure!(
-            q.is_empty(),
-            DimensionMismatch,
-            "q must be empty when b*s_q == 0, got {} elems",
-            q.len()
-        );
+        ensure!(q.is_empty(), DimensionMismatch, "q must be empty when b*s_q == 0, got {} elems", q.len());
         0
     } else {
         ensure!(
@@ -123,30 +87,14 @@ pub fn flash_mla_decode(
         );
         q.len() / bd
     };
-    ensure!(
-        out.len() == q.len(),
-        DimensionMismatch,
-        "out has {} elems, expected {}",
-        out.len(),
-        q.len()
-    );
+    ensure!(out.len() == q.len(), DimensionMismatch, "out has {} elems, expected {}", out.len(), q.len());
     let lse_len = b
         .checked_mul(h)
         .and_then(|v| v.checked_mul(s_q))
         .ok_or_else(|| Error::DimensionMismatch("b*n_heads*s_q overflows".into()))?;
-    ensure!(
-        lse.len() == lse_len,
-        DimensionMismatch,
-        "lse has {} elems, expected b*n_heads*s_q = {lse_len}",
-        lse.len()
-    );
+    ensure!(lse.len() == lse_len, DimensionMismatch, "lse has {} elems, expected b*n_heads*s_q = {lse_len}", lse.len());
     if let Some(sk) = attn_sink {
-        ensure!(
-            sk.len() == h,
-            DimensionMismatch,
-            "attn_sink has {} elems, expected n_heads = {h}",
-            sk.len()
-        );
+        ensure!(sk.len() == h, DimensionMismatch, "attn_sink has {} elems, expected n_heads = {h}", sk.len());
     }
 
     // Per-query running state and per-chunk partials (hoisted, reset per
@@ -185,11 +133,7 @@ pub fn flash_mla_decode(
                     for hi in 0..h {
                         let q_row = &q[(qbase + hi) * d..][..d];
                         let s = dot(q_row, &row) * sm_scale;
-                        ensure!(
-                            s.is_finite(),
-                            Numerical,
-                            "non-finite attention score at (b={bi}, q={qi}, h={hi})"
-                        );
+                        ensure!(s.is_finite(), Numerical, "non-finite attention score at (b={bi}, q={qi}, h={hi})");
                         if s > mc[hi] {
                             let res = (mc[hi] - s).exp();
                             scale(&mut oc[hi * d..(hi + 1) * d], res);
@@ -255,12 +199,7 @@ mod tests {
     use deepinfer_core::prop::{assert_close_slice, prop, random_vec};
     use deepinfer_core::rng::Philox;
 
-    fn make_indices(
-        rng: &mut Philox,
-        cache: &MlaPagedCache,
-        s_kv: usize,
-        count: usize,
-    ) -> Vec<i32> {
+    fn make_indices(rng: &mut Philox, cache: &MlaPagedCache, s_kv: usize, count: usize) -> Vec<i32> {
         let mut idx = Vec::with_capacity(count);
         for _ in 0..count {
             match rng.uniform_usize(0, 10) {
@@ -292,10 +231,7 @@ mod tests {
         let sm = 1.0 / (d as f32).sqrt();
         let mut out = vec![0.0f32; q.len()];
         let mut lse = vec![0.0f32; b * h * s_q];
-        flash_mla_decode(
-            &q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse).unwrap();
         let (nout, nlse) = naive_decode(&q, &cache, &indices, b, s_q, topk, h, d, sm, None);
         assert_close_slice(&out, &nout, 1e-4, "decode out (bf16, 4 chunks)");
         assert_close_slice(&lse, &nlse, 1e-4, "decode lse (bf16, 4 chunks)");
@@ -315,10 +251,7 @@ mod tests {
             let sm = 0.25f32;
             let mut out = vec![0.0f32; q.len()];
             let mut lse = vec![0.0f32; b * h * s_q];
-            flash_mla_decode(
-                &q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse,
-            )
-            .unwrap();
+            flash_mla_decode(&q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse).unwrap();
             let (nout, nlse) = naive_decode(&q, &cache, &indices, b, s_q, topk, h, d, sm, None);
             assert_close_slice(&out, &nout, 1e-4, "chunked out (topk {topk})");
             assert_close_slice(&lse, &nlse, 1e-4, "chunked lse (topk {topk})");
@@ -328,24 +261,17 @@ mod tests {
     #[test]
     fn decode_matches_naive_quantized_formats() {
         let mut rng = Philox::new(0xF08, 3);
-        for (format, out_tol, lse_tol) in [
-            (CacheFormat::Fp8Group32, 5e-2, 5e-2),
-            (CacheFormat::Fp4Group16, 1.5, 1.5),
-        ] {
+        for (format, out_tol, lse_tol) in [(CacheFormat::Fp8Group32, 5e-2, 5e-2), (CacheFormat::Fp4Group16, 1.5, 1.5)] {
             let (b, s_q, h, d, s_kv, topk) = (1usize, 2, 2, 32, 60, 45);
             let rows: Vec<Vec<f32>> = (0..s_kv).map(|_| random_vec(&mut rng, d, 1.0)).collect();
             let cache = build_cache(format, &rows, 0, 4);
-            let indices: Vec<i32> = (0..b * s_q * topk)
-                .map(|_| cache.physical_index(0, rng.uniform_usize(0, s_kv)).unwrap())
-                .collect();
+            let indices: Vec<i32> =
+                (0..b * s_q * topk).map(|_| cache.physical_index(0, rng.uniform_usize(0, s_kv)).unwrap()).collect();
             let q = random_vec(&mut rng, b * s_q * h * d, 1.0);
             let sm = 1.0 / (d as f32).sqrt();
             let mut out = vec![0.0f32; q.len()];
             let mut lse = vec![0.0f32; b * h * s_q];
-            flash_mla_decode(
-                &q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse,
-            )
-            .unwrap();
+            flash_mla_decode(&q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse).unwrap();
             // (a) Algorithmic equality: naive over the same dequantized
             //     cache rows.
             let (nout, nlse) = naive_decode(&q, &cache, &indices, b, s_q, topk, h, d, sm, None);
@@ -353,9 +279,7 @@ mod tests {
             assert_close_slice(&lse, &nlse, 1e-4, "{format:?} lse vs dequantized naive");
             // (b) Quantization accuracy: naive over the original f32 rows.
             let (mut oref, mut lref) = (vec![0.0f32; out.len()], vec![0.0f32; lse.len()]);
-            naive_decode_rows(
-                &q, &rows, &indices, b, s_q, topk, h, d, sm, None, &mut oref, &mut lref,
-            );
+            naive_decode_rows(&q, &rows, &indices, b, s_q, topk, h, d, sm, None, &mut oref, &mut lref);
             assert_close_slice(&out, &oref, out_tol, "{format:?} out vs original rows");
             assert_close_slice(&lse, &lref, lse_tol, "{format:?} lse vs original rows");
         }
@@ -394,18 +318,12 @@ mod tests {
                         continue;
                     }
                     let q_row = &q[obase..obase + d];
-                    let scores: Vec<f32> =
-                        selected.iter().map(|r| dot(q_row, r) * sm_scale).collect();
+                    let scores: Vec<f32> = selected.iter().map(|r| dot(q_row, r) * sm_scale).collect();
                     let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
                     let sum: f32 = exps.iter().sum();
                     for j in 0..d {
-                        out[obase + j] = selected
-                            .iter()
-                            .zip(exps.iter())
-                            .map(|(r, &e)| e * r[j])
-                            .sum::<f32>()
-                            / sum;
+                        out[obase + j] = selected.iter().zip(exps.iter()).map(|(r, &e)| e * r[j]).sum::<f32>() / sum;
                     }
                     lse[li] = m + sum.ln();
                     if let Some(sk) = sink {
@@ -425,17 +343,13 @@ mod tests {
         let (b, s_q, h, s_kv, topk) = (1usize, 2, 2, 100, 70);
         let rows: Vec<Vec<f32>> = (0..s_kv).map(|_| random_vec(&mut rng, 512, 1.0)).collect();
         let cache = build_cache(CacheFormat::Bf16, &rows, 0, 8);
-        let indices: Vec<i32> = (0..b * s_q * topk)
-            .map(|_| cache.physical_index(0, rng.uniform_usize(0, s_kv)).unwrap())
-            .collect();
+        let indices: Vec<i32> =
+            (0..b * s_q * topk).map(|_| cache.physical_index(0, rng.uniform_usize(0, s_kv)).unwrap()).collect();
         let q = random_vec(&mut rng, b * s_q * h * 512, 1.0);
         let sm = 1.0 / (512.0f32).sqrt();
         let mut out = vec![0.0f32; q.len()];
         let mut lse = vec![0.0f32; b * h * s_q];
-        flash_mla_decode(
-            &q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse).unwrap();
         let (nout, nlse) = naive_decode(&q, &cache, &indices, b, s_q, topk, h, 512, sm, None);
         assert_close_slice(&out, &nout, 1e-4, "canonical 512-dim out");
         assert_close_slice(&lse, &nlse, 1e-4, "canonical 512-dim lse");
@@ -452,10 +366,7 @@ mod tests {
         let indices = vec![-1i32, 10_000, -1, -1, -1, -1, -1, -1];
         let mut out = vec![1.0f32; q.len()];
         let mut lse = vec![0.0f32; b * h * s_q];
-        flash_mla_decode(
-            &q, &cache, &indices, b, s_q, 2, 0.5, None, &mut out, &mut lse,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &indices, b, s_q, 2, 0.5, None, &mut out, &mut lse).unwrap();
         assert!(out.iter().all(|&v| v == 0.0));
         assert!(lse.iter().all(|&v| v == f32::INFINITY));
         // topk = 0 with valid cache: same edge.
@@ -475,17 +386,12 @@ mod tests {
         }
         let mut out3 = vec![0.0f32; q.len()];
         let mut lse3 = vec![0.0f32; b * h * s_q];
-        flash_mla_decode(
-            &q, &cache, &mixed, b, s_q, 3, 0.5, None, &mut out3, &mut lse3,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &mixed, b, s_q, 3, 0.5, None, &mut out3, &mut lse3).unwrap();
         for bi in 0..b {
             for hi in 0..h {
                 assert!(lse3[(bi * h + hi) * s_q] != f32::INFINITY);
                 assert!(lse3[(bi * h + hi) * s_q + 1] == f32::INFINITY);
-                assert!(out3[((bi * s_q + 1) * h + hi) * d..][..d]
-                    .iter()
-                    .all(|&v| v == 0.0));
+                assert!(out3[((bi * s_q + 1) * h + hi) * d..][..d].iter().all(|&v| v == 0.0));
             }
         }
     }
@@ -498,19 +404,7 @@ mod tests {
         let indices = vec![0i32, 1];
         let mut out = vec![0.0f32; 2];
         let mut lse = vec![0.0f32; 1];
-        flash_mla_decode(
-            &q,
-            &cache,
-            &indices,
-            1,
-            1,
-            2,
-            1.0,
-            Some(&[0.5]),
-            &mut out,
-            &mut lse,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &indices, 1, 1, 2, 1.0, Some(&[0.5]), &mut out, &mut lse).unwrap();
         // scores [1, 0]; softmax [1, e^-1]/(1+e^-1); lse = 1 + ln(1+e^-1).
         let e1 = (-1.0f32).exp();
         let sum = 1.0 + e1;
@@ -518,43 +412,19 @@ mod tests {
         let out_expect = [1.0 / sum, e1 / sum];
         // factor = exp(lse)/(exp(lse)+exp(0.5)) = 1/(1+exp(0.5-lse))
         let factor = 1.0f32 / (1.0 + (0.5f32 - lse_expect).exp());
-        assert!(
-            (lse[0] - lse_expect).abs() < 1e-6,
-            "{} vs {lse_expect}",
-            lse[0]
-        );
+        assert!((lse[0] - lse_expect).abs() < 1e-6, "{} vs {lse_expect}", lse[0]);
         for j in 0..2 {
-            assert!(
-                (out[j] - out_expect[j] * factor).abs() < 1e-6,
-                "{j}: {} vs {}",
-                out[j],
-                out_expect[j] * factor
-            );
+            assert!((out[j] - out_expect[j] * factor).abs() < 1e-6, "{j}: {} vs {}", out[j], out_expect[j] * factor);
         }
         // The sink must not change the returned lse.
         let mut out2 = vec![0.0f32; 2];
         let mut lse2 = vec![0.0f32; 1];
-        flash_mla_decode(
-            &q, &cache, &indices, 1, 1, 2, 1.0, None, &mut out2, &mut lse2,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &indices, 1, 1, 2, 1.0, None, &mut out2, &mut lse2).unwrap();
         assert_eq!(lse[0], lse2[0]);
         // ... and with no valid index the sink leaves the zero output.
         let mut out3 = vec![7.0f32; 2];
         let mut lse3 = vec![0.0f32; 1];
-        flash_mla_decode(
-            &q,
-            &cache,
-            &[-1, -1],
-            1,
-            1,
-            2,
-            1.0,
-            Some(&[0.5]),
-            &mut out3,
-            &mut lse3,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &[-1, -1], 1, 1, 2, 1.0, Some(&[0.5]), &mut out3, &mut lse3).unwrap();
         assert!(out3.iter().all(|&v| v == 0.0));
         assert!(lse3[0] == f32::INFINITY);
     }
@@ -571,19 +441,7 @@ mod tests {
             let mut out = vec![0.0f32; q.len()];
             let mut lse = vec![0.0f32; b * h * s_q];
             let sink = vec![0.1f32; h];
-            flash_mla_decode(
-                &q,
-                &cache,
-                &indices,
-                b,
-                s_q,
-                topk,
-                0.2,
-                Some(&sink),
-                &mut out,
-                &mut lse,
-            )
-            .unwrap();
+            flash_mla_decode(&q, &cache, &indices, b, s_q, topk, 0.2, Some(&sink), &mut out, &mut lse).unwrap();
             (out, lse)
         };
         let (o1, l1) = run();
@@ -603,104 +461,30 @@ mod tests {
         let mut out = vec![0.0f32; q.len()];
         let mut lse = vec![0.0f32; b * h * s_q];
         // Wrong indices length.
-        assert!(flash_mla_decode(
-            &q,
-            &cache,
-            &indices[..3],
-            b,
-            s_q,
-            topk,
-            1.0,
-            None,
-            &mut out,
-            &mut lse
-        )
-        .is_err());
+        assert!(flash_mla_decode(&q, &cache, &indices[..3], b, s_q, topk, 1.0, None, &mut out, &mut lse).is_err());
         // q not a multiple of b*s_q*head_dim.
-        assert!(flash_mla_decode(
-            &q[..q.len() - 1],
-            &cache,
-            &indices,
-            b,
-            s_q,
-            topk,
-            1.0,
-            None,
-            &mut out,
-            &mut lse
-        )
-        .is_err());
+        assert!(
+            flash_mla_decode(&q[..q.len() - 1], &cache, &indices, b, s_q, topk, 1.0, None, &mut out, &mut lse).is_err()
+        );
         // out/lse size mismatches.
         let out_short = vec![0.0f32; out.len() - 1];
         let mut out_short = out_short;
-        assert!(flash_mla_decode(
-            &q,
-            &cache,
-            &indices,
-            b,
-            s_q,
-            topk,
-            1.0,
-            None,
-            &mut out_short,
-            &mut lse
-        )
-        .is_err());
+        assert!(flash_mla_decode(&q, &cache, &indices, b, s_q, topk, 1.0, None, &mut out_short, &mut lse).is_err());
         let mut lse_short = vec![0.0f32; lse.len() - 1];
-        assert!(flash_mla_decode(
-            &q,
-            &cache,
-            &indices,
-            b,
-            s_q,
-            topk,
-            1.0,
-            None,
-            &mut out,
-            &mut lse_short
-        )
-        .is_err());
+        assert!(flash_mla_decode(&q, &cache, &indices, b, s_q, topk, 1.0, None, &mut out, &mut lse_short).is_err());
         // attn_sink length mismatch and non-finite sm_scale.
         let sink_long = vec![0.1f32; h + 1];
-        assert!(flash_mla_decode(
-            &q,
-            &cache,
-            &indices,
-            b,
-            s_q,
-            topk,
-            1.0,
-            Some(&sink_long),
-            &mut out,
-            &mut lse
-        )
-        .is_err());
-        assert!(flash_mla_decode(
-            &q,
-            &cache,
-            &indices,
-            b,
-            s_q,
-            topk,
-            f32::NAN,
-            None,
-            &mut out,
-            &mut lse
-        )
-        .is_err());
+        assert!(
+            flash_mla_decode(&q, &cache, &indices, b, s_q, topk, 1.0, Some(&sink_long), &mut out, &mut lse).is_err()
+        );
+        assert!(flash_mla_decode(&q, &cache, &indices, b, s_q, topk, f32::NAN, None, &mut out, &mut lse).is_err());
         // Non-finite q.
         let mut bad_q = q.clone();
         bad_q[3] = f32::NAN;
-        assert!(flash_mla_decode(
-            &bad_q, &cache, &indices, b, s_q, topk, 1.0, None, &mut out, &mut lse
-        )
-        .is_err());
+        assert!(flash_mla_decode(&bad_q, &cache, &indices, b, s_q, topk, 1.0, None, &mut out, &mut lse).is_err());
         // Empty cache with non-empty q.
         let empty = MlaPagedCache::new(CacheFormat::Bf16, 64, 2);
-        assert!(flash_mla_decode(
-            &q, &empty, &indices, b, s_q, topk, 1.0, None, &mut out, &mut lse
-        )
-        .is_err());
+        assert!(flash_mla_decode(&q, &empty, &indices, b, s_q, topk, 1.0, None, &mut out, &mut lse).is_err());
         // Empty cache with everything empty: vacuous Ok.
         assert!(flash_mla_decode(&[], &empty, &[], 0, 0, 0, 1.0, None, &mut [], &mut []).is_ok());
         // Vacuous b == 0 with empty buffers.
@@ -721,37 +505,11 @@ mod tests {
             let indices = make_indices(rng, &cache, s_kv, b * s_q * topk);
             let q = random_vec(rng, b * s_q * h * d, 1.0);
             let sm = 1.0 / (d as f32).sqrt();
-            let sink: Option<Vec<f32>> = if rng.next_f32() < 0.5 {
-                Some(random_vec(rng, h, 0.5))
-            } else {
-                None
-            };
+            let sink: Option<Vec<f32>> = if rng.next_f32() < 0.5 { Some(random_vec(rng, h, 0.5)) } else { None };
             let mut out = vec![0.0f32; q.len()];
             let mut lse = vec![0.0f32; b * h * s_q];
-            flash_mla_decode(
-                &q,
-                &cache,
-                &indices,
-                b,
-                s_q,
-                topk,
-                sm,
-                sink.as_deref(),
-                &mut out,
-                &mut lse,
-            )?;
-            let (nout, nlse) = naive_decode(
-                &q,
-                &cache,
-                &indices,
-                b,
-                s_q,
-                topk,
-                h,
-                d,
-                sm,
-                sink.as_deref(),
-            );
+            flash_mla_decode(&q, &cache, &indices, b, s_q, topk, sm, sink.as_deref(), &mut out, &mut lse)?;
+            let (nout, nlse) = naive_decode(&q, &cache, &indices, b, s_q, topk, h, d, sm, sink.as_deref());
             assert_close_slice(&out, &nout, 1e-4, "prop decode out");
             assert_close_slice(&lse, &nlse, 1e-4, "prop decode lse");
             Ok(())
@@ -761,30 +519,22 @@ mod tests {
     #[test]
     fn prop_decode_quantized_cache_accuracy() {
         prop("mla_decode_quant_accuracy", 0x51A2, 25, |_i, rng| {
-            for (format, tol) in [
-                (CacheFormat::Fp8Group32, 5e-2f32),
-                (CacheFormat::Fp4Group16, 1.5f32),
-            ] {
+            for (format, tol) in [(CacheFormat::Fp8Group32, 5e-2f32), (CacheFormat::Fp4Group16, 1.5f32)] {
                 let (b, s_q, h, d) = (1usize, rng.uniform_usize(1, 3), 2, 32);
                 let s_kv = rng.uniform_usize(2, 80);
                 let topk = rng.uniform_usize(1, s_kv.min(70));
                 let rows: Vec<Vec<f32>> = (0..s_kv).map(|_| random_vec(rng, d, 1.0)).collect();
                 let cache = build_cache(format, &rows, 0, s_kv.div_ceil(64).max(1) + 1);
-                let indices: Vec<i32> = (0..b * s_q * topk)
-                    .map(|_| cache.physical_index(0, rng.uniform_usize(0, s_kv)).unwrap())
-                    .collect();
+                let indices: Vec<i32> =
+                    (0..b * s_q * topk).map(|_| cache.physical_index(0, rng.uniform_usize(0, s_kv)).unwrap()).collect();
                 let q = random_vec(rng, b * s_q * h * d, 1.0);
                 let sm = 1.0 / (d as f32).sqrt();
                 let mut out = vec![0.0f32; q.len()];
                 let mut lse = vec![0.0f32; b * h * s_q];
-                flash_mla_decode(
-                    &q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse,
-                )?;
+                flash_mla_decode(&q, &cache, &indices, b, s_q, topk, sm, None, &mut out, &mut lse)?;
                 let mut oref = vec![0.0f32; out.len()];
                 let mut lref = vec![0.0f32; lse.len()];
-                naive_decode_rows(
-                    &q, &rows, &indices, b, s_q, topk, h, d, sm, None, &mut oref, &mut lref,
-                );
+                naive_decode_rows(&q, &rows, &indices, b, s_q, topk, h, d, sm, None, &mut oref, &mut lref);
                 assert_close_slice(&out, &oref, tol, "{format:?} out accuracy");
                 assert_close_slice(&lse, &lref, tol, "{format:?} lse accuracy");
             }
@@ -807,46 +557,27 @@ mod tests {
         w.project_kv(&hidden, s, &mut kv).unwrap();
         let positions: Vec<u32> = (0..s as u32).collect();
         let latent = cfg.head_dim - cfg.rope_dim;
-        w.rope
-            .apply_at(&positions, &mut kv, cfg.head_dim, latent)
-            .unwrap();
+        w.rope.apply_at(&positions, &mut kv, cfg.head_dim, latent).unwrap();
         let mut qpos = Vec::with_capacity(s * cfg.n_heads);
         for &p in &positions {
             for _ in 0..cfg.n_heads {
                 qpos.push(p);
             }
         }
-        w.rope
-            .apply_at(&qpos, &mut q, cfg.head_dim, latent)
-            .unwrap();
+        w.rope.apply_at(&qpos, &mut q, cfg.head_dim, latent).unwrap();
         let mut cache = MlaPagedCache::new(CacheFormat::Bf16, 64, 8);
         for t in 0..s {
-            cache
-                .append(0, &kv[t * cfg.head_dim..(t + 1) * cfg.head_dim])
-                .unwrap();
+            cache.append(0, &kv[t * cfg.head_dim..(t + 1) * cfg.head_dim]).unwrap();
         }
-        let idx: Vec<i32> = (0..s)
-            .map(|t| cache.physical_index(0, t).unwrap())
-            .collect();
+        let idx: Vec<i32> = (0..s).map(|t| cache.physical_index(0, t).unwrap()).collect();
         let mut indices = Vec::new();
         for _ in 0..s {
             indices.extend_from_slice(&idx);
         }
         let mut out = vec![0.0f32; q.len()];
         let mut lse = vec![0.0f32; cfg.n_heads * s];
-        flash_mla_decode(
-            &q,
-            &cache,
-            &indices,
-            1,
-            s,
-            s,
-            cfg.sm_scale,
-            w.attn_sink.as_deref(),
-            &mut out,
-            &mut lse,
-        )
-        .unwrap();
+        flash_mla_decode(&q, &cache, &indices, 1, s, s, cfg.sm_scale, w.attn_sink.as_deref(), &mut out, &mut lse)
+            .unwrap();
         o_rope_conjugate(&w.rope, &qpos, &mut out, s * cfg.n_heads, cfg.head_dim).unwrap();
         let mut proj = vec![0.0f32; s * cfg.hidden_size];
         w.project_o(&out, s, &mut proj).unwrap();

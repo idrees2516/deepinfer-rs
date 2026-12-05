@@ -4,11 +4,7 @@ use std::fmt;
 
 /// The error type for all DeepInfer-rs crates.
 ///
-/// All fallible operations return [`crate::Result`] = `Result<T, Error>`.
-/// Errors are plain data (no backtraces, no panics) so they can cross
-/// thread and API boundaries safely. Every variant carries a
-/// human-readable message; where structured context is useful, callers
-/// format it into the message at construction time.
+/// All fallible operations return [`crate::Result`] = `Result<T, Error>`. Errors are plain data (no backtraces, no panics) so they can cross thread and API boundaries safely. Every variant carries a human-readable message; where structured context is useful, callers format it into the message at construction time.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
@@ -30,8 +26,7 @@ pub enum Error {
     Checkpoint(String),
     /// Grammar / structured-output compilation failure.
     Grammar(String),
-    /// A hard resource limit was hit (used to fail fast instead of
-    /// allocating unbounded memory — a denial-of-service guard).
+    /// A hard resource limit was hit (used to fail fast instead of allocating unbounded memory — a denial-of-service guard).
     CapacityExceeded(String),
     /// A numerical routine detected an invalid input (NaN, non-finite, ...).
     Numerical(String),
@@ -86,8 +81,7 @@ impl From<std::io::Error> for Error {
 /// Convenience result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Evaluates `$cond`; on failure returns
-/// `Err(Error::$variant(format!($($fmt)*)))`.
+/// Evaluates `$cond`; on failure returns `Err(Error::$variant(format!($($fmt)*)))`.
 ///
 /// `$variant` must be one of the tuple-style variants (all of them are).
 #[macro_export]

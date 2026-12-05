@@ -1,58 +1,18 @@
-//! The MSA2 Main Branch: shared-KV MQA attention (§2.1 Eq. 1–2) and
-//! the speculative online-softmax kernel (§3.3.1).
+//! The MSA2 Main Branch: shared-KV MQA attention (§2.1 Eq. 1–2) and the speculative online-softmax kernel (§3.3.1).
 //!
 //! ## Shared-KV MQA with rotary-free values (Eq. 1)
 //!
-//! Every token caches ONE shared vector `c_j ∈ R^{d_h}` per layer (the
-//! `W^{IK}` projection; `H_kv = 1`). RoPE rotates the first `d_R = 64`
-//! rotary dims, and the **value is the rotary-free tail of the SAME
-//! tensor** — `k_j = [R_j c_j^R ; c_j^N]`, `v_j = c_j^N ∈ R^{d_h -
-//! d_R}` — so keys and values share a single underlying tensor (the
-//! §3.1 shared-KV design) and the attention output inherits no
-//! absolute positional information (no VO-RoPE cancellation needed:
-//! the paper's §2.1 observation that restricting `v_j` to the 192
-//! non-rotary dims avoids the BF16/FP8 rounding errors of inverse
-//! rotation).
+//! Every token caches ONE shared vector `c_j ∈ R^{d_h}` per layer (the `W^{IK}` projection; `H_kv = 1`). RoPE rotates the first `d_R = 64` rotary dims, and the **value is the rotary-free tail of the SAME tensor** — `k_j = [R_j c_j^R ; c_j^N]`, `v_j = c_j^N ∈ R^{d_h - d_R}` — so keys and values share a single underlying tensor (the §3.1 shared-KV design) and the attention output inherits no absolute positional information (no VO-RoPE cancellation needed: the paper's §2.1 observation that restricting `v_j` to the 192 non-rotary dims avoids the BF16/FP8 rounding errors of inverse rotation).
 //!
-//! [`SharedKvCache`] stores the rows with the rotary subspace already
-//! rotated at append time (the rotation depends only on the row's
-//! absolute position), so `row(j)` IS the key and `row(j)[d_R..]` IS
-//! the value — one `d_h`-float row per token per layer.
+//! [`SharedKvCache`] stores the rows with the rotary subspace already rotated at append time (the rotation depends only on the row's absolute position), so `row(j)` IS the key and `row(j)[d_R..]` IS the value — one `d_h`-float row per token per layer.
 //!
 //! ## Block-sparse attention (Eq. 2)
 //!
-//! The selection `A_i` (from [`crate::select_blocks`]) is shared
-//! across all `H_q` query heads; the Main Branch computes exact
-//! softmax attention over `S_i = { j : j ≤ p_i, j ∈ ∪_{b∈A_i} B_b }`:
-//! `o^{h,i} = softmax_{j∈S_i}(⟨q^{h,i}, k_j⟩ / √d_h) · v_j`, with
-//! queries per-head RMSNormed and partially RoPE'd. The reference
-//! ([`selected_attention_reference`]) accumulates in position-ascending
-//! order — the canonical, bit-deterministic form.
+//! The selection `A_i` (from [`crate::select_blocks`]) is shared across all `H_q` query heads; the Main Branch computes exact softmax attention over `S_i = { j : j ≤ p_i, j ∈ ∪_{b∈A_i} B_b }`: `o^{h,i} = softmax_{j∈S_i}(⟨q^{h,i}, k_j⟩ / √d_h) · v_j`, with queries per-head RMSNormed and partially RoPE'd. The reference ([`selected_attention_reference`]) accumulates in position-ascending order — the canonical, bit-deterministic form.
 //!
 //! ## Speculative online softmax (§3.3.1)
 //!
-//! Because TopK emits blocks in descending indexer-score order, the
-//! blocks visited first almost always contain the true maximum, so
-//! the running softmax reference `m` rarely changes after the first
-//! block. [`selected_attention_speculative`] exploits this: `m` is
-//! established by the first traversed block holding a causal token,
-//! and every later block is accumulated in a SINGLE pass
-//! `exp(s − m)` — no per-block max reductions, no output rescaling —
-//! falling back to the full online-softmax update (rescale by
-//! `exp(m_old − m_new)`) only when a logit violates the assumption.
-//! The kernel is bit-deterministic (fixed traversal, fixed arithmetic
-//! sequence) and within a tight float tolerance of the reference. The
-//! paper reports the trick accelerates the MSA2 kernel by ~10% on its
-//! GPU stack, where per-block max reductions and output rescales
-//! dominate; on this CPU reference the two-pass reference kernel
-//! caches its logits — one dot per (row, head) — so the speculative
-//! kernel's violation checks and rescale events measure NET-NEGATIVE
-//! (0.85-0.93x at 6-11% fallback; `examples/m4_bench.rs`), and the
-//! value of the port is the [`SpeculativeStats`] telemetry: the
-//! fallback rate the GPU profile chases. Both kernels walk rows
-//! head-innermost — every head's own arithmetic sequence is exactly
-//! the sequential form (pure ILP, never reassociation), and one
-//! `block_rows` fetch serves all `H_q` heads of a query.
+//! Because TopK emits blocks in descending indexer-score order, the blocks visited first almost always contain the true maximum, so the running softmax reference `m` rarely changes after the first block. [`selected_attention_speculative`] exploits this: `m` is established by the first traversed block holding a causal token, and every later block is accumulated in a SINGLE pass `exp(s − m)` — no per-block max reductions, no output rescaling — falling back to the full online-softmax update (rescale by `exp(m_old − m_new)`) only when a logit violates the assumption. The kernel is bit-deterministic (fixed traversal, fixed arithmetic sequence) and within a tight float tolerance of the reference. The paper reports the trick accelerates the MSA2 kernel by ~10% on its GPU stack, where per-block max reductions and output rescales dominate; on this CPU reference the two-pass reference kernel caches its logits — one dot per (row, head) — so the speculative kernel's violation checks and rescale events measure NET-NEGATIVE (0.85-0.93x at 6-11% fallback; `examples/m4_bench.rs`), and the value of the port is the [`SpeculativeStats`] telemetry: the fallback rate the GPU profile chases. Both kernels walk rows head-innermost — every head's own arithmetic sequence is exactly the sequential form (pure ILP, never reassociation), and one `block_rows` fetch serves all `H_q` heads of a query.
 
 use crate::config::Msa2Config;
 use crate::weights::Msa2Weights;
@@ -61,25 +21,16 @@ use deepinfer_core::norm::rms_mean_square;
 use deepinfer_core::rope::Rope;
 use deepinfer_core::{ensure, Result};
 
-/// A source of contiguous shared-KV block rows: `block_rows(b)` is a
-/// flat f32 slice `[rows][d_h]` covering block `b`'s tokens (the
-/// trailing block may be short). Implemented by the in-HBM
-/// [`SharedKvCache`] and by MFlashKV's slot cache (§3.3.2 — attention
-/// reads only resident slots, after the prefetch completes).
+/// A source of contiguous shared-KV block rows: `block_rows(b)` is a flat f32 slice `[rows][d_h]` covering block `b`'s tokens (the trailing block may be short). Implemented by the in-HBM [`SharedKvCache`] and by MFlashKV's slot cache (§3.3.2 — attention reads only resident slots, after the prefetch completes).
 pub trait KvBlockSource {
     /// The flat `[rows][d_h]` rows of block `b`.
     ///
     /// # Errors
-    /// Implementation-defined — e.g. MFlashKV's
-    /// [`crate::mflashkv::MFlashKV`] errors when the block is not
-    /// resident.
+    /// Implementation-defined — e.g. MFlashKV's [`crate::mflashkv::MFlashKV`] errors when the block is not resident.
     fn block_rows(&self, block: u32) -> Result<&[f32]>;
 }
 
-/// The per-layer shared-KV cache — one `c_j ∈ R^{d_h}` row per token,
-/// the rotary subspace rotated in place at append time (the single
-/// underlying tensor of Eq. 1: `row(j)` is `k_j`, `row(j)[d_R..]` is
-/// `v_j`).
+/// The per-layer shared-KV cache — one `c_j ∈ R^{d_h}` row per token, the rotary subspace rotated in place at append time (the single underlying tensor of Eq. 1: `row(j)` is `k_j`, `row(j)[d_R..]` is `v_j`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedKvCache {
     /// `[rows][head_dim]` — rotated shared-KV rows.
@@ -93,22 +44,12 @@ impl SharedKvCache {
     /// An empty cache.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on non-positive
-    /// dims, `rotary_dim > head_dim` or a non-positive `block_size`.
+    /// [`deepinfer_core::Error::InvalidArgument`] on non-positive dims, `rotary_dim > head_dim` or a non-positive `block_size`.
     pub fn new(head_dim: usize, rotary_dim: usize, block_size: usize) -> Result<Self> {
         ensure!(head_dim >= 1, InvalidArgument, "head_dim must be >= 1");
-        ensure!(
-            rotary_dim <= head_dim,
-            InvalidArgument,
-            "rotary_dim ({rotary_dim}) exceeds head_dim ({head_dim})"
-        );
+        ensure!(rotary_dim <= head_dim, InvalidArgument, "rotary_dim ({rotary_dim}) exceeds head_dim ({head_dim})");
         ensure!(block_size >= 1, InvalidArgument, "block_size must be >= 1");
-        Ok(SharedKvCache {
-            rows: Vec::new(),
-            head_dim,
-            rotary_dim,
-            block_size,
-        })
+        Ok(SharedKvCache { rows: Vec::new(), head_dim, rotary_dim, block_size })
     }
 
     /// Number of cached tokens.
@@ -116,15 +57,10 @@ impl SharedKvCache {
         self.rows.len() / self.head_dim
     }
 
-    /// Appends one **projected, unrotated** `c` row
-    /// ([`project_c_rows`]'s output), rotating the first
-    /// `rotary_dim` dims in place at `position` before storing.
+    /// Appends one **projected, unrotated** `c` row ([`project_c_rows`]'s output), rotating the first `rotary_dim` dims in place at `position` before storing.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::DimensionMismatch`] on a row-length
-    /// disagreement; [`deepinfer_core::Error::Numerical`] on
-    /// non-finite rows; [`deepinfer_core::Error::OutOfRange`] on a
-    /// position beyond the rope cache.
+    /// [`deepinfer_core::Error::DimensionMismatch`] on a row-length disagreement; [`deepinfer_core::Error::Numerical`] on non-finite rows; [`deepinfer_core::Error::OutOfRange`] on a position beyond the rope cache.
     pub fn append_c_row(&mut self, c: &[f32], position: u32, rope: &Rope) -> Result<()> {
         ensure!(
             c.len() == self.head_dim,
@@ -138,20 +74,14 @@ impl SharedKvCache {
         self.rows.extend_from_slice(c);
         // Rotate the NEW row's rotary subspace in place at `position`
         // (the rotation depends only on the row's absolute position).
-        rope.apply_at(
-            std::slice::from_ref(&position),
-            &mut self.rows[start..],
-            self.head_dim,
-            0,
-        )?;
+        rope.apply_at(std::slice::from_ref(&position), &mut self.rows[start..], self.head_dim, 0)?;
         // The rotary window is exactly the rope dim; HalfSplit/
         // Interleaved both stay inside it.
         debug_assert!(rope.dim <= self.rotary_dim);
         Ok(())
     }
 
-    /// The key row `k_j` (`[head_dim]`; the value is
-    /// `k_j[rotary_dim..]` — the shared-tensor read, Eq. 1).
+    /// The key row `k_j` (`[head_dim]`; the value is `k_j[rotary_dim..]` — the shared-tensor read, Eq. 1).
     ///
     /// # Panics
     /// Panics on `j >= rows()` — callers hold the row count.
@@ -159,8 +89,7 @@ impl SharedKvCache {
         &self.rows[j * self.head_dim..(j + 1) * self.head_dim]
     }
 
-    /// The value row `v_j = c_j^N` — the rotary-free tail of the key
-    /// row (Eq. 1).
+    /// The value row `v_j = c_j^N` — the rotary-free tail of the key row (Eq. 1).
     pub fn value_row(&self, j: usize) -> &[f32] {
         &self.row(j)[self.rotary_dim..]
     }
@@ -178,26 +107,15 @@ impl SharedKvCache {
     /// Rebuilds from the snapshot form.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on a length that is
-    /// not a multiple of `head_dim`.
-    pub fn from_parts(
-        rows: Vec<f32>,
-        head_dim: usize,
-        rotary_dim: usize,
-        block_size: usize,
-    ) -> Result<Self> {
+    /// [`deepinfer_core::Error::InvalidArgument`] on a length that is not a multiple of `head_dim`.
+    pub fn from_parts(rows: Vec<f32>, head_dim: usize, rotary_dim: usize, block_size: usize) -> Result<Self> {
         ensure!(
             rows.len() % head_dim == 0,
             InvalidArgument,
             "rows blob length {} is not a multiple of head_dim {head_dim}",
             rows.len()
         );
-        Ok(SharedKvCache {
-            rows,
-            head_dim,
-            rotary_dim,
-            block_size,
-        })
+        Ok(SharedKvCache { rows, head_dim, rotary_dim, block_size })
     }
 }
 
@@ -205,30 +123,16 @@ impl KvBlockSource for SharedKvCache {
     fn block_rows(&self, block: u32) -> Result<&[f32]> {
         let b = block as usize;
         let start = b * self.block_size * self.head_dim;
-        ensure!(
-            start < self.rows.len(),
-            InvalidArgument,
-            "block {block} is beyond the cache ({} rows)",
-            self.rows()
-        );
+        ensure!(start < self.rows.len(), InvalidArgument, "block {block} is beyond the cache ({} rows)", self.rows());
         Ok(&self.rows[start..])
     }
 }
 
-/// Projects hidden rows into shared `c` rows (Eq. 1's `c_j`, the
-/// `W^{IK}` main projection) — `[n][head_dim]`.
+/// Projects hidden rows into shared `c` rows (Eq. 1's `c_j`, the `W^{IK}` main projection) — `[n][head_dim]`.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::Numerical`] on non-finite
-/// inputs; [`deepinfer_core::Error::CapacityExceeded`] on size
-/// overflow.
-pub fn project_c_rows(
-    w: &Msa2Weights,
-    cfg: &Msa2Config,
-    x_hidden: &[f32],
-    n: usize,
-) -> Result<Vec<f32>> {
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::Numerical`] on non-finite inputs; [`deepinfer_core::Error::CapacityExceeded`] on size overflow.
+pub fn project_c_rows(w: &Msa2Weights, cfg: &Msa2Config, x_hidden: &[f32], n: usize) -> Result<Vec<f32>> {
     let (hidden, dh) = (cfg.hidden_size, cfg.kv_heads * cfg.head_dim);
     let x_len = checked_dim(n, hidden, "x_hidden length")?;
     ensure!(
@@ -250,18 +154,12 @@ pub fn project_c_rows(
     Ok(c)
 }
 
-/// Projects hidden rows into the per-head RMSNormed, partially
-/// RoPE'd Main-Branch query heads (Eq. 2): `q^{h,i}` — projection,
-/// per-head RMSNorm over each `d_h` slice, RoPE on the first
-/// `rotary_dim` dims of each head at the row's position.
+/// Projects hidden rows into the per-head RMSNormed, partially RoPE'd Main-Branch query heads (Eq. 2): `q^{h,i}` — projection, per-head RMSNorm over each `d_h` slice, RoPE on the first `rotary_dim` dims of each head at the row's position.
 ///
 /// Returns `[s_q][H_q · d_h]`.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::Numerical`] on non-finite
-/// inputs; [`deepinfer_core::Error::OutOfRange`] on a position beyond
-/// the rope cache.
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::Numerical`] on non-finite inputs; [`deepinfer_core::Error::OutOfRange`] on a position beyond the rope cache.
 pub fn project_main_queries(
     w: &Msa2Weights,
     cfg: &Msa2Config,
@@ -311,19 +209,11 @@ pub fn project_main_queries(
     Ok(q)
 }
 
-/// Projects the concatenated head outputs back to the hidden size:
-/// `[s_q][hidden]` from `[s_q][H_q·(d_h−d_R)]`.
+/// Projects the concatenated head outputs back to the hidden size: `[s_q][hidden]` from `[s_q][H_q·(d_h−d_R)]`.
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::CapacityExceeded`] on size
-/// overflow.
-pub fn project_output(
-    w: &Msa2Weights,
-    cfg: &Msa2Config,
-    head_outs: &[f32],
-    s_q: usize,
-) -> Result<Vec<f32>> {
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::CapacityExceeded`] on size overflow.
+pub fn project_output(w: &Msa2Weights, cfg: &Msa2Config, head_outs: &[f32], s_q: usize) -> Result<Vec<f32>> {
     let vd = hq_vd(cfg);
     let in_len = checked_dim(s_q, vd, "head_outs length")?;
     ensure!(
@@ -348,11 +238,7 @@ fn hq_vd(cfg: &Msa2Config) -> usize {
     cfg.q_heads * (cfg.head_dim - cfg.rotary_dim)
 }
 
-/// The causal slice table of one query: the distinct selected blocks
-/// with a causal row, ascending, with their causal row counts —
-/// built once per query and shared by both kernel passes (one
-/// `block_rows` fetch per distinct block per query, not one per head
-/// per row: the fetch redundancy was `H_q`-fold in the naive form).
+/// The causal slice table of one query: the distinct selected blocks with a causal row, ascending, with their causal row counts — built once per query and shared by both kernel passes (one `block_rows` fetch per distinct block per query, not one per head per row: the fetch redundancy was `H_q`-fold in the naive form).
 #[derive(Debug)]
 struct CausalSlices {
     /// `(block, causal_rows)` — ascending block, `causal_rows >= 1`.
@@ -380,30 +266,14 @@ fn causal_slices(sel: &[i32], p: usize, cfg: &Msa2Config) -> CausalSlices {
     CausalSlices { table, total }
 }
 
-/// The Main-Branch attention over one selection set — the CANONICAL
-/// two-pass softmax (max over all of `S_i`, then the weighted sum in
-/// position-ascending order): the bit-deterministic golden.
+/// The Main-Branch attention over one selection set — the CANONICAL two-pass softmax (max over all of `S_i`, then the weighted sum in position-ascending order): the bit-deterministic golden.
 ///
-/// Implementation form (bit-exact to the naive per-head two-pass —
-/// every head's own arithmetic sequence is unchanged; reordering
-/// across heads is pure ILP, never reassociation): one causal slice
-/// table per query (a single `block_rows` fetch per distinct block
-/// per query, shared across all `H_q` heads), pass 1 walks the rows
-/// head-innermost gathering per-head logits and maxes, pass 2 walks
-/// the same rows head-innermost accumulating each head's output in
-/// row-ascending order with the logits cached from pass 1 (the two
-/// passes' dots are identical, so caching them halves the dot work).
+/// Implementation form (bit-exact to the naive per-head two-pass — every head's own arithmetic sequence is unchanged; reordering across heads is pure ILP, never reassociation): one causal slice table per query (a single `block_rows` fetch per distinct block per query, shared across all `H_q` heads), pass 1 walks the rows head-innermost gathering per-head logits and maxes, pass 2 walks the same rows head-innermost accumulating each head's output in row-ascending order with the logits cached from pass 1 (the two passes' dots are identical, so caching them halves the dot work).
 ///
-/// `q` is [`project_main_queries`]'s `[s_q][H_q·d_h]`; `selection`
-/// is the per-query [`BlockSelection::blocks`]; `positions` are the
-/// queries' absolute positions. Returns `[s_q][H_q·(d_h−d_R)]` (the
-/// concatenated head outputs, pre-[`project_output`]).
+/// `q` is [`project_main_queries`]'s `[s_q][H_q·d_h]`; `selection` is the per-query [`BlockSelection::blocks`]; `positions` are the queries' absolute positions. Returns `[s_q][H_q·(d_h−d_R)]` (the concatenated head outputs, pre-[`project_output`]).
 ///
 /// # Errors
-/// [`deepinfer_core::Error::DimensionMismatch`] on shape
-/// disagreement; [`deepinfer_core::Error::Numerical`] on an empty
-/// causal set; [`deepinfer_core::Error::CapacityExceeded`] on size
-/// overflow.
+/// [`deepinfer_core::Error::DimensionMismatch`] on shape disagreement; [`deepinfer_core::Error::Numerical`] on an empty causal set; [`deepinfer_core::Error::CapacityExceeded`] on size overflow.
 pub fn selected_attention_reference(
     cfg: &Msa2Config,
     q: &[f32],
@@ -411,12 +281,7 @@ pub fn selected_attention_reference(
     selection: &[Vec<i32>],
     positions: &[u32],
 ) -> Result<Vec<f32>> {
-    let (dh, hq, vd, rd) = (
-        cfg.head_dim,
-        cfg.q_heads,
-        cfg.head_dim - cfg.rotary_dim,
-        cfg.rotary_dim,
-    );
+    let (dh, hq, vd, rd) = (cfg.head_dim, cfg.q_heads, cfg.head_dim - cfg.rotary_dim, cfg.rotary_dim);
     let s_q = positions.len();
     ensure!(
         selection.len() == s_q,
@@ -501,8 +366,7 @@ pub fn selected_attention_reference(
     Ok(out)
 }
 
-/// Telemetry of the speculative kernel: how often the "the first
-/// block holds the running max" assumption held.
+/// Telemetry of the speculative kernel: how often the "the first block holds the running max" assumption held.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpeculativeStats {
     /// Blocks traversed after the reference was established.
@@ -514,8 +378,7 @@ pub struct SpeculativeStats {
 }
 
 impl SpeculativeStats {
-    /// The fraction of traversed blocks that fell back to the full
-    /// online-softmax update.
+    /// The fraction of traversed blocks that fell back to the full online-softmax update.
     pub fn fallback_rate(&self) -> f64 {
         if self.blocks_traversed == 0 {
             0.0
@@ -525,26 +388,11 @@ impl SpeculativeStats {
     }
 }
 
-/// The Main-Branch attention with the **speculative online softmax**
-/// (§3.3.1): blocks are traversed in the selection's
-/// descending-score order ([`BlockSelection::order_desc`]); the
-/// softmax reference `m` is established by the first traversed block
-/// holding a causal token, and every later block accumulates
-/// `exp(s − m)` in a single pass — no per-block max reductions, no
-/// rescaling — falling back to the full online-softmax update (rescale
-/// by `exp(m − m_new)`) only when a logit exceeds `m`.
+/// The Main-Branch attention with the **speculative online softmax** (§3.3.1): blocks are traversed in the selection's descending-score order ([`BlockSelection::order_desc`]); the softmax reference `m` is established by the first traversed block holding a causal token, and every later block accumulates `exp(s − m)` in a single pass — no per-block max reductions, no rescaling — falling back to the full online-softmax update (rescale by `exp(m − m_new)`) only when a logit exceeds `m`.
 ///
-/// Implementation form (bit-exact to the per-head loop version —
-/// every head's own arithmetic sequence and the [`SpeculativeStats`]
-/// counters are unchanged; the head-innermost row walk is pure ILP):
-/// per-head softmax state (`m[h]`, `acc_p[h]`) in L1 arrays, one
-/// `block_rows` fetch per block per query shared across all heads,
-/// and the establishing block's logits cached (`[rows][H_q]`) so its
-/// max pass and accumulate pass do not recompute the dots.
+/// Implementation form (bit-exact to the per-head loop version — every head's own arithmetic sequence and the [`SpeculativeStats`] counters are unchanged; the head-innermost row walk is pure ILP): per-head softmax state (`m[h]`, `acc_p[h]`) in L1 arrays, one `block_rows` fetch per block per query shared across all heads, and the establishing block's logits cached (`[rows][H_q]`) so its max pass and accumulate pass do not recompute the dots.
 ///
-/// Bit-deterministic (fixed traversal, fixed arithmetic sequence);
-/// within a tight float tolerance of
-/// [`selected_attention_reference`] (see the module docs).
+/// Bit-deterministic (fixed traversal, fixed arithmetic sequence); within a tight float tolerance of [`selected_attention_reference`] (see the module docs).
 ///
 /// # Errors
 /// See [`selected_attention_reference`] (the shared validation set).
@@ -557,13 +405,8 @@ pub fn selected_attention_speculative(
     positions: &[u32],
     stats: &mut SpeculativeStats,
 ) -> Result<Vec<f32>> {
-    let (dh, hq, vd, rd, bsz) = (
-        cfg.head_dim,
-        cfg.q_heads,
-        cfg.head_dim - cfg.rotary_dim,
-        cfg.rotary_dim,
-        cfg.block_size,
-    );
+    let (dh, hq, vd, rd, bsz) =
+        (cfg.head_dim, cfg.q_heads, cfg.head_dim - cfg.rotary_dim, cfg.rotary_dim, cfg.block_size);
     let s_q = positions.len();
     ensure!(
         selection.len() == s_q,
@@ -622,8 +465,7 @@ pub fn selected_attention_speculative(
                 for r in 0..n {
                     let row = &rows[r * dh..(r + 1) * dh];
                     for h in 0..hq {
-                        let s =
-                            deepinfer_core::math::dot(&q_row[h * dh..(h + 1) * dh], row) * scale;
+                        let s = deepinfer_core::math::dot(&q_row[h * dh..(h + 1) * dh], row) * scale;
                         est_logits[r * hq + h] = s;
                         if s > m[h] {
                             m[h] = s;
@@ -746,14 +588,7 @@ mod tests {
         let cfg = small_cfg();
         let mut rng = Philox::new(0xA77, 3);
         let w = Msa2Weights::from_config(&cfg, &mut rng);
-        let rope = Rope::new(
-            cfg.rotary_dim,
-            cfg.rope_style,
-            cfg.rope_base,
-            None,
-            cfg.max_position,
-        )
-        .unwrap();
+        let rope = Rope::new(cfg.rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
         let s_q = 2usize;
         let s_kv = 9usize;
         let xq = random_vec(&mut rng, s_q * cfg.hidden_size, 1.0);
@@ -765,13 +600,7 @@ mod tests {
         let c = project_c_rows(&w, &cfg, &xk, s_kv).unwrap();
         let mut cache = SharedKvCache::new(cfg.head_dim, cfg.rotary_dim, cfg.block_size).unwrap();
         for j in 0..s_kv {
-            cache
-                .append_c_row(
-                    &c[j * cfg.head_dim..(j + 1) * cfg.head_dim],
-                    k_pos[j],
-                    &rope,
-                )
-                .unwrap();
+            cache.append_c_row(&c[j * cfg.head_dim..(j + 1) * cfg.head_dim], k_pos[j], &rope).unwrap();
         }
 
         // Short context: every block is selected (k_total = 3 blocks
@@ -790,9 +619,7 @@ mod tests {
             for h in 0..hq {
                 let qh = &q[(i * hq + h) * dh..(i * hq + h + 1) * dh];
                 // Logits over j in 0..=p.
-                let logits: Vec<f32> = (0..=p)
-                    .map(|j| deepinfer_core::math::dot(qh, cache.row(j)) * scale)
-                    .collect();
+                let logits: Vec<f32> = (0..=p).map(|j| deepinfer_core::math::dot(qh, cache.row(j)) * scale).collect();
                 let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut acc_p = 0.0f32;
                 let o = &mut naive[(i * hq + h) * vd..(i * hq + h + 1) * vd];
@@ -818,14 +645,7 @@ mod tests {
         let cfg = small_cfg();
         let mut rng = Philox::new(0xA78, 3);
         let w = Msa2Weights::from_config(&cfg, &mut rng);
-        let rope = Rope::new(
-            cfg.rotary_dim,
-            cfg.rope_style,
-            cfg.rope_base,
-            None,
-            cfg.max_position,
-        )
-        .unwrap();
+        let rope = Rope::new(cfg.rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
         let s_q = 3usize;
         let s_kv = 40usize; // 10 blocks; k=3 selected of 10
         let xq = random_vec(&mut rng, s_q * cfg.hidden_size, 1.0);
@@ -837,20 +657,13 @@ mod tests {
         let c = project_c_rows(&w, &cfg, &xk, s_kv).unwrap();
         let mut cache = SharedKvCache::new(cfg.head_dim, cfg.rotary_dim, cfg.block_size).unwrap();
         for j in 0..s_kv {
-            cache
-                .append_c_row(
-                    &c[j * cfg.head_dim..(j + 1) * cfg.head_dim],
-                    k_pos[j],
-                    &rope,
-                )
-                .unwrap();
+            cache.append_c_row(&c[j * cfg.head_dim..(j + 1) * cfg.head_dim], k_pos[j], &rope).unwrap();
         }
 
         // Real indexer scores -> real descending order.
         let ik = crate::indexer::index_key_rows(&w, &cfg, &rope, &xk, s_kv, &k_pos).unwrap();
         let docs = vec![0u64; s_kv];
-        let st = IndexKeyState::from_rows(&ik, &docs, cfg.index_dim, cfg.compress_window, &w.qhat)
-            .unwrap();
+        let st = IndexKeyState::from_rows(&ik, &docs, cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
         let scores = crate::indexer::index_scores(&w, &cfg, &rope, &st, &xq, s_q, &q_pos).unwrap();
         let n_blocks = s_kv.div_ceil(cfg.block_size);
         let sel = select_blocks(&scores, s_q, n_blocks, &cfg, &q_pos).unwrap();
@@ -859,25 +672,13 @@ mod tests {
 
         let reference = selected_attention_reference(&cfg, &q, &cache, &selection, &q_pos).unwrap();
         let mut stats = SpeculativeStats::default();
-        let spec = selected_attention_speculative(
-            &cfg, &q, &cache, &selection, &order, &q_pos, &mut stats,
-        )
-        .unwrap();
+        let spec = selected_attention_speculative(&cfg, &q, &cache, &selection, &order, &q_pos, &mut stats).unwrap();
         // The same set, a different (per-block) summation order:
         // tight tolerance, not bit-exact.
         assert_close_slice(&reference, &spec, 2e-5, "speculative vs reference");
         // Bit-deterministic across calls.
         let mut stats2 = SpeculativeStats::default();
-        let spec2 = selected_attention_speculative(
-            &cfg,
-            &q,
-            &cache,
-            &selection,
-            &order,
-            &q_pos,
-            &mut stats2,
-        )
-        .unwrap();
+        let spec2 = selected_attention_speculative(&cfg, &q, &cache, &selection, &order, &q_pos, &mut stats2).unwrap();
         assert_eq!(spec, spec2);
         assert_eq!(stats, stats2);
         // The traversal is real: more than one block per query.
@@ -919,10 +720,7 @@ mod tests {
             &mut stats,
         )
         .unwrap();
-        assert!(
-            stats.fallback_blocks > 0,
-            "late max must trigger fallback: {stats:?}"
-        );
+        assert!(stats.fallback_blocks > 0, "late max must trigger fallback: {stats:?}");
         assert!(stats.rescales > 0);
     }
 
@@ -932,13 +730,7 @@ mod tests {
         prop("m4 reference two-pass", 0x9A7, 12, |it, rng| {
             let mut rng2 = Philox::new(it as u64 * 7 + 1, 11);
             let w = Msa2Weights::from_config(&cfg, &mut rng2);
-            let rope = Rope::new(
-                cfg.rotary_dim,
-                cfg.rope_style,
-                cfg.rope_base,
-                None,
-                cfg.max_position,
-            )?;
+            let rope = Rope::new(cfg.rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position)?;
             let s_q = 1usize + (it as usize) % 3;
             let s_kv = 8usize + (it as usize) % 20;
             let xq = random_vec(rng, s_q * cfg.hidden_size, 1.0);
@@ -949,20 +741,10 @@ mod tests {
             let c = project_c_rows(&w, &cfg, &xk, s_kv)?;
             let mut cache = SharedKvCache::new(cfg.head_dim, cfg.rotary_dim, cfg.block_size)?;
             for j in 0..s_kv {
-                cache.append_c_row(
-                    &c[j * cfg.head_dim..(j + 1) * cfg.head_dim],
-                    k_pos[j],
-                    &rope,
-                )?;
+                cache.append_c_row(&c[j * cfg.head_dim..(j + 1) * cfg.head_dim], k_pos[j], &rope)?;
             }
             let ik = crate::indexer::index_key_rows(&w, &cfg, &rope, &xk, s_kv, &k_pos)?;
-            let st = IndexKeyState::from_rows(
-                &ik,
-                &vec![0u64; s_kv],
-                cfg.index_dim,
-                cfg.compress_window,
-                &w.qhat,
-            )?;
+            let st = IndexKeyState::from_rows(&ik, &vec![0u64; s_kv], cfg.index_dim, cfg.compress_window, &w.qhat)?;
             let scores = crate::indexer::index_scores(&w, &cfg, &rope, &st, &xq, s_q, &q_pos)?;
             let n_blocks = s_kv.div_ceil(cfg.block_size);
             let sel = select_blocks(&scores, s_q, n_blocks, &cfg, &q_pos)?;
@@ -970,9 +752,7 @@ mod tests {
             let order: Vec<Vec<i32>> = sel.iter().map(|s| s.order_desc.clone()).collect();
             let reference = selected_attention_reference(&cfg, &q, &cache, &selection, &q_pos)?;
             let mut stats = SpeculativeStats::default();
-            let spec = selected_attention_speculative(
-                &cfg, &q, &cache, &selection, &order, &q_pos, &mut stats,
-            )?;
+            let spec = selected_attention_speculative(&cfg, &q, &cache, &selection, &order, &q_pos, &mut stats)?;
             assert_close_slice(&reference, &spec, 5e-5, "spec vs reference");
             // The full pipeline is composable: output projection
             // shapes.

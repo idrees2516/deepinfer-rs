@@ -1,16 +1,12 @@
-//! Property-based testing harness (dependency-free replacement for
-//! `proptest`-style checks, tuned for deterministic reproducibility).
+//! Property-based testing harness (dependency-free replacement for `proptest`-style checks, tuned for deterministic reproducibility).
 
 use crate::error::Result;
 use crate::rng::Philox;
 
-/// Runs `iters` randomized checks of `prop`. Each iteration receives its
-/// index and a deterministic generator derived from `(seed, iter)`, so any
-/// failure can be reproduced exactly from the reported seed.
+/// Runs `iters` randomized checks of `prop`. Each iteration receives its index and a deterministic generator derived from `(seed, iter)`, so any failure can be reproduced exactly from the reported seed.
 ///
 /// # Panics
-/// Panics with a reproducible message when `prop` returns `Err`. Tests
-/// only — never call this from production code paths.
+/// Panics with a reproducible message when `prop` returns `Err`. Tests only — never call this from production code paths.
 pub fn prop<F>(label: &str, seed: u64, iters: u32, mut prop: F)
 where
     F: FnMut(u32, &mut Philox) -> Result<()>,
@@ -18,9 +14,7 @@ where
     for i in 0..iters {
         let mut rng = Philox::new(seed, i as u64);
         if let Err(e) = prop(i, &mut rng) {
-            panic!(
-                "PROPERTY FAILED: '{label}' at iteration {i} (seed={seed:#x}, stream={i:#x}): {e}"
-            );
+            panic!("PROPERTY FAILED: '{label}' at iteration {i} (seed={seed:#x}, stream={i:#x}): {e}");
         }
     }
 }
@@ -28,10 +22,7 @@ where
 /// Asserts `|a - b| <= tol` with a context label.
 pub fn assert_close(a: f32, b: f32, tol: f32, ctx: &str) {
     let d = (a - b).abs();
-    assert!(
-        d <= tol,
-        "not close [{ctx}]: {a} vs {b} (|diff| = {d} > tol {tol})"
-    );
+    assert!(d <= tol, "not close [{ctx}]: {a} vs {b} (|diff| = {d} > tol {tol})");
 }
 
 /// Asserts element-wise closeness of two slices.
@@ -45,10 +36,7 @@ pub fn assert_close_slice(a: &[f32], b: &[f32], tol: f32, ctx: &str) {
         }
     }
     if let Some((i, d)) = worst {
-        panic!(
-            "not close [{ctx}] at index {i}: {} vs {} (|diff| = {d} > tol {tol})",
-            a[i], b[i]
-        );
+        panic!("not close [{ctx}] at index {i}: {} vs {} (|diff| = {d} > tol {tol})", a[i], b[i]);
     }
 }
 
@@ -85,13 +73,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "PROPERTY FAILED")]
     fn prop_fails_with_label() {
-        prop("deliberate", 7, 5, |i, _| {
-            if i >= 3 {
-                Err(crate::Error::InvalidArgument("boom".into()))
-            } else {
-                Ok(())
-            }
-        });
+        prop(
+            "deliberate",
+            7,
+            5,
+            |i, _| {
+                if i >= 3 {
+                    Err(crate::Error::InvalidArgument("boom".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
     }
 
     #[test]

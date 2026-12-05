@@ -1,9 +1,6 @@
 //! CUDA Driver API (12.x/13.x) subset, resolved at runtime via dlopen.
 //!
-//! Declarations transcribed from `cuda.h` (Driver API). We use the driver API,
-//! not the runtime API, because that is what module loading + JIT requires and
-//! it is the smaller, stabler surface. Only the entry points DeepInfer needs
-//! are declared.
+//! Declarations transcribed from `cuda.h` (Driver API). We use the driver API, not the runtime API, because that is what module loading + JIT requires and it is the smaller, stabler surface. Only the entry points DeepInfer needs are declared.
 
 use std::ffi::c_void;
 
@@ -27,12 +24,10 @@ pub(crate) const ATTR_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
 pub(crate) const CU_INIT_FLAGS: u32 = 0;
 
 pub(crate) type FnCuInit = unsafe extern "C" fn(u32) -> CuResult;
-pub(crate) type FnCuGetErrorString =
-    unsafe extern "C" fn(CuResult, *mut *const std::ffi::c_char) -> CuResult;
+pub(crate) type FnCuGetErrorString = unsafe extern "C" fn(CuResult, *mut *const std::ffi::c_char) -> CuResult;
 pub(crate) type FnCuDeviceGetCount = unsafe extern "C" fn(*mut i32) -> CuResult;
 pub(crate) type FnCuDeviceGet = unsafe extern "C" fn(*mut i32, i32) -> CuResult;
-pub(crate) type FnCuDeviceGetName =
-    unsafe extern "C" fn(*mut std::ffi::c_char, i32, i32) -> CuResult;
+pub(crate) type FnCuDeviceGetName = unsafe extern "C" fn(*mut std::ffi::c_char, i32, i32) -> CuResult;
 pub(crate) type FnCuDeviceTotalMem = unsafe extern "C" fn(*mut usize, i32) -> CuResult;
 pub(crate) type FnCuDeviceGetAttribute = unsafe extern "C" fn(*mut i32, i32, i32) -> CuResult;
 pub(crate) type FnCuDeviceCanAccessPeer = unsafe extern "C" fn(*mut i32, i32, i32) -> CuResult;
@@ -47,30 +42,16 @@ pub(crate) type FnCuMemFree = unsafe extern "C" fn(DevicePtr) -> CuResult;
 pub(crate) type FnCuMemcpyHtoD = unsafe extern "C" fn(DevicePtr, *const c_void, usize) -> CuResult;
 pub(crate) type FnCuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, DevicePtr, usize) -> CuResult;
 pub(crate) type FnCuMemcpyDtoD = unsafe extern "C" fn(DevicePtr, DevicePtr, usize) -> CuResult;
-pub(crate) type FnCuMemcpyHtoDAsync =
-    unsafe extern "C" fn(DevicePtr, *const c_void, usize, Handle) -> CuResult;
-pub(crate) type FnCuMemcpyDtoHAsync =
-    unsafe extern "C" fn(*mut c_void, DevicePtr, usize, Handle) -> CuResult;
+pub(crate) type FnCuMemcpyHtoDAsync = unsafe extern "C" fn(DevicePtr, *const c_void, usize, Handle) -> CuResult;
+pub(crate) type FnCuMemcpyDtoHAsync = unsafe extern "C" fn(*mut c_void, DevicePtr, usize, Handle) -> CuResult;
 pub(crate) type FnCuMemcpyPeerAsync =
     unsafe extern "C" fn(DevicePtr, Handle, DevicePtr, Handle, usize, Handle) -> CuResult;
 pub(crate) type FnCuCtxEnablePeerAccess = unsafe extern "C" fn(Handle, u32) -> CuResult;
 pub(crate) type FnCuModuleLoadData = unsafe extern "C" fn(*mut Handle, *const c_void) -> CuResult;
 pub(crate) type FnCuModuleUnload = unsafe extern "C" fn(Handle) -> CuResult;
-pub(crate) type FnCuModuleGetFunction =
-    unsafe extern "C" fn(*mut Handle, Handle, *const std::ffi::c_char) -> CuResult;
-pub(crate) type FnCuLaunchKernel = unsafe extern "C" fn(
-    Handle,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    Handle,
-    *mut *mut c_void,
-    *mut c_void,
-) -> CuResult;
+pub(crate) type FnCuModuleGetFunction = unsafe extern "C" fn(*mut Handle, Handle, *const std::ffi::c_char) -> CuResult;
+pub(crate) type FnCuLaunchKernel =
+    unsafe extern "C" fn(Handle, u32, u32, u32, u32, u32, u32, u32, Handle, *mut *mut c_void, *mut c_void) -> CuResult;
 
 // ---- Events (cross-stream / cross-device ordering) -------------------------
 pub(crate) type FnCuEventCreate = unsafe extern "C" fn(*mut Handle, u32) -> CuResult;
@@ -81,18 +62,15 @@ pub(crate) type FnCuEventElapsedTime = unsafe extern "C" fn(*mut f32, Handle, Ha
 pub(crate) type FnCuStreamWaitEvent = unsafe extern "C" fn(Handle, Handle, u32) -> CuResult;
 
 // ---- Async device-to-device copy -------------------------------------------
-pub(crate) type FnCuMemcpyDtoDAsync =
-    unsafe extern "C" fn(DevicePtr, DevicePtr, usize, Handle) -> CuResult;
+pub(crate) type FnCuMemcpyDtoDAsync = unsafe extern "C" fn(DevicePtr, DevicePtr, usize, Handle) -> CuResult;
 
 // ---- CUDA Graphs (stream capture) ------------------------------------------
 pub(crate) type FnCuGraphDestroy = unsafe extern "C" fn(Handle) -> CuResult;
 /// `CUstreamCaptureMode`: 0 = GLOBAL, 1 = THREAD_LOCAL, 2 = RELAXED.
 pub(crate) type FnCuStreamBeginCapture = unsafe extern "C" fn(Handle, i32) -> CuResult;
 pub(crate) type FnCuStreamEndCapture = unsafe extern "C" fn(Handle, *mut Handle) -> CuResult;
-/// Present since CUDA 11.4; the arity-stable instantiation entry point
-/// (the plain `cuGraphInstantiate` symbol changed arity across versions).
-pub(crate) type FnCuGraphInstantiateWithFlags =
-    unsafe extern "C" fn(*mut Handle, Handle, u64) -> CuResult;
+/// Present since CUDA 11.4; the arity-stable instantiation entry point (the plain `cuGraphInstantiate` symbol changed arity across versions).
+pub(crate) type FnCuGraphInstantiateWithFlags = unsafe extern "C" fn(*mut Handle, Handle, u64) -> CuResult;
 pub(crate) type FnCuGraphLaunch = unsafe extern "C" fn(Handle, Handle) -> CuResult;
 pub(crate) type FnCuGraphExecDestroy = unsafe extern "C" fn(Handle) -> CuResult;
 
@@ -143,17 +121,14 @@ pub(crate) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 // ---- Inter-process memory handles -------------------------------------------
 /// `CUipcMemHandle`: 64 opaque bytes, returned by value.
 pub(crate) type IpcMemHandle = [u8; 64];
-pub(crate) type FnCuIpcGetMemHandle =
-    unsafe extern "C" fn(*mut IpcMemHandle, DevicePtr) -> CuResult;
-pub(crate) type FnCuIpcOpenMemHandle =
-    unsafe extern "C" fn(*mut DevicePtr, IpcMemHandle, u32) -> CuResult;
+pub(crate) type FnCuIpcGetMemHandle = unsafe extern "C" fn(*mut IpcMemHandle, DevicePtr) -> CuResult;
+pub(crate) type FnCuIpcOpenMemHandle = unsafe extern "C" fn(*mut DevicePtr, IpcMemHandle, u32) -> CuResult;
 /// `CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`.
 pub(crate) const CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: u32 = 1;
 
 /// `CU_EVENT_DEFAULT`.
 pub(crate) const CU_EVENT_DEFAULT: u32 = 0;
-/// `CU_STREAM_CAPTURE_MODE_RELAXED` — other threads may use the driver
-/// while this thread captures (the mode vLLM-class runtimes use).
+/// `CU_STREAM_CAPTURE_MODE_RELAXED` — other threads may use the driver while this thread captures (the mode vLLM-class runtimes use).
 pub(crate) const CU_STREAM_CAPTURE_MODE_RELAXED: i32 = 2;
 
 /// All CUDA driver entry points we need, bound to one open `libcuda`.
@@ -276,9 +251,7 @@ impl Cuda {
         let r = unsafe { (self.get_error_string)(code, &mut p) };
         if r == 0 && !p.is_null() {
             // SAFETY: vendor contract: points to a static NUL-terminated string.
-            unsafe { std::ffi::CStr::from_ptr(p) }
-                .to_string_lossy()
-                .into_owned()
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
         } else {
             format!("CUDA error {code}")
         }

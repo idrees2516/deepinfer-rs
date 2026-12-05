@@ -1,10 +1,6 @@
 //! DFly2 block-drafter benchmark: block-parallel drafting that
 //! **shares the target's KV and index** (arXiv:2611.34776) vs the
-//! DFlash block drafter projecting its own context — the sharing
-//! property this bench measures on the CPU golden reference (the
-//! drafter reads borrowed target rows and keeps no cache of its own;
-//! the device engines realize the same property as fused reads, and
-//! as the ~1.73x request capacity the paper reports at 32K).
+//! DFlash block drafter projecting its own context — the sharing property this bench measures on the CPU golden reference (the drafter reads borrowed target rows and keeps no cache of its own; the device engines realize the same property as fused reads, and as the ~1.73x request capacity the paper reports at 32K).
 //!
 //! ```text
 //! cargo run --release -p deepinfer-mtp --example dfly2_bench [-- hidden vocab layers keys k rounds]
@@ -13,9 +9,7 @@
 use std::time::Instant;
 
 use deepinfer_core::rng::Philox;
-use deepinfer_mtp::dfly2::{
-    Dfly2Config, Dfly2Conv, Dfly2Drafter, Dfly2Selector, Dfly2TieredHead, Selection, TargetKv,
-};
+use deepinfer_mtp::dfly2::{Dfly2Config, Dfly2Conv, Dfly2Drafter, Dfly2Selector, Dfly2TieredHead, Selection, TargetKv};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -33,19 +27,9 @@ fn main() {
         draft_layers: layers.max(1),
         kv_width: (hidden.max(2) + 32).min(2048),
         target_hidden: hidden.max(2),
-        conv: Dfly2Conv {
-            taps: 3,
-            group_size: 4,
-        },
-        selector: Dfly2Selector {
-            rank: 8,
-            top_k: 4,
-            svd_rank: None,
-        },
-        head: Dfly2TieredHead {
-            hi_dim: 16,
-            lo_dim: 64.min(vocab),
-        },
+        conv: Dfly2Conv { taps: 3, group_size: 4 },
+        selector: Dfly2Selector { rank: 8, top_k: 4, svd_rank: None },
+        head: Dfly2TieredHead { hi_dim: 16, lo_dim: 64.min(vocab) },
         candidates: 32,
         window: 0,
         rope_base: 10_000.0,
@@ -62,50 +46,24 @@ fn main() {
     let pools: Vec<Vec<f32>> = (0..cfg.draft_layers)
         .map(|l| {
             let rows = keys + 64 + l;
-            (0..rows * cfg.kv_width)
-                .map(|i| ((i % 97) as f32) * 0.002 - 0.09 + l as f32)
-                .collect()
+            (0..rows * cfg.kv_width).map(|i| ((i % 97) as f32) * 0.002 - 0.09 + l as f32).collect()
         })
         .collect();
     let anchor = (pools[0].len() / cfg.kv_width - 1) as u32;
     let selections: Vec<Vec<u32>> = (0..cfg.draft_layers)
         .map(|l| {
             let rows = pools[l].len() / cfg.kv_width;
-            (0..keys)
-                .map(|i| anchor - ((i as u32) % (rows as u32).min(anchor + 1)))
-                .collect()
+            (0..keys).map(|i| anchor - ((i as u32) % (rows as u32).min(anchor + 1))).collect()
         })
         .collect();
-    let embedding: Vec<f32> = (0..vocab * h)
-        .map(|i| ((i % 89) as f32) * 0.001 - 0.04)
-        .collect();
-    let anchor_hidden: Vec<f32> = (0..cfg.target_hidden)
-        .map(|i| (i as f32) * 0.003 - 0.2)
-        .collect();
+    let embedding: Vec<f32> = (0..vocab * h).map(|i| ((i % 89) as f32) * 0.001 - 0.04).collect();
+    let anchor_hidden: Vec<f32> = (0..cfg.target_hidden).map(|i| (i as f32) * 0.003 - 0.2).collect();
 
     // Warm-up + timed rounds.
     let run = |anchor_token: u32| {
-        let kvs: Vec<TargetKv<'_>> = pools
-            .iter()
-            .map(|p| TargetKv::new(p, cfg.kv_width).unwrap())
-            .collect();
-        let sels: Vec<Selection<'_>> = selections
-            .iter()
-            .map(|s| Selection {
-                anchor,
-                positions: s,
-            })
-            .collect();
-        drafter
-            .draft_block(
-                &embedding,
-                anchor_token,
-                &anchor_hidden,
-                &kvs,
-                &sels,
-                k.max(1),
-            )
-            .unwrap()
+        let kvs: Vec<TargetKv<'_>> = pools.iter().map(|p| TargetKv::new(p, cfg.kv_width).unwrap()).collect();
+        let sels: Vec<Selection<'_>> = selections.iter().map(|s| Selection { anchor, positions: s }).collect();
+        drafter.draft_block(&embedding, anchor_token, &anchor_hidden, &kvs, &sels, k.max(1)).unwrap()
     };
     for r in 0..2 {
         let _ = run((r as u32) % 8);
@@ -118,9 +76,5 @@ fn main() {
     }
     let dt = t0.elapsed();
     println!("dfly2 draft: {layers} layers x {keys} shared keys, block k={k}, {rounds} rounds");
-    println!(
-        "  total: {:.1?}  per round: {:.1?}  ({accepted_logits} drafted tokens)",
-        dt,
-        dt / rounds.max(1) as u32
-    );
+    println!("  total: {:.1?}  per round: {:.1?}  ({accepted_logits} drafted tokens)", dt, dt / rounds.max(1) as u32);
 }

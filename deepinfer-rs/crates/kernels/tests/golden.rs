@@ -1,10 +1,6 @@
 //! Golden tests: GPU kernels vs CPU references.
 //!
-//! Every test auto-skips (with a note) when no GPU is present. On hardware
-//! they compare against the CPU reference crates / naive transcriptions,
-//! using bit-exact expectations for elementwise math (codecs, RoPE, integer
-//! selections) and tolerances where reduction order legitimately differs
-//! (GEMM accumulation trees, softmax merges).
+//! Every test auto-skips (with a note) when no GPU is present. On hardware they compare against the CPU reference crates / naive transcriptions, using bit-exact expectations for elementwise math (codecs, RoPE, integer selections) and tolerances where reduction order legitimately differs (GEMM accumulation trees, softmax merges).
 
 use deepinfer_core::rng::Philox;
 use deepinfer_gpu::{Buffer, Stream};
@@ -91,9 +87,7 @@ fn golden_rope_and_conjugate() {
     let (half, row_len, rows) = (32usize, 512, 16);
     let rope = Rope::new(half * 2, RopeStyle::Interleaved, 10000.0, None, 1024).unwrap();
     let mut rng = Philox::new(12, 2);
-    let x: Vec<f32> = (0..rows * row_len)
-        .map(|_| rng.uniform_f32(-2.0, 2.0))
-        .collect();
+    let x: Vec<f32> = (0..rows * row_len).map(|_| rng.uniform_f32(-2.0, 2.0)).collect();
     let pos: Vec<u32> = (0..rows as u32).map(|i| i * 7 + 3).collect();
     let offset = row_len - half * 2;
     let mut cpu = x.clone();
@@ -102,13 +96,11 @@ fn golden_rope_and_conjugate() {
     let dx = upload_f32(&k, &x);
     let dpos = k.device().alloc_from(&pos).unwrap();
     let dcs = upload_f32(&k, rope.cos_sin_table());
-    k.rope(&dcs, &dpos, &dx, rows, row_len, offset, half, false, &s)
-        .unwrap();
+    k.rope(&dcs, &dpos, &dx, rows, row_len, offset, half, false, &s).unwrap();
     let after = download_f32(&k, &dx, rows * row_len);
     assert!(rel_err(&after, &cpu) < 1e-5, "rope apply mismatch");
     // Conjugate on the device-rotated buffer must restore the original.
-    k.rope(&dcs, &dpos, &dx, rows, row_len, offset, half, true, &s)
-        .unwrap();
+    k.rope(&dcs, &dpos, &dx, rows, row_len, offset, half, true, &s).unwrap();
     s.synchronize().unwrap();
     let rt = download_f32(&k, &dx, rows * row_len);
     assert!(rel_err(&rt, &x) < 1e-5, "rope round trip mismatch");
@@ -164,8 +156,7 @@ fn golden_gemm_fp8_and_grouped() {
     let db = k.device().alloc_from(&bq).unwrap();
     let dbsf = k.device().alloc_from(&bsf).unwrap();
     let dd = k.device().alloc(m * n * 4).unwrap();
-    k.gemm_fp8_nt(&da, &dasf, &db, &dbsf, &dd, m, n, kk, &s)
-        .unwrap();
+    k.gemm_fp8_nt(&da, &dasf, &db, &dbsf, &dd, m, n, kk, &s).unwrap();
     s.synchronize().unwrap();
     let out = download_f32(&k, &dd, m * n);
     let e = rel_err(&out, &ref_dense);
@@ -181,19 +172,14 @@ fn golden_gemm_fp8_and_grouped() {
     for (i, v) in m_indices.iter_mut().enumerate() {
         *v = (i / seg) as u32;
     }
-    let ref_grouped = m_grouped_fp8_gemm_nt_contiguous(
-        &a_pad, &asf_pad, &bq, &bsf, &m_indices, m_total, n, kk, groups,
-    )
-    .unwrap();
+    let ref_grouped =
+        m_grouped_fp8_gemm_nt_contiguous(&a_pad, &asf_pad, &bq, &bsf, &m_indices, m_total, n, kk, groups).unwrap();
     let dap = k.device().alloc_from(&a_pad).unwrap();
     let dasfp = k.device().alloc_from(&asf_pad).unwrap();
     let ddg = k.device().alloc(m_total * n * 4).unwrap();
     let offs: Vec<i32> = (0..=groups).map(|g| (g * seg) as i32).collect();
     let doffs = k.device().alloc_from(&offs).unwrap();
-    k.gemm_fp8_grouped_nt(
-        &dap, &dasfp, &db, &dbsf, &doffs, &ddg, m_total, n, kk, groups, &s,
-    )
-    .unwrap();
+    k.gemm_fp8_grouped_nt(&dap, &dasfp, &db, &dbsf, &doffs, &ddg, m_total, n, kk, groups, &s).unwrap();
     s.synchronize().unwrap();
     let outg = download_f32(&k, &ddg, m_total * n);
     let eg = rel_err(&outg, &ref_grouped);
@@ -204,8 +190,7 @@ fn golden_gemm_fp8_and_grouped() {
 fn golden_kv_encode() {
     let Some((k, s)) = setup() else { return };
     use deepinfer_fp8::{
-        dequantize_kv_cache_v41_fp4, dequantize_kv_cache_v41_fp8, quantize_kv_cache_v41_fp4,
-        quantize_kv_cache_v41_fp8,
+        dequantize_kv_cache_v41_fp4, dequantize_kv_cache_v41_fp8, quantize_kv_cache_v41_fp4, quantize_kv_cache_v41_fp8,
     };
     let tokens = 32usize;
     let mut rng = Philox::new(15, 5);
@@ -249,9 +234,7 @@ fn golden_kv_encode() {
     assert!(worst < 1e-6, "kv fp4 encode mismatch {worst}");
 }
 
-/// Naive decode reference over device-format rows (dequantized host-side),
-/// matching the FlashMLA contract: invalid indices skipped, online-softmax
-/// equivalent math, lse = m + log(l), no-valid -> 0 out / +inf lse.
+/// Naive decode reference over device-format rows (dequantized host-side), matching the FlashMLA contract: invalid indices skipped, online-softmax equivalent math, lse = m + log(l), no-valid -> 0 out / +inf lse.
 fn naive_decode(
     q: &[f32],
     rows: &[Vec<f32>],
@@ -326,9 +309,7 @@ fn golden_mla_decode_all_formats() {
     use deepinfer_fp8::{quantize_kv_cache_v41_fp4, quantize_kv_cache_v41_fp8};
     let (b, s_q, h, d, s_kv, topk) = (2usize, 1, 8, 512, 300, 256);
     let mut rng = Philox::new(16, 6);
-    let rows: Vec<Vec<f32>> = (0..s_kv)
-        .map(|_| (0..d).map(|_| rng.normal_f32()).collect())
-        .collect();
+    let rows: Vec<Vec<f32>> = (0..s_kv).map(|_| (0..d).map(|_| rng.normal_f32()).collect()).collect();
     let q: Vec<f32> = (0..b * s_q * h * d).map(|_| rng.normal_f32()).collect();
     let mut indices = vec![0i32; b * s_q * topk];
     for (i, v) in indices.iter_mut().enumerate() {
@@ -338,11 +319,7 @@ fn golden_mla_decode_all_formats() {
     let sm = 1.0f32 / (d as f32).sqrt();
     let sink: Vec<f32> = (0..h).map(|i| 0.05 * i as f32).collect();
 
-    for fmt in [
-        CacheFormat::F32,
-        CacheFormat::Fp8Group32,
-        CacheFormat::Fp4Group16,
-    ] {
+    for fmt in [CacheFormat::F32, CacheFormat::Fp8Group32, CacheFormat::Fp4Group16] {
         // Device bytes + host-visible dequantized rows.
         let (dev_bytes, dq_rows): (Vec<u8>, Vec<Vec<f32>>) = match fmt {
             CacheFormat::F32 => (
@@ -375,11 +352,7 @@ fn golden_mla_decode_all_formats() {
                     let row = quantize_kv_cache_v41_fp4(r).unwrap();
                     let mut back = [0.0f32; 512];
                     for i in 0..512 {
-                        let nib = if i % 2 == 0 {
-                            row[i / 2] & 0x0F
-                        } else {
-                            row[i / 2] >> 4
-                        };
+                        let nib = if i % 2 == 0 { row[i / 2] & 0x0F } else { row[i / 2] >> 4 };
                         back[i] = e2m1_to_f32(nib) * e4m3_to_f32(row[256 + i / 16]);
                     }
                     bytes.extend_from_slice(&row);
@@ -388,8 +361,7 @@ fn golden_mla_decode_all_formats() {
                 (bytes, dq)
             }
         };
-        let (ref_out, ref_lse) =
-            naive_decode(&q, &dq_rows, &indices, b, s_q, h, d, topk, sm, Some(&sink));
+        let (ref_out, ref_lse) = naive_decode(&q, &dq_rows, &indices, b, s_q, h, d, topk, sm, Some(&sink));
 
         let dq = upload_f32(&k, &q);
         let dcache = k.device().alloc_from(&dev_bytes).unwrap();
@@ -403,25 +375,9 @@ fn golden_mla_decode_all_formats() {
         let d_out = k.device().alloc(q.len() * 4).unwrap();
         let dlse = k.device().alloc(b * h * s_q * 4).unwrap();
         let splits = k
-            .mla_decode_partial(
-                &dq, &dcache, &d_idx, &dpm, &dpl, &dpo, b, s_q, h, d, topk, sm, fmt, s_kv, &s,
-            )
+            .mla_decode_partial(&dq, &dcache, &d_idx, &dpm, &dpl, &dpo, b, s_q, h, d, topk, sm, fmt, s_kv, &s)
             .unwrap();
-        k.mla_decode_combine(
-            &dpm,
-            &dpl,
-            &dpo,
-            Some(&dsink),
-            &d_out,
-            &dlse,
-            b,
-            s_q,
-            h,
-            d,
-            splits,
-            &s,
-        )
-        .unwrap();
+        k.mla_decode_combine(&dpm, &dpl, &dpo, Some(&dsink), &d_out, &dlse, b, s_q, h, d, splits, &s).unwrap();
         s.synchronize().unwrap();
         let out = download_f32(&k, &d_out, q.len());
         let e = rel_err(&out, &ref_out);
@@ -463,8 +419,7 @@ fn golden_moe_route_exact() {
     let dbias = upload_f32(&k, &w.gate_bias);
     let d_w = k.device().alloc(tokens * 8 * 4).unwrap();
     let d_i = k.device().alloc(tokens * 8 * 4).unwrap();
-    k.moe_route(&dz, Some(&dbias), &d_w, &d_i, tokens, 256, 8, &s)
-        .unwrap();
+    k.moe_route(&dz, Some(&dbias), &d_w, &d_i, tokens, 256, 8, &s).unwrap();
     let mut gw = vec![0.0f32; tokens * 8];
     let mut gi = vec![0i32; tokens * 8];
     s.synchronize().unwrap();
@@ -472,11 +427,7 @@ fn golden_moe_route_exact() {
     k.device().read(&d_i, &mut gi).unwrap();
     for t in 0..tokens {
         for kk in 0..8 {
-            assert_eq!(
-                gi[t * 8 + kk] as u32,
-                refs[t].topk_idx[kk],
-                "route idx mismatch t={t} k={kk}"
-            );
+            assert_eq!(gi[t * 8 + kk] as u32, refs[t].topk_idx[kk], "route idx mismatch t={t} k={kk}");
         }
         let w_err = rel_err(&gw[t * 8..(t + 1) * 8], &refs[t].topk_weights);
         assert!(w_err < 1e-4, "route weight err {w_err}");
@@ -491,11 +442,7 @@ fn golden_select_top_k_exact() {
     let mut rng = Philox::new(18, 8);
     let mut scores = vec![0.0f32; s_q * s_kv];
     for (i, v) in scores.iter_mut().enumerate() {
-        *v = if i % 97 == 0 {
-            f32::NEG_INFINITY
-        } else {
-            rng.normal_f32()
-        };
+        *v = if i % 97 == 0 { f32::NEG_INFINITY } else { rng.normal_f32() };
     }
     let cfg = LightningIndexerConfig {
         block_size: 64,
@@ -510,8 +457,7 @@ fn golden_select_top_k_exact() {
     let dca = k.device().alloc(s_q * cap * 8).unwrap();
     let dcb = k.device().alloc(s_q * cap * 8).unwrap();
     let d_out = k.device().alloc(s_q * 512 * 4).unwrap();
-    k.select_top_k(&ds, &dca, &dcb, cap, &d_out, s_q, s_kv, 64, 8, 512, &s)
-        .unwrap();
+    k.select_top_k(&ds, &dca, &dcb, cap, &d_out, s_q, s_kv, 64, 8, 512, &s).unwrap();
     let mut got = vec![0i32; s_q * 512];
     s.synchronize().unwrap();
     k.device().read(&d_out, &mut got).unwrap();
@@ -551,11 +497,8 @@ fn golden_moe_dispatch_combine_roundtrip() {
     // padding per expert segment.
     let cap_rows = tokens * kk + e * 128;
     let perm = k.device().alloc(cap_rows * hidden * 4).unwrap();
-    let m_total = k
-        .moe_dispatch(
-            &dx, &d_idx, &counts, &offsets, &rankc, &perm, &map, tokens, hidden, kk, e, 128, &s,
-        )
-        .unwrap();
+    let m_total =
+        k.moe_dispatch(&dx, &d_idx, &counts, &offsets, &rankc, &perm, &map, tokens, hidden, kk, e, 128, &s).unwrap();
     // "Expert compute" stand-in: double every permuted row (host round trip
     // keeps the test self-contained).
     let mut perm_host = vec![0.0f32; m_total * hidden];
@@ -566,8 +509,7 @@ fn golden_moe_dispatch_combine_roundtrip() {
     }
     let d_perm_out = k.device().alloc_from(&perm_host).unwrap();
     let dy = k.device().alloc(tokens * hidden * 4).unwrap();
-    k.moe_combine(&d_perm_out, &map, &d_w, &dy, tokens, hidden, kk, &s)
-        .unwrap();
+    k.moe_combine(&d_perm_out, &map, &d_w, &dy, tokens, hidden, kk, &s).unwrap();
     s.synchronize().unwrap();
     let y = download_f32(&k, &dy, tokens * hidden);
     let e_err = rel_err(&y, &ref_y);

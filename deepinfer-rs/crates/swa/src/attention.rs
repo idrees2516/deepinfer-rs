@@ -1,21 +1,11 @@
 //! Sliding-window causal attention over YOCO decoder KV rows.
 //!
-//! In YOCO ("You Only Cache Once", Sun et al., arXiv:2405.05254) the
-//! self-attention half of the decoder consumes keys/values only inside a
-//! sliding window of the most recent positions; DeepInfer ships this as
-//! the SWA decoder layers fed by the bounded KV replay (upstream README:
-//! "YOCO SWA bounded replay"). This module is the CPU-reference kernel
-//! [`swa_attention`]: for every query it selects the causal,
-//! within-window keys and applies a numerically stable (max-subtracted)
-//! softmax, accumulating in ascending key order so that the same inputs
-//! always produce bit-identical outputs.
+//! In YOCO ("You Only Cache Once", Sun et al., arXiv:2405.05254) the self-attention half of the decoder consumes keys/values only inside a sliding window of the most recent positions; DeepInfer ships this as the SWA decoder layers fed by the bounded KV replay (upstream README: "YOCO SWA bounded replay"). This module is the CPU-reference kernel [`swa_attention`]: for every query it selects the causal, within-window keys and applies a numerically stable (max-subtracted) softmax, accumulating in ascending key order so that the same inputs always produce bit-identical outputs.
 
 use deepinfer_core::math::dot;
 use deepinfer_core::{ensure, Error, Result};
 
-/// Computes sliding-window causal attention of a query block against
-/// windowed KV rows (YOCO decoder self-attention; Sun et al.,
-/// arXiv:2405.05254).
+/// Computes sliding-window causal attention of a query block against windowed KV rows (YOCO decoder self-attention; Sun et al., arXiv:2405.05254).
 ///
 /// * `q` — `[s_q, h, d]` row-major query block; query `i` sits at the
 ///   absolute position `q_offset + i`.
@@ -30,15 +20,9 @@ use deepinfer_core::{ensure, Error, Result};
 ///   everything.
 /// * `sm_scale` — softmax scale (typically `1/sqrt(d)`).
 ///
-/// Returns the `[s_q, h, d]` output: for each query/head the softmax over
-/// that query's valid key set applied to the `kv` rows, with the
-/// weighted sum accumulated in ascending `j` order and rescaled once at
-/// the end (flash-attention style). Queries with no valid keys produce
-/// zero rows. Non-finite `q` / `kv` / `sm_scale` values propagate
-/// deterministically (garbage in, garbage out), matching upstream kernels.
+/// Returns the `[s_q, h, d]` output: for each query/head the softmax over that query's valid key set applied to the `kv` rows, with the weighted sum accumulated in ascending `j` order and rescaled once at the end (flash-attention style). Queries with no valid keys produce zero rows. Non-finite `q` / `kv` / `sm_scale` values propagate deterministically (garbage in, garbage out), matching upstream kernels.
 ///
-/// Determinism: sequential `j` and `k` accumulation, `f32` throughout —
-/// identical inputs give bit-identical outputs.
+/// Determinism: sequential `j` and `k` accumulation, `f32` throughout — identical inputs give bit-identical outputs.
 ///
 /// # Errors
 /// * [`Error::DimensionMismatch`] when `q.len() != s_q * h * d` or
@@ -61,12 +45,7 @@ pub fn swa_attention(
     let q_len = s_q
         .checked_mul(h)
         .and_then(|x| x.checked_mul(d))
-        .ok_or_else(|| {
-            Error::DimensionMismatch(format!(
-                "s_q ({}) * h ({}) * d ({}) overflows usize",
-                s_q, h, d
-            ))
-        })?;
+        .ok_or_else(|| Error::DimensionMismatch(format!("s_q ({}) * h ({}) * d ({}) overflows usize", s_q, h, d)))?;
     ensure!(
         q.len() == q_len,
         DimensionMismatch,
@@ -78,9 +57,9 @@ pub fn swa_attention(
         q_len
     );
     let n_kv = kv_positions.len();
-    let kv_len = n_kv.checked_mul(d).ok_or_else(|| {
-        Error::DimensionMismatch(format!("n_kv ({}) * d ({}) overflows usize", n_kv, d))
-    })?;
+    let kv_len = n_kv
+        .checked_mul(d)
+        .ok_or_else(|| Error::DimensionMismatch(format!("n_kv ({}) * d ({}) overflows usize", n_kv, d)))?;
     ensure!(
         kv.len() == kv_len,
         DimensionMismatch,
@@ -169,9 +148,7 @@ mod tests {
     use deepinfer_core::rng::Philox;
     use deepinfer_core::Error;
 
-    /// Naive dense reference: direct per-key causal+window test, `f64`
-    /// arithmetic, max-subtracted softmax with per-key normalization.
-    /// Deliberately structured differently from the implementation.
+    /// Naive dense reference: direct per-key causal+window test, `f64` arithmetic, max-subtracted softmax with per-key normalization. Deliberately structured differently from the implementation.
     #[allow(clippy::too_many_arguments)]
     fn dense_reference(
         q: &[f32],
@@ -259,12 +236,10 @@ mod tests {
         let out = swa_attention(&[1.0f32; 6], &[], &[], 10, 2, 3, 1, 8, 1.0).unwrap();
         assert_eq!(out, vec![0.0f32; 6]);
         // (b) keys only in the future of every query.
-        let out =
-            swa_attention(&[1.0f32; 2], &[1.0f32, 2.0f32], &[50], 10, 1, 1, 2, 8, 1.0).unwrap();
+        let out = swa_attention(&[1.0f32; 2], &[1.0f32, 2.0f32], &[50], 10, 1, 1, 2, 8, 1.0).unwrap();
         assert_eq!(out, vec![0.0f32, 0.0f32]);
         // (c) keys too far in the past.
-        let out =
-            swa_attention(&[1.0f32; 2], &[1.0f32, 2.0f32], &[0], 100, 1, 1, 2, 8, 1.0).unwrap();
+        let out = swa_attention(&[1.0f32; 2], &[1.0f32, 2.0f32], &[0], 100, 1, 1, 2, 8, 1.0).unwrap();
         assert_eq!(out, vec![0.0f32, 0.0f32]);
         // (d) window == 0 masks everything, even the query's own position.
         let out = swa_attention(&[1.0f32; 2], &[1.0f32, 2.0f32], &[5], 5, 1, 1, 2, 0, 1.0).unwrap();
@@ -336,8 +311,7 @@ mod tests {
                 let base = (i * h + head) * d;
                 qh.extend_from_slice(&q[base..base + d]);
             }
-            let want =
-                swa_attention(&qh, &kv, &positions, q_offset, s_q, 1, d, window, 0.5).unwrap();
+            let want = swa_attention(&qh, &kv, &positions, q_offset, s_q, 1, d, window, 0.5).unwrap();
             for i in 0..s_q {
                 let base = (i * h + head) * d;
                 assert_eq!(&out[base..base + d], &want[i * d..i * d + d], "head {head}");
@@ -419,39 +393,10 @@ mod tests {
             }
             let q = random_vec(rng, s_q * h * d, 1.5);
             let kv = random_vec(rng, n_kv * d, 1.5);
-            let sm_scale = if _i % 2 == 0 {
-                1.0
-            } else {
-                rng.uniform_f32(0.1, 1.0)
-            };
-            let got = swa_attention(
-                &q,
-                &kv,
-                &kv_positions,
-                q_offset,
-                s_q,
-                h,
-                d,
-                window,
-                sm_scale,
-            )?;
-            let want = dense_reference(
-                &q,
-                &kv,
-                &kv_positions,
-                q_offset,
-                s_q,
-                h,
-                d,
-                window,
-                sm_scale,
-            );
-            assert_close_slice(
-                &got,
-                &want,
-                1e-4,
-                "swa_attention vs dense window-mask reference",
-            );
+            let sm_scale = if _i % 2 == 0 { 1.0 } else { rng.uniform_f32(0.1, 1.0) };
+            let got = swa_attention(&q, &kv, &kv_positions, q_offset, s_q, h, d, window, sm_scale)?;
+            let want = dense_reference(&q, &kv, &kv_positions, q_offset, s_q, h, d, window, sm_scale);
+            assert_close_slice(&got, &want, 1e-4, "swa_attention vs dense window-mask reference");
             Ok(())
         });
     }

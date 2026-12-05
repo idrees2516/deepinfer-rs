@@ -1,8 +1,6 @@
-//! Configuration and storage accounting for the M4 (MiniMax-M4) serving
-//! lane — MSA2 (arXiv:2612.08765 §2.1) and MFlashKV (§3.3.2).
+//! Configuration and storage accounting for the M4 (MiniMax-M4) serving lane — MSA2 (arXiv:2612.08765 §2.1) and MFlashKV (§3.3.2).
 //!
-//! The [`Msa2Config`] carries the M4 operating points verbatim from the
-//! paper:
+//! The [`Msa2Config`] carries the M4 operating points verbatim from the paper:
 //!
 //! * **Main Branch** — shared-KV MQA: `H_q = 128` query heads share a
 //!   single KV head (`H_kv = 1`) of `d_h = 256`; RoPE rotates the first
@@ -21,14 +19,7 @@
 //!
 //! ## Storage accounting (§3.1 / §3.3.2)
 //!
-//! At 8-bit precision the per-token per-layer KV footprint is the
-//! 256-dim shared vector plus the 4×-compressed 128-dim index key:
-//! `256 + 128/4 = 288` bytes. A 16-token block of the shared KV is
-//! `16 × 256 = 4096` bytes — exactly one 4 KiB SSD page, eliminating
-//! read amplification. The compressed index stays resident in HBM. At
-//! the 1M-token context, 16-token blocks yield 65,536 candidates whose
-//! block IDs fit in 16 bits — the packed-u32 TopK constraint
-//! ([`Msa2Config::max_blocks`]).
+//! At 8-bit precision the per-token per-layer KV footprint is the 256-dim shared vector plus the 4×-compressed 128-dim index key: `256 + 128/4 = 288` bytes. A 16-token block of the shared KV is `16 × 256 = 4096` bytes — exactly one 4 KiB SSD page, eliminating read amplification. The compressed index stays resident in HBM. At the 1M-token context, 16-token blocks yield 65,536 candidates whose block IDs fit in 16 bits — the packed-u32 TopK constraint ([`Msa2Config::max_blocks`]).
 
 use deepinfer_core::rope::RopeStyle;
 use deepinfer_core::{ensure, Result};
@@ -44,8 +35,7 @@ pub struct Msa2Config {
     pub kv_heads: usize,
     /// Main-Branch head dim `d_h` (M4: 256).
     pub head_dim: usize,
-    /// Rotary dims `d_R` of each main head (M4: 64); the value is the
-    /// rotary-free tail `d_h - d_R`.
+    /// Rotary dims `d_R` of each main head (M4: 64); the value is the rotary-free tail `d_h - d_R`.
     pub rotary_dim: usize,
     /// Index query heads `H_I` (M4: 16).
     pub index_heads: usize,
@@ -63,29 +53,21 @@ pub struct Msa2Config {
     pub lookahead: usize,
     /// RoPE base `theta`.
     pub rope_base: f64,
-    /// Rotary pairing layout (modeling choice: rotate-half / "neox",
-    /// the Llama/DeepSeek convention; the paper does not pin the
-    /// pairing).
+    /// Rotary pairing layout (modeling choice: rotate-half / "neox", the Llama/DeepSeek convention; the paper does not pin the pairing).
     pub rope_style: RopeStyle,
-    /// Sink blocks always selected: the first block of the sequence
-    /// (M4: 1).
+    /// Sink blocks always selected: the first block of the sequence (M4: 1).
     pub sink_blocks: usize,
-    /// Local blocks always selected: the query's own block and the
-    /// `local_blocks - 1` preceding it (M4: 1).
+    /// Local blocks always selected: the query's own block and the `local_blocks - 1` preceding it (M4: 1).
     pub local_blocks: usize,
     /// RoPE position cache size (positions `[0, max_position)`).
     pub max_position: usize,
 }
 
 impl Msa2Config {
-    /// The M4 operating point for a model with the given hidden size
-    /// (7168 in the paper, §4.2: 68 layers, first four dense, all
-    /// attention layers MSA2 with the first two layers omitting
-    /// lookahead).
+    /// The M4 operating point for a model with the given hidden size (7168 in the paper, §4.2: 68 layers, first four dense, all attention layers MSA2 with the first two layers omitting lookahead).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] when `hidden_size`
-    /// or `max_position` is zero.
+    /// [`deepinfer_core::Error::InvalidArgument`] when `hidden_size` or `max_position` is zero.
     pub fn m4_default(hidden_size: usize, max_position: usize) -> Result<Self> {
         let cfg = Msa2Config {
             hidden_size,
@@ -113,16 +95,9 @@ impl Msa2Config {
     /// Field validation (the shared front of every entry point).
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] on a non-positive
-    /// field, an odd rotary dim, `d_R > d_h`, `W` that does not divide
-    /// `B_k` (the paper's aligned 4-per-16 layout), a `B_k` that
-    /// cannot tile the pages, or `m == 0`.
+    /// [`deepinfer_core::Error::InvalidArgument`] on a non-positive field, an odd rotary dim, `d_R > d_h`, `W` that does not divide `B_k` (the paper's aligned 4-per-16 layout), a `B_k` that cannot tile the pages, or `m == 0`.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.hidden_size >= 1,
-            InvalidArgument,
-            "hidden_size must be >= 1"
-        );
+        ensure!(self.hidden_size >= 1, InvalidArgument, "hidden_size must be >= 1");
         ensure!(self.q_heads >= 1, InvalidArgument, "q_heads must be >= 1");
         ensure!(self.kv_heads >= 1, InvalidArgument, "kv_heads must be >= 1");
         ensure!(
@@ -138,12 +113,7 @@ impl Msa2Config {
             self.kv_heads
         );
         ensure!(self.head_dim >= 1, InvalidArgument, "head_dim must be >= 1");
-        ensure!(
-            self.rotary_dim % 2 == 0,
-            InvalidArgument,
-            "rotary_dim must be even (got {})",
-            self.rotary_dim
-        );
+        ensure!(self.rotary_dim % 2 == 0, InvalidArgument, "rotary_dim must be even (got {})", self.rotary_dim);
         ensure!(
             self.rotary_dim <= self.head_dim,
             InvalidArgument,
@@ -151,16 +121,8 @@ impl Msa2Config {
             self.rotary_dim,
             self.head_dim
         );
-        ensure!(
-            self.index_heads >= 1,
-            InvalidArgument,
-            "index_heads must be >= 1"
-        );
-        ensure!(
-            self.index_dim >= 1,
-            InvalidArgument,
-            "index_dim must be >= 1"
-        );
+        ensure!(self.index_heads >= 1, InvalidArgument, "index_heads must be >= 1");
+        ensure!(self.index_dim >= 1, InvalidArgument, "index_dim must be >= 1");
         ensure!(
             self.index_rotary_dim % 2 == 0,
             InvalidArgument,
@@ -174,21 +136,9 @@ impl Msa2Config {
             self.index_rotary_dim,
             self.index_dim
         );
-        ensure!(
-            self.block_size >= 1,
-            InvalidArgument,
-            "block_size must be >= 1"
-        );
-        ensure!(
-            self.topk_blocks >= 1,
-            InvalidArgument,
-            "topk_blocks must be >= 1"
-        );
-        ensure!(
-            self.compress_window >= 1,
-            InvalidArgument,
-            "compress_window must be >= 1"
-        );
+        ensure!(self.block_size >= 1, InvalidArgument, "block_size must be >= 1");
+        ensure!(self.topk_blocks >= 1, InvalidArgument, "topk_blocks must be >= 1");
+        ensure!(self.compress_window >= 1, InvalidArgument, "compress_window must be >= 1");
         ensure!(
             self.block_size % self.compress_window == 0,
             InvalidArgument,
@@ -196,11 +146,7 @@ impl Msa2Config {
             self.compress_window,
             self.block_size
         );
-        ensure!(
-            self.lookahead >= 1,
-            InvalidArgument,
-            "lookahead must be >= 1 (M4: 2)"
-        );
+        ensure!(self.lookahead >= 1, InvalidArgument, "lookahead must be >= 1 (M4: 2)");
         ensure!(
             self.sink_blocks <= self.topk_blocks,
             InvalidArgument,
@@ -215,16 +161,8 @@ impl Msa2Config {
             self.local_blocks,
             self.topk_blocks
         );
-        ensure!(
-            self.max_position >= 1,
-            InvalidArgument,
-            "max_position must be >= 1"
-        );
-        ensure!(
-            self.rope_base > 1.0,
-            InvalidArgument,
-            "rope_base must exceed 1.0"
-        );
+        ensure!(self.max_position >= 1, InvalidArgument, "max_position must be >= 1");
+        ensure!(self.rope_base > 1.0, InvalidArgument, "rope_base must exceed 1.0");
         Ok(())
     }
 
@@ -238,8 +176,7 @@ impl Msa2Config {
         self.q_heads / self.kv_heads
     }
 
-    /// Compressed index keys per 16-token block
-    /// `B_k / W` (M4: 4).
+    /// Compressed index keys per 16-token block `B_k / W` (M4: 4).
     pub fn compressed_per_block(&self) -> usize {
         self.block_size / self.compress_window
     }
@@ -249,21 +186,17 @@ impl Msa2Config {
         self.topk_blocks * self.block_size
     }
 
-    /// The packed-u32 TopK block-ID capacity: 16-bit block IDs
-    /// (M4: 65,536 blocks = 1,048,576 tokens at `B_k = 16`).
+    /// The packed-u32 TopK block-ID capacity: 16-bit block IDs (M4: 65,536 blocks = 1,048,576 tokens at `B_k = 16`).
     pub fn max_blocks(&self) -> usize {
         1usize << 16
     }
 
-    /// Per-token per-layer KV bytes at 8-bit precision: the shared
-    /// `d_h`-dim vector plus the `W`-compressed `d_I`-dim index key
-    /// (M4: `256 + 32 = 288`).
+    /// Per-token per-layer KV bytes at 8-bit precision: the shared `d_h`-dim vector plus the `W`-compressed `d_I`-dim index key (M4: `256 + 32 = 288`).
     pub fn kv_bytes_per_token_per_layer(&self) -> usize {
         self.kv_heads * self.head_dim + self.index_dim / self.compress_window
     }
 
-    /// Bytes of one paged KV block at 8-bit precision — one 4 KiB SSD
-    /// page per `(layer, block)` (M4: `16 × 256 = 4096`).
+    /// Bytes of one paged KV block at 8-bit precision — one 4 KiB SSD page per `(layer, block)` (M4: `16 × 256 = 4096`).
     pub fn page_bytes(&self) -> usize {
         self.block_size * self.kv_heads * self.head_dim
     }
@@ -321,55 +254,18 @@ mod tests {
         assert!(Msa2Config::m4_default(0, 8).is_err());
         assert!(Msa2Config::m4_default(8, 0).is_err());
         // Odd rotary dim.
-        assert!(Msa2Config {
-            rotary_dim: 63,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { rotary_dim: 63, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // Rotary wider than the head.
-        assert!(Msa2Config {
-            rotary_dim: 512,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { rotary_dim: 512, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // Unaligned compression (3 does not divide 16).
-        assert!(Msa2Config {
-            compress_window: 3,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { compress_window: 3, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // Zero lookahead.
-        assert!(Msa2Config {
-            lookahead: 0,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { lookahead: 0, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // GQA (kv_heads = 2) is out of scope: MSA2 is full MQA.
-        assert!(Msa2Config {
-            kv_heads: 2,
-            q_heads: 128,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { kv_heads: 2, q_heads: 128, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // Forced blocks beyond the budget.
-        assert!(Msa2Config {
-            sink_blocks: 200,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { sink_blocks: 200, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // Q/KV not integral.
-        assert!(Msa2Config {
-            q_heads: 96,
-            kv_heads: 5,
-            ..Msa2Config::m4_default(8, 8).unwrap()
-        }
-        .validate()
-        .is_err());
+        assert!(Msa2Config { q_heads: 96, kv_heads: 5, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
     }
 }

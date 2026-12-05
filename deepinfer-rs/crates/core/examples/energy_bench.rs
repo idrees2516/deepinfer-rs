@@ -1,7 +1,4 @@
-//! E1 energy-lane overhead benchmark: the NLL energy pass over a
-//! vocabulary-sized row — the whole per-token cost the lane adds
-//! (one stabilizing max pass + one exp-sum pass; the sampling argmax
-//! itself is the baseline the engine already pays).
+//! E1 energy-lane overhead benchmark: the NLL energy pass over a vocabulary-sized row — the whole per-token cost the lane adds (one stabilizing max pass + one exp-sum pass; the sampling argmax itself is the baseline the engine already pays).
 //!
 //! ```text
 //! cargo run --release -p deepinfer-core --example energy_bench [-- vocab iters]

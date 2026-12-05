@@ -1,33 +1,10 @@
 //! Regex front-end (full-match semantics).
 //!
-//! Compiles the practical regex subset used for structured-output
-//! constraints (XGrammar, `xgrammar/regex.cpp`, compiles the same
-//! subset through its EBNF backend) into the shared Thompson NFA.
-//! Matching is **full-match**: a pattern matches a subject iff the
-//! entire byte string of the subject is matched (as if wrapped in
-//! `^(?:pattern)$`). Because of this, anchors `^` and `$` are accepted
-//! and treated as no-ops, and greedy vs lazy quantifiers denote the
-//! same language — a trailing `?` after a quantifier (lazy marker) is
-//! accepted and ignored.
+//! Compiles the practical regex subset used for structured-output constraints (XGrammar, `xgrammar/regex.cpp`, compiles the same subset through its EBNF backend) into the shared Thompson NFA. Matching is **full-match**: a pattern matches a subject iff the entire byte string of the subject is matched (as if wrapped in `^(?:pattern)$`). Because of this, anchors `^` and `$` are accepted and treated as no-ops, and greedy vs lazy quantifiers denote the same language — a trailing `?` after a quantifier (lazy marker) is accepted and ignored.
 //!
-//! Supported: literals with escapes (`\n \t \r \\ \. \* \+ \? \( \)
-//! \[ \] \{ \} \| \^ \$ \- \/` and any other escaped ASCII punctuation,
-//! `\d \D \w \W \s \S`, `\xHH`, `\uXXXX` decoded to UTF-8 bytes), `.`
-//! (any byte but `\n`), classes `[...]` with ranges, negation and the
-//! same escapes, alternation, capturing/non-capturing groups (treated
-//! identically), quantifiers `* + ? {m} {m,} {m,n}` (caps as for EBNF:
-//! counts are limited to [`crate::GrammarLimits::max_count`] and
-//! `{m,}` means `{m, min(m + 2048, max_count)}`).
+//! Supported: literals with escapes (`\n \t \r \\ \. \* \+ \? \( \) \[ \] \{ \} \| \^ \$ \- \/` and any other escaped ASCII punctuation, `\d \D \w \W \s \S`, `\xHH`, `\uXXXX` decoded to UTF-8 bytes), `.` (any byte but `\n`), classes `[...]` with ranges, negation and the same escapes, alternation, capturing/non-capturing groups (treated identically), quantifiers `* + ? {m} {m,} {m,n}` (caps as for EBNF: counts are limited to [`crate::GrammarLimits::max_count`] and `{m,}` means `{m, min(m + 2048, max_count)}`).
 //!
-//! Rejected with a clear `Error::Grammar`: backreferences `\1`..`\9`
-//! (and `\0`), word boundaries `\b`/`\B`, lookahead/lookbehind
-//! (`(?=`, `(?!`, `(?<=`, `(?<!`), named groups `(?P<...>`, atomic
-//! groups `(?>`, inline flags `(?i` and any other `(?` group except
-//! `(?:`, possessive quantifier modifiers (`a*+`, `a++`, `a?+`,
-//! `{m,n}+` — their match language differs from the greedy ones, so
-//! silently treating them as greedy would be unsound), and `\uXXXX`
-//! surrogate code points. The empty pattern matches only the empty
-//! string.
+//! Rejected with a clear `Error::Grammar`: backreferences `\1`..`\9` (and `\0`), word boundaries `\b`/`\B`, lookahead/lookbehind (`(?=`, `(?!`, `(?<=`, `(?<!`), named groups `(?P<...>`, atomic groups `(?>`, inline flags `(?i` and any other `(?` group except `(?:`, possessive quantifier modifiers (`a*+`, `a++`, `a?+`, `{m,n}+` — their match language differs from the greedy ones, so silently treating them as greedy would be unsound), and `\uXXXX` surrogate code points. The empty pattern matches only the empty string.
 
 use crate::ebnf::{lower_ast_no_rules, Ast};
 use crate::nfa::{ClassSet, Nfa, NfaBuilder};
@@ -85,9 +62,7 @@ fn shorthand_set(c: u8) -> ClassSet {
     s
 }
 
-/// Parses one escape sequence outside a class. Returns either a byte
-/// literal, a shorthand class, or (for `\uXXXX`) a multi-byte UTF-8
-/// literal.
+/// Parses one escape sequence outside a class. Returns either a byte literal, a shorthand class, or (for `\uXXXX`) a multi-byte UTF-8 literal.
 enum Escaped {
     /// A single literal byte.
     Byte(u8),
@@ -100,14 +75,10 @@ enum Escaped {
 fn parse_escape(cur: &mut Cur<'_>) -> Result<Escaped> {
     let start = cur.pos;
     let Some(b'\\') = cur.bump() else {
-        return Err(Error::Grammar(format!(
-            "expected an escape at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("expected an escape at offset {start}")));
     };
     let Some(c) = cur.bump() else {
-        return Err(Error::Grammar(format!(
-            "unterminated escape at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("unterminated escape at offset {start}")));
     };
     match c {
         b'n' => Ok(Escaped::Byte(b'\n')),
@@ -120,29 +91,23 @@ fn parse_escape(cur: &mut Cur<'_>) -> Result<Escaped> {
             Ok(Escaped::Class(s))
         }
         b'x' => {
-            let h1 = cur.bump().and_then(hex_val).ok_or_else(|| {
-                Error::Grammar(format!(
-                    "\\xHH expects two hex digits at offset {}",
-                    cur.pos
-                ))
-            })?;
-            let h2 = cur.bump().and_then(hex_val).ok_or_else(|| {
-                Error::Grammar(format!(
-                    "\\xHH expects two hex digits at offset {}",
-                    cur.pos
-                ))
-            })?;
+            let h1 = cur
+                .bump()
+                .and_then(hex_val)
+                .ok_or_else(|| Error::Grammar(format!("\\xHH expects two hex digits at offset {}", cur.pos)))?;
+            let h2 = cur
+                .bump()
+                .and_then(hex_val)
+                .ok_or_else(|| Error::Grammar(format!("\\xHH expects two hex digits at offset {}", cur.pos)))?;
             Ok(Escaped::Byte(((h1 << 4) | h2) as u8))
         }
         b'u' => {
             let mut cp: u32 = 0;
             for _ in 0..4 {
-                let h = cur.bump().and_then(hex_val).ok_or_else(|| {
-                    Error::Grammar(format!(
-                        "\\uXXXX expects four hex digits at offset {}",
-                        cur.pos
-                    ))
-                })?;
+                let h = cur
+                    .bump()
+                    .and_then(hex_val)
+                    .ok_or_else(|| Error::Grammar(format!("\\uXXXX expects four hex digits at offset {}", cur.pos)))?;
                 cp = (cp << 4) | h;
             }
             ensure!(
@@ -150,28 +115,21 @@ fn parse_escape(cur: &mut Cur<'_>) -> Result<Escaped> {
                 Grammar,
                 "\\u{cp:04X} is a surrogate code point; lone surrogate escapes are not valid UTF-8 (offset {start})"
             );
-            let ch = char::from_u32(cp).ok_or_else(|| {
-                Error::Grammar(format!("invalid \\uXXXX code point at offset {start}"))
-            })?;
+            let ch = char::from_u32(cp)
+                .ok_or_else(|| Error::Grammar(format!("invalid \\uXXXX code point at offset {start}")))?;
             let mut buf = [0u8; 4];
             Ok(Escaped::Utf8(ch.encode_utf8(&mut buf).as_bytes().to_vec()))
         }
         c if c.is_ascii_digit() => Err(Error::Grammar(format!(
             "backreference '\\{c}' is not supported (offset {start}); only the regular subset is compiled"
         ))),
-        b'b' | b'B' => Err(Error::Grammar(format!(
-            "word boundary '\\{c}' is not supported (offset {start})"
-        ))),
+        b'b' | b'B' => Err(Error::Grammar(format!("word boundary '\\{c}' is not supported (offset {start})"))),
         c if is_ascii_punct(c) => Ok(Escaped::Byte(c)),
-        other => Err(Error::Grammar(format!(
-            "unsupported escape '\\{}' at offset {}",
-            other as char, start
-        ))),
+        other => Err(Error::Grammar(format!("unsupported escape '\\{}' at offset {}", other as char, start))),
     }
 }
 
-/// Parses a class endpoint: a raw byte or an escape. Shorthand escapes
-/// inside classes are returned as `Class` for union/negation handling.
+/// Parses a class endpoint: a raw byte or an escape. Shorthand escapes inside classes are returned as `Class` for union/negation handling.
 enum ClassItem {
     /// A single byte (from a raw byte, a simple escape or `\xHH`).
     Byte(u8),
@@ -192,15 +150,11 @@ fn parse_class_item(cur: &mut Cur<'_>) -> Result<ClassItem> {
     } else if let Some(b) = cur.bump() {
         Ok(ClassItem::Byte(b))
     } else {
-        Err(Error::Grammar(format!(
-            "unterminated character class at offset {}",
-            cur.pos
-        )))
+        Err(Error::Grammar(format!("unterminated character class at offset {}", cur.pos)))
     }
 }
 
-/// Parses `[...]` / `[^...]`. A `]` as the first item is a literal `]`;
-/// a `-` at the start or end of the item list is a literal `-`.
+/// Parses `[...]` / `[^...]`. A `]` as the first item is a literal `]`; a `-` at the start or end of the item list is a literal `-`.
 fn parse_class(cur: &mut Cur<'_>) -> Result<Ast> {
     let start = cur.pos;
     cur.bump(); // '['
@@ -214,11 +168,7 @@ fn parse_class(cur: &mut Cur<'_>) -> Result<Ast> {
     let mut first = true;
     loop {
         match cur.peek() {
-            None => {
-                return Err(Error::Grammar(format!(
-                    "unterminated character class at offset {start}"
-                )))
-            }
+            None => return Err(Error::Grammar(format!("unterminated character class at offset {start}"))),
             Some(b']') if !first => {
                 cur.pos += 1;
                 break;
@@ -265,9 +215,7 @@ fn parse_class(cur: &mut Cur<'_>) -> Result<Ast> {
         }
     }
     if set.is_empty() {
-        return Err(Error::Grammar(format!(
-            "empty character class at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("empty character class at offset {start}")));
     }
     if negated {
         set.negate();
@@ -285,11 +233,7 @@ fn parse_counted(cur: &mut Cur<'_>, max_count: u32) -> Result<(u32, Option<u32>)
         cur.pos += 1;
         return Ok((m, Some(m)));
     }
-    ensure!(
-        cur.peek() == Some(b','),
-        Grammar,
-        "invalid repetition '{{...}}' at offset {start}: expected ',' or '}}'"
-    );
+    ensure!(cur.peek() == Some(b','), Grammar, "invalid repetition '{{...}}' at offset {start}: expected ',' or '}}'");
     cur.pos += 1;
     if cur.peek() == Some(b'}') {
         cur.pos += 1;
@@ -297,11 +241,7 @@ fn parse_counted(cur: &mut Cur<'_>, max_count: u32) -> Result<(u32, Option<u32>)
         return Ok((m, Some(m.saturating_add(2048).min(max_count))));
     }
     let n = parse_count_digits(cur, start, max_count)?;
-    ensure!(
-        cur.bump() == Some(b'}'),
-        Grammar,
-        "invalid repetition '{{...}}' at offset {start}: expected '}}'"
-    );
+    ensure!(cur.bump() == Some(b'}'), Grammar, "invalid repetition '{{...}}' at offset {start}: expected '}}'");
     ensure!(m <= n, Grammar, "repetition has m > n (offset {start})");
     Ok((m, Some(n)))
 }
@@ -322,12 +262,7 @@ fn parse_count_digits(cur: &mut Cur<'_>, start: usize, max_count: u32) -> Result
         );
         cur.pos += 1;
     }
-    ensure!(
-        ndigits > 0,
-        Grammar,
-        "expected a count in repetition at offset {}",
-        cur.pos
-    );
+    ensure!(ndigits > 0, Grammar, "expected a count in repetition at offset {}", cur.pos);
     Ok(v as u32)
 }
 
@@ -349,8 +284,7 @@ fn parse_alt(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize) 
     }
 }
 
-/// Parses a (possibly empty) sequence; an empty sequence matches the
-/// empty string, so `a|` and `(|b)` are legal.
+/// Parses a (possibly empty) sequence; an empty sequence matches the empty string, so `a|` and `(|b)` are legal.
 fn parse_seq(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize) -> Result<Ast> {
     let mut items = Vec::new();
     while let Some(c) = cur.peek() {
@@ -390,43 +324,20 @@ fn parse_item(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
             cur.pos
         );
         let ast = match quant {
-            b'?' => Ast::Repeat {
-                min: 0,
-                max: Some(1),
-                inner: Box::new(atom),
-            },
-            b'*' => Ast::Repeat {
-                min: 0,
-                max: None,
-                inner: Box::new(atom),
-            },
-            b'+' => Ast::Repeat {
-                min: 1,
-                max: None,
-                inner: Box::new(atom),
-            },
+            b'?' => Ast::Repeat { min: 0, max: Some(1), inner: Box::new(atom) },
+            b'*' => Ast::Repeat { min: 0, max: None, inner: Box::new(atom) },
+            b'+' => Ast::Repeat { min: 1, max: None, inner: Box::new(atom) },
             b'{' => {
                 let (m, n) = parse_counted(cur, max_count)?;
                 // Lazy marker may also follow a counted repetition.
                 if cur.peek() == Some(b'?') {
                     cur.pos += 1;
                 }
-                ensure!(
-                    cur.peek() != Some(b'+'),
-                    Grammar,
-                    "possessive quantifier is not supported (offset {q_start})"
-                );
-                Ast::Repeat {
-                    min: m,
-                    max: n,
-                    inner: Box::new(atom),
-                }
+                ensure!(cur.peek() != Some(b'+'), Grammar, "possessive quantifier is not supported (offset {q_start})");
+                Ast::Repeat { min: m, max: n, inner: Box::new(atom) }
             }
             other => {
-                return Err(Error::Grammar(format!(
-                    "unexpected quantifier '{}' at offset {}",
-                    other as char, cur.pos
-                )))
+                return Err(Error::Grammar(format!("unexpected quantifier '{}' at offset {}", other as char, cur.pos)))
             }
         };
         Ok(ast)
@@ -438,9 +349,7 @@ fn parse_item(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
 fn parse_atom(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize) -> Result<Ast> {
     let start = cur.pos;
     let Some(c) = cur.peek() else {
-        return Err(Error::Grammar(format!(
-            "unexpected end of pattern at offset {start}"
-        )));
+        return Err(Error::Grammar(format!("unexpected end of pattern at offset {start}")));
     };
     match c {
         b'.' => {
@@ -469,9 +378,7 @@ fn parse_atom(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
                         )))
                     }
                     Some(b'<') => {
-                        return Err(Error::Grammar(format!(
-                            "lookbehind '(?<' is not supported (offset {start})"
-                        )))
+                        return Err(Error::Grammar(format!("lookbehind '(?<' is not supported (offset {start})")))
                     }
                     Some(b'P') => {
                         return Err(Error::Grammar(format!(
@@ -479,9 +386,7 @@ fn parse_atom(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
                         )))
                     }
                     Some(b'>') => {
-                        return Err(Error::Grammar(format!(
-                            "atomic group '(?>' is not supported (offset {start})"
-                        )))
+                        return Err(Error::Grammar(format!("atomic group '(?>' is not supported (offset {start})")))
                     }
                     other => {
                         return Err(Error::Grammar(format!(
@@ -492,11 +397,7 @@ fn parse_atom(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
                 }
             }
             let inner = parse_alt(cur, max_count, depth + 1, max_depth)?;
-            ensure!(
-                cur.bump() == Some(b')'),
-                Grammar,
-                "expected ')' to close group opened at offset {start}"
-            );
+            ensure!(cur.bump() == Some(b')'), Grammar, "expected ')' to close group opened at offset {start}");
             Ok(inner)
         }
         b')' => Err(Error::Grammar(format!("unmatched ')' at offset {start}"))),
@@ -516,10 +417,9 @@ fn parse_atom(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
             cur.pos += 1;
             Ok(Ast::Literal(vec![b'{']))
         }
-        b'*' | b'+' | b'?' => Err(Error::Grammar(format!(
-            "quantifier '{}' with nothing to repeat at offset {start}",
-            c as char
-        ))),
+        b'*' | b'+' | b'?' => {
+            Err(Error::Grammar(format!("quantifier '{}' with nothing to repeat at offset {start}", c as char)))
+        }
         c => {
             cur.pos += 1;
             Ok(Ast::Literal(vec![c]))
@@ -530,17 +430,9 @@ fn parse_atom(cur: &mut Cur<'_>, max_count: u32, depth: usize, max_depth: usize)
 /// Compiles a regex pattern to an NFA with full-match semantics.
 pub(crate) fn compile_regex_nfa(pattern: &str, limits: &GrammarLimits) -> Result<Nfa> {
     let max_nest = limits.max_recursion_depth as usize;
-    let mut cur = Cur {
-        bytes: pattern.as_bytes(),
-        pos: 0,
-    };
+    let mut cur = Cur { bytes: pattern.as_bytes(), pos: 0 };
     let ast = parse_alt(&mut cur, limits.max_count, 0, max_nest)?;
-    ensure!(
-        cur.pos == cur.bytes.len(),
-        Grammar,
-        "unexpected trailing bytes at offset {}",
-        cur.pos
-    );
+    ensure!(cur.pos == cur.bytes.len(), Grammar, "unexpected trailing bytes at offset {}", cur.pos);
     let mut builder = NfaBuilder::new(limits.max_nfa_nodes);
     let frag = lower_ast_no_rules(&mut builder, &ast, limits)?;
     builder.finish(frag)
@@ -644,10 +536,7 @@ mod tests {
         assert!(m("a\\tb", "a\tb"));
         assert!(m("a\\rb", "a\rb"));
         assert!(m("a\\\\b", "a\\b"));
-        assert!(m(
-            "\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\-\\/",
-            ".*+?()[]{}|^$-/"
-        ));
+        assert!(m("\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\-\\/", ".*+?()[]{}|^$-/"));
         assert!(m("\\x41\\x42", "AB"));
         assert!(m("\\u0041", "A"));
         assert!(m("\\u00e9", "é")); // 2-byte UTF-8
@@ -733,35 +622,19 @@ mod tests {
             assert!(err.is_err(), "expected error for pattern {pat:?}");
         }
         // Check a few error messages for clarity.
-        let e = compile_regex_nfa("(a)\\1", &GrammarLimits::default())
-            .err()
-            .unwrap()
-            .to_string();
+        let e = compile_regex_nfa("(a)\\1", &GrammarLimits::default()).err().unwrap().to_string();
         assert!(e.contains("backreference"), "{e}");
-        let e = compile_regex_nfa("(?=a)", &GrammarLimits::default())
-            .err()
-            .unwrap()
-            .to_string();
+        let e = compile_regex_nfa("(?=a)", &GrammarLimits::default()).err().unwrap().to_string();
         assert!(e.contains("lookahead"), "{e}");
-        let e = compile_regex_nfa("(?P<n>x)", &GrammarLimits::default())
-            .err()
-            .unwrap()
-            .to_string();
+        let e = compile_regex_nfa("(?P<n>x)", &GrammarLimits::default()).err().unwrap().to_string();
         assert!(e.contains("named group"), "{e}");
-        let e = compile_regex_nfa("a*+", &GrammarLimits::default())
-            .err()
-            .unwrap()
-            .to_string();
+        let e = compile_regex_nfa("a*+", &GrammarLimits::default()).err().unwrap().to_string();
         assert!(e.contains("possessive"), "{e}");
-        let e = compile_regex_nfa("a{1000000}", &GrammarLimits::default())
-            .err()
-            .unwrap()
-            .to_string();
+        let e = compile_regex_nfa("a{1000000}", &GrammarLimits::default()).err().unwrap().to_string();
         assert!(e.contains("limit"), "{e}");
     }
 
-    /// A naive backtracking matcher over the same subset, written
-    /// independently of the NFA pipeline for cross-validation.
+    /// A naive backtracking matcher over the same subset, written independently of the NFA pipeline for cross-validation.
     mod naive {
         /// Naive AST (deliberately distinct from the compiler's).
         #[derive(Debug, Clone)]
@@ -936,14 +809,8 @@ mod tests {
                         b'r' => Na::Lit(vec![b'\r']),
                         b'd' => Na::Class(vec![(b'0', b'9')], false),
                         b'D' => Na::Class(vec![(b'0', b'9')], true),
-                        b'w' => Na::Class(
-                            vec![(b'a', b'z'), (b'A', b'Z'), (b'0', b'9'), (b'_', b'_')],
-                            false,
-                        ),
-                        b'W' => Na::Class(
-                            vec![(b'a', b'z'), (b'A', b'Z'), (b'0', b'9'), (b'_', b'_')],
-                            true,
-                        ),
+                        b'w' => Na::Class(vec![(b'a', b'z'), (b'A', b'Z'), (b'0', b'9'), (b'_', b'_')], false),
+                        b'W' => Na::Class(vec![(b'a', b'z'), (b'A', b'Z'), (b'0', b'9'), (b'_', b'_')], true),
                         b's' => Na::Class(vec![(0x09, 0x0D), (b' ', b' ')], false),
                         b'S' => Na::Class(vec![(0x09, 0x0D), (b' ', b' ')], true),
                         other => Na::Lit(vec![other]),
@@ -979,9 +846,7 @@ mod tests {
             inside != neg
         }
 
-        /// Full-match backtracking matcher. `k` limits the repetition
-        /// count to keep the search finite (matches the compiler's
-        /// `{m,}` cap of m + 2048 for the property-test sizes used).
+        /// Full-match backtracking matcher. `k` limits the repetition count to keep the search finite (matches the compiler's `{m,}` cap of m + 2048 for the property-test sizes used).
         pub fn matches(ast: &Na, subject: &[u8]) -> bool {
             fn m(ast: &Na, s: &[u8], k: u32) -> bool {
                 match ast {
@@ -1005,14 +870,7 @@ mod tests {
                 }
                 false
             }
-            fn rep_match(
-                inner: &Na,
-                lo: u32,
-                hi: Option<u32>,
-                s: &[u8],
-                done: u32,
-                k: u32,
-            ) -> bool {
+            fn rep_match(inner: &Na, lo: u32, hi: Option<u32>, s: &[u8], done: u32, k: u32) -> bool {
                 if done >= lo && (hi.is_none() || done <= hi.unwrap()) && s.is_empty() {
                     return true;
                 }
@@ -1090,8 +948,7 @@ mod tests {
         });
     }
 
-    /// Generates a random pattern over the alphabet {a,b,c} using the
-    /// supported constructs, nesting up to `depth` groups.
+    /// Generates a random pattern over the alphabet {a,b,c} using the supported constructs, nesting up to `depth` groups.
     fn random_pattern(rng: &mut Philox, depth: usize) -> String {
         let choice = rng.next_u32() % 100;
         if depth == 0 || choice < 30 {

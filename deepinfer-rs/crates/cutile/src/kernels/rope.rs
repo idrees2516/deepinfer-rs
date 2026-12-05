@@ -1,19 +1,13 @@
 //! Rotary position embedding kernels for MLA.
 //!
-//! V4.1-Flash uses *interleaved* (non-neox) RoPE pairs over `rope_dim = 64`:
-//! lane `2i` pairs with lane `2i+1`. Both kernels take the host-precomputed
-//! `inv_freq` table from `deepinfer_core::rope::Rope` (which carries any
-//! YaRN scaling), so device and CPU numerics agree bit-for-bit on the
-//! rotation angles.
+//! V4.1-Flash uses *interleaved* (non-neox) RoPE pairs over `rope_dim = 64`: lane `2i` pairs with lane `2i+1`. Both kernels take the host-precomputed `inv_freq` table from `deepinfer_core::rope::Rope` (which carries any YaRN scaling), so device and CPU numerics agree bit-for-bit on the rotation angles.
 
 /// Interleaved RoPE over a `[seq, heads, ROPE]` tensor (MLA `q_pe` / `k_pe`).
 #[cutile::module]
 pub mod rope_interleaved_module {
     use cutile::core::*;
 
-    /// `out[s, h, 2i]   = x[s, h, 2i] * cos(θ_i) - x[s, h, 2i+1] * sin(θ_i)`
-    /// `out[s, h, 2i+1] = x[s, h, 2i+1] * cos(θ_i) + x[s, h, 2i] * sin(θ_i)`
-    /// with `θ_i = (position_start + s) * inv_freq[i]`. Grid: `(seq, heads)`.
+    /// `out[s, h, 2i]   = x[s, h, 2i] * cos(θ_i) - x[s, h, 2i+1] * sin(θ_i)` `out[s, h, 2i+1] = x[s, h, 2i+1] * cos(θ_i) + x[s, h, 2i] * sin(θ_i)` with `θ_i = (position_start + s) * inv_freq[i]`. Grid: `(seq, heads)`.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -45,10 +39,8 @@ pub mod rope_interleaved_module {
         let even_off_x: Tile<i32, { [HALF] }> = even_off + row_off_t;
         let odd_off_x: Tile<i32, { [HALF] }> = odd_off + row_off_t;
 
-        let xb_b: PointerTile<*const bf16, { [HALF] }> =
-            xb.reshape(const_shape![1]).broadcast(const_shape![HALF]);
-        let ob_b: PointerTile<*mut bf16, { [HALF] }> =
-            ob.reshape(const_shape![1]).broadcast(const_shape![HALF]);
+        let xb_b: PointerTile<*const bf16, { [HALF] }> = xb.reshape(const_shape![1]).broadcast(const_shape![HALF]);
+        let ob_b: PointerTile<*mut bf16, { [HALF] }> = ob.reshape(const_shape![1]).broadcast(const_shape![HALF]);
         let (lo_bf, tok): (Tile<bf16, { [HALF] }>, Token) = unsafe {
             load_ptr_tko(
                 xb_b.offset_tile(even_off_x),
@@ -111,18 +103,12 @@ pub mod rope_interleaved_module {
 
 pub use rope_interleaved_module::rope_interleaved;
 
-/// O-RoPE conjugate: rotates the trailing `ROPE` lanes of each output row
-/// in place by the conjugate of that row's query position, so the output
-/// latents live in the query's relative frame (FlashMLA V4.1 "O-RoPE
-/// (conjugate)").
+/// O-RoPE conjugate: rotates the trailing `ROPE` lanes of each output row in place by the conjugate of that row's query position, so the output latents live in the query's relative frame (FlashMLA V4.1 "O-RoPE (conjugate)").
 #[cutile::module]
 pub mod o_rope_conjugate_module {
     use cutile::core::*;
 
-    /// For each row `r` of a `[rows, ROW_LEN]` tensor (laid out
-    /// `[token, head]`, `heads` rows per token), the slice
-    /// `[ROW_LEN - ROPE, ROW_LEN)` is rotated by `-θ` where
-    /// `θ = (position_start + r / heads) * inv_freq[i]`. In-place.
+    /// For each row `r` of a `[rows, ROW_LEN]` tensor (laid out `[token, head]`, `heads` rows per token), the slice `[ROW_LEN - ROPE, ROW_LEN)` is rotated by `-θ` where `θ = (position_start + r / heads) * inv_freq[i]`. In-place.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -142,11 +128,9 @@ pub mod o_rope_conjugate_module {
         let xb: PointerTile<*mut bf16, { [] }> = pointer_to_tile(cast_mut(x.as_ptr()));
         let pair: Tile<i32, { [HALF] }> = iota(const_shape![HALF]);
         let two: Tile<i32, { [HALF] }> = broadcast_scalar(2i32, const_shape![HALF]);
-        let even_off: Tile<i32, { [HALF] }> =
-            pair * two + broadcast_scalar(base, const_shape![HALF]);
+        let even_off: Tile<i32, { [HALF] }> = pair * two + broadcast_scalar(base, const_shape![HALF]);
         let odd_off: Tile<i32, { [HALF] }> = even_off + broadcast_scalar(1i32, const_shape![HALF]);
-        let xb_b: PointerTile<*mut bf16, { [HALF] }> =
-            xb.reshape(const_shape![1]).broadcast(const_shape![HALF]);
+        let xb_b: PointerTile<*mut bf16, { [HALF] }> = xb.reshape(const_shape![1]).broadcast(const_shape![HALF]);
 
         let (lo_bf, tok): (Tile<bf16, { [HALF] }>, Token) = unsafe {
             load_ptr_tko(

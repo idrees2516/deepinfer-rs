@@ -1,14 +1,6 @@
-//! The prefill worker surface: what a prefill-role engine must
-//! implement to serve remote prefills through a
-//! [`PdServerConn`](crate::link::PdServerConn).
+//! The prefill worker surface: what a prefill-role engine must implement to serve remote prefills through a [`PdServerConn`](crate::link::PdServerConn).
 //!
-//! The worker owns the model; the link owns the protocol. A worker
-//! call prefills `tokens` for request `req` and, through the `sink`
-//! closure, emits the KV units **in block order** as they finalize
-//! (for the GPU paged engine: as chunks complete; for the CPU golden
-//! engine: one snapshot unit at the end), then returns the anchor.
-//! The caller (the server's prefill role) forwards the units, sends
-//! the anchor and seals with a commit — or aborts on any error.
+//! The worker owns the model; the link owns the protocol. A worker call prefills `tokens` for request `req` and, through the `sink` closure, emits the KV units **in block order** as they finalize (for the GPU paged engine: as chunks complete; for the CPU golden engine: one snapshot unit at the end), then returns the anchor. The caller (the server's prefill role) forwards the units, sends the anchor and seals with a commit — or aborts on any error.
 
 use deepinfer_core::Result;
 
@@ -17,14 +9,10 @@ use crate::unit::KvUnit;
 
 /// The engine-side prefill work behind a prefill-role link.
 pub trait PrefillWorker {
-    /// Prefills `tokens` for request `req`, emitting finalized KV
-    /// units through `sink` (block order; `index` is the block
-    /// position). Returns the last-position anchor on success.
+    /// Prefills `tokens` for request `req`, emitting finalized KV units through `sink` (block order; `index` is the block position). Returns the last-position anchor on success.
     ///
     /// # Errors
-    /// Any [`deepinfer_core::Error`] aborts the request (the caller
-    /// ships an `Abort` and the decode side falls back to a local
-    /// prefill).
+    /// Any [`deepinfer_core::Error`] aborts the request (the caller ships an `Abort` and the decode side falls back to a local prefill).
     fn remote_prefill(
         &mut self,
         req: u64,
@@ -33,9 +21,7 @@ pub trait PrefillWorker {
     ) -> Result<Anchor>;
 }
 
-/// A deterministic worker for tests: serves fixed units and an
-/// anchor, optionally failing after `fail_after` units (the abort
-/// path under test).
+/// A deterministic worker for tests: serves fixed units and an anchor, optionally failing after `fail_after` units (the abort path under test).
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct FakeWorker {
@@ -68,10 +54,7 @@ impl PrefillWorker for FakeWorker {
                 return Err(deepinfer_core::Error::internal("fake worker failure"));
             }
         }
-        Ok(self.anchor.clone().unwrap_or(Anchor {
-            logits: vec![0.0],
-            hidden: vec![0.0],
-        }))
+        Ok(self.anchor.clone().unwrap_or(Anchor { logits: vec![0.0], hidden: vec![0.0] }))
     }
 }
 
@@ -85,21 +68,11 @@ mod tests {
     use std::time::Duration;
 
     fn geom() -> EngineGeometry {
-        EngineGeometry::Snapshot {
-            n_self: 1,
-            n_cross: 1,
-            head_dim: 4,
-            hidden: 8,
-            index_dim: 8,
-            swa_window: 4,
-        }
+        EngineGeometry::Snapshot { n_self: 1, n_cross: 1, head_dim: 4, hidden: 8, index_dim: 8, swa_window: 4 }
     }
 
     fn unit(i: u8) -> KvUnit {
-        KvUnit::Snapshot {
-            len: 2,
-            bytes: vec![i; 8],
-        }
+        KvUnit::Snapshot { len: 2, bytes: vec![i; 8] }
     }
 
     /// Drives one request through a worker-backed server connection.
@@ -127,10 +100,7 @@ mod tests {
             let conn = PdServerConn::accept(server_stream, &geom()).unwrap();
             let mut worker = FakeWorker {
                 units: vec![unit(0), unit(1), unit(2)],
-                anchor: Some(Anchor {
-                    logits: vec![0.25, 0.75],
-                    hidden: vec![1.5],
-                }),
+                anchor: Some(Anchor { logits: vec![0.25, 0.75], hidden: vec![1.5] }),
                 fail_after: None,
             };
             serve(&conn, &mut worker);
@@ -139,12 +109,7 @@ mod tests {
         let client = PdClient::connect(client_stream, &geom(), 1).unwrap();
         assert!(client.submit(9, &[3, 4, 5, 6]));
         match client.recv_timeout(Duration::from_secs(5)).unwrap() {
-            DecodeAction::Ready {
-                req,
-                units,
-                anchor,
-                n_tokens,
-            } => {
+            DecodeAction::Ready { req, units, anchor, n_tokens } => {
                 assert_eq!(req, 9);
                 assert_eq!(units, vec![unit(0), unit(1), unit(2)]);
                 assert_eq!(anchor.logits, vec![0.25, 0.75]);

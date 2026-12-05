@@ -1,13 +1,11 @@
-//! RMSNorm kernels (DeepSeek V4.1 uses RMSNorm with eps 1e-4 on BF16
-//! activations; all accumulation happens in F32).
+//! RMSNorm kernels (DeepSeek V4.1 uses RMSNorm with eps 1e-4 on BF16 activations; all accumulation happens in F32).
 
 /// Plain RMSNorm over the last dimension of `[rows, N]` BF16.
 #[cutile::module]
 pub mod rms_norm_bf16_module {
     use cutile::core::*;
 
-    /// `out = x / rms(x) * w` row-wise, two passes over `[1, BLOCK_SIZE]`
-    /// tiles with an F32 accumulator (matches `deepinfer_core::norm`).
+    /// `out = x / rms(x) * w` row-wise, two passes over `[1, BLOCK_SIZE]` tiles with an F32 accumulator (matches `deepinfer_core::norm`).
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -47,8 +45,7 @@ pub mod rms_norm_bf16_module {
             let tx_bf: Tile<bf16, { [1, BLOCK_SIZE] }> = x_part.load([row, j]);
             let tw_bf: Tile<bf16, { [BLOCK_SIZE] }> = w_part.load([j]);
             let tx: Tile<f32, { [1, BLOCK_SIZE] }> = convert_tile(tx_bf);
-            let tw: Tile<f32, { [1, BLOCK_SIZE] }> =
-                convert_tile(tw_bf.reshape(const_shape![1, BLOCK_SIZE]));
+            let tw: Tile<f32, { [1, BLOCK_SIZE] }> = convert_tile(tw_bf.reshape(const_shape![1, BLOCK_SIZE]));
             let tout: Tile<f32, { [1, BLOCK_SIZE] }> = tx * inv_rms * tw;
             out_part.store(convert_tile(tout), [0i32, j]);
         }
@@ -62,8 +59,7 @@ pub use rms_norm_bf16_module::rms_norm_bf16;
 pub mod add_rms_norm_bf16_module {
     use cutile::core::*;
 
-    /// `residual_out = residual + x; out = residual_out / rms(residual_out) * w`
-    /// in one kernel — the transformer-block epilogue/prologue fusion.
+    /// `residual_out = residual + x; out = residual_out / rms(residual_out) * w` in one kernel — the transformer-block epilogue/prologue fusion.
     #[cutile::entry(print_ir = false,
                     unchecked_accesses = true,
                     optimization_hints = (
@@ -106,16 +102,14 @@ pub mod add_rms_norm_bf16_module {
 
         let w_part: Partition<bf16, { [BLOCK_SIZE] }> = w.partition(const_shape![BLOCK_SIZE]);
         let mut out_part: PartitionMut<bf16, { [1, BLOCK_SIZE] }> = out.partition_mut(tile_shape);
-        let mut res_out_part: PartitionMut<bf16, { [1, BLOCK_SIZE] }> =
-            residual_out.partition_mut(tile_shape);
+        let mut res_out_part: PartitionMut<bf16, { [1, BLOCK_SIZE] }> = residual_out.partition_mut(tile_shape);
         for j in 0i32..num_tiles {
             let tr_bf: Tile<bf16, { [1, BLOCK_SIZE] }> = residual_part.load([row, j]);
             let tx_bf: Tile<bf16, { [1, BLOCK_SIZE] }> = x_part.load([row, j]);
             let tw_bf: Tile<bf16, { [BLOCK_SIZE] }> = w_part.load([j]);
             let tr: Tile<f32, { [1, BLOCK_SIZE] }> = convert_tile(tr_bf);
             let tx: Tile<f32, { [1, BLOCK_SIZE] }> = convert_tile(tx_bf);
-            let tw: Tile<f32, { [1, BLOCK_SIZE] }> =
-                convert_tile(tw_bf.reshape(const_shape![1, BLOCK_SIZE]));
+            let tw: Tile<f32, { [1, BLOCK_SIZE] }> = convert_tile(tw_bf.reshape(const_shape![1, BLOCK_SIZE]));
             let combined: Tile<f32, { [1, BLOCK_SIZE] }> = tr + tx;
             let normed: Tile<f32, { [1, BLOCK_SIZE] }> = combined * inv_rms * tw;
             out_part.store(convert_tile(normed), [0i32, j]);

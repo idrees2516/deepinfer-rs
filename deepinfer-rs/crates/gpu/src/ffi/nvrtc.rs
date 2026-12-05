@@ -1,9 +1,6 @@
 //! NVRTC (runtime compilation of CUDA C++) FFI, transcribed from `nvrtc.h`.
 //!
-//! Design mirrors DeepGEMM's DeepJIT (`DG_JIT_USE_NVRTC` — reported ~10x faster
-//! JIT than the nvcc-spawn path) and `deepgemm-rs`: kernels are embedded as
-//! strings, compiled to a CUBIN for the exact device arch on first use, and
-//! cached on disk keyed by a SHA-256 of (source, options, arch, backend).
+//! Design mirrors DeepGEMM's DeepJIT (`DG_JIT_USE_NVRTC` — reported ~10x faster JIT than the nvcc-spawn path) and `deepgemm-rs`: kernels are embedded as strings, compiled to a CUBIN for the exact device arch on first use, and cached on disk keyed by a SHA-256 of (source, options, arch, backend).
 
 use std::ffi::c_void;
 
@@ -22,8 +19,7 @@ pub(crate) type FnCreateProgram = unsafe extern "C" fn(
     *const *const std::ffi::c_char,
     *const *const std::ffi::c_char,
 ) -> NvrtcResult;
-pub(crate) type FnCompileProgram =
-    unsafe extern "C" fn(Program, i32, *const *const std::ffi::c_char) -> NvrtcResult;
+pub(crate) type FnCompileProgram = unsafe extern "C" fn(Program, i32, *const *const std::ffi::c_char) -> NvrtcResult;
 pub(crate) type FnGetLogSize = unsafe extern "C" fn(Program, *mut usize) -> NvrtcResult;
 pub(crate) type FnGetLog = unsafe extern "C" fn(Program, *mut std::ffi::c_char) -> NvrtcResult;
 pub(crate) type FnGetCubinSize = unsafe extern "C" fn(Program, *mut usize) -> NvrtcResult;
@@ -53,12 +49,7 @@ pub struct Nvrtc {
 impl Nvrtc {
     /// Load `libnvrtc` (any major CUDA version).
     pub fn load() -> Result<Nvrtc> {
-        let lib = Lib::open(&[
-            "libnvrtc.so.13",
-            "libnvrtc.so.12",
-            "libnvrtc.so.11.2",
-            "libnvrtc.so",
-        ])?;
+        let lib = Lib::open(&["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"])?;
         // SAFETY: types transcribed from nvrtc.h.
         unsafe {
             Ok(Nvrtc {
@@ -94,9 +85,7 @@ impl Nvrtc {
             format!("NVRTC error {code}")
         } else {
             // SAFETY: static NUL-terminated.
-            unsafe { std::ffi::CStr::from_ptr(p) }
-                .to_string_lossy()
-                .into_owned()
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     }
 }

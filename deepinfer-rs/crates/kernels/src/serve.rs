@@ -1,12 +1,6 @@
 //! Paged-cache multi-sequence serving launchers (see `kernels/serve.cu`).
 //!
-//! The kernels address every cached row through a per-sequence page table
-//! (`phys = tbl[r / 64] * 64 + r % 64`), so a fixed pool serves an
-//! unbounded, dynamically changing set of sequences. All per-step scalars
-//! (positions, lengths, window bounds) live in the device-resident cell
-//! block built by [`Kernels::serve_fanout`]; launches use fixed maxima, so
-//! a serve step is capturable exactly like the single-sequence decode
-//! family.
+//! The kernels address every cached row through a per-sequence page table (`phys = tbl[r / 64] * 64 + r % 64`), so a fixed pool serves an unbounded, dynamically changing set of sequences. All per-step scalars (positions, lengths, window bounds) live in the device-resident cell block built by [`Kernels::serve_fanout`]; launches use fixed maxima, so a serve step is capturable exactly like the single-sequence decode family.
 
 use deepinfer_core::{ensure, Result};
 use deepinfer_gpu::{Buffer, KernelArgs, Launch, Stream};
@@ -15,12 +9,10 @@ use crate::elementwise::CacheFormat;
 use crate::gemm::GemmDType;
 use crate::Kernels;
 
-/// Page size of the paged caches (matches the DSA sparse-index page
-/// granularity `page_idx * 64 + offset`).
+/// Page size of the paged caches (matches the DSA sparse-index page granularity `page_idx * 64 + offset`).
 pub const SERVE_PAGE: usize = 64;
 
-/// Host-written per-slot input cell (the first five fields the fanout
-/// kernel expands into the full 16-field device block).
+/// Host-written per-slot input cell (the first five fields the fanout kernel expands into the full 16-field device block).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServeCellIn {
     /// 1 = the slot participates in this step.
@@ -29,11 +21,9 @@ pub struct ServeCellIn {
     pub pos: i32,
     /// Cached rows before this step (sequence-local).
     pub len: i32,
-    /// Rows appended this step (1 for decode, the chunk length for
-    /// prefill; uniform across slots per call).
+    /// Rows appended this step (1 for decode, the chunk length for prefill; uniform across slots per call).
     pub sq: i32,
-    /// Lightning-quant blocks already complete (decode: `len / qb`;
-    /// prefill re-quantizes the whole history: 0).
+    /// Lightning-quant blocks already complete (decode: `len / qb`; prefill re-quantizes the whole history: 0).
     pub sqnb: i32,
 }
 
@@ -66,13 +56,10 @@ fn next_pow2(n: usize) -> usize {
 #[allow(dead_code)] // consumed by the runtime serve engine
 pub const SERVE_CELL_FIELDS: usize = 16;
 
-/// Pipeline depth of the cp.async serve kernels (ABI with serve.cu's
-/// `SV_PIPE_STAGES`).
+/// Pipeline depth of the cp.async serve kernels (ABI with serve.cu's `SV_PIPE_STAGES`).
 pub const SV_PIPE_STAGES: usize = 3;
 
-/// Dynamic shared-memory budget for one pipelined serve kernel (bytes).
-/// Kept at 32 KiB so every launch stays under the 48 KiB default dynamic
-/// limit without a `cuFuncSetAttribute` dance.
+/// Dynamic shared-memory budget for one pipelined serve kernel (bytes). Kept at 32 KiB so every launch stays under the 48 KiB default dynamic limit without a `cuFuncSetAttribute` dance.
 pub const SV_PIPE_SMEM: usize = 32 * 1024;
 
 /// Byte stride of one cached KV row in the pool (mirrors `sv_row_bytes`).
@@ -84,9 +71,7 @@ fn cache_row_bytes(fmt: CacheFormat, d: usize) -> usize {
     }
 }
 
-/// Rows per pipeline stage for the given cache row stride (mirrors the
-/// kernel's `rows_per_stage` contract; the launcher passes the matching
-/// `STAGES * rows * row_bytes` dynamic shared size).
+/// Rows per pipeline stage for the given cache row stride (mirrors the kernel's `rows_per_stage` contract; the launcher passes the matching `STAGES * rows * row_bytes` dynamic shared size).
 fn pipe_rows_per_stage(row_bytes: usize) -> usize {
     (SV_PIPE_SMEM / (SV_PIPE_STAGES * row_bytes)).clamp(1, 64)
 }
@@ -124,32 +109,22 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
 ];
 
 impl Kernels {
-    /// Whether the cp.async-pipelined KV-walk kernels are used. On by
-    /// default (they are bit-identical to the direct-load family);
-    /// `DEEPINFER_SERVE_PIPE=0` forces the legacy kernels for A/B goldens.
+    /// Whether the cp.async-pipelined KV-walk kernels are used. On by default (they are bit-identical to the direct-load family); `DEEPINFER_SERVE_PIPE=0` forces the legacy kernels for A/B goldens.
     pub fn serve_pipe_enabled(&self) -> bool {
         std::env::var("DEEPINFER_SERVE_PIPE").ok().as_deref() != Some("0")
     }
 
-    /// Whether the vectorized DSA score kernels (one warp per key row) are
-    /// used. On by default (deterministic, tolerance-golden vs the scalar
-    /// family); `DEEPINFER_SERVE_VEC=0` forces the scalar kernels.
+    /// Whether the vectorized DSA score kernels (one warp per key row) are used. On by default (deterministic, tolerance-golden vs the scalar family); `DEEPINFER_SERVE_VEC=0` forces the scalar kernels.
     pub fn serve_vec_enabled(&self) -> bool {
         std::env::var("DEEPINFER_SERVE_VEC").ok().as_deref() != Some("0")
     }
 
-    /// Whether the mma-fragment MQA-logits kernel (the DeepGEMM
-    /// structure; P1-8 follow-up) is used for the DSA thunder scores.
-    /// Opt-in behind `DEEPINFER_SERVE_MMA=1` until the first
-    /// on-hardware golden validation (the AMD MFMA precedent); the vec
-    /// family stays the default. Requires `ihd % 32 == 0` at the call
-    /// site (the launcher falls back to vec otherwise).
+    /// Whether the mma-fragment MQA-logits kernel (the DeepGEMM structure; P1-8 follow-up) is used for the DSA thunder scores. Opt-in behind `DEEPINFER_SERVE_MMA=1` until the first on-hardware golden validation (the AMD MFMA precedent); the vec family stays the default. Requires `ihd % 32 == 0` at the call site (the launcher falls back to vec otherwise).
     pub fn serve_mma_enabled(&self) -> bool {
         std::env::var("DEEPINFER_SERVE_MMA").ok().as_deref() == Some("1")
     }
 
-    /// Expand the host cells `{active, pos, len, sq, sqnb}` `[B, 5]` i32
-    /// into the full 16-field device block `[B, 16]` (`cells`).
+    /// Expand the host cells `{active, pos, len, sq, sqnb}` `[B, 5]` i32 into the full 16-field device block `[B, 16]` (`cells`).
     pub fn serve_fanout(
         &self,
         in_cells: &Buffer,
@@ -165,11 +140,7 @@ impl Kernels {
         let f = self.f("di_serve_fanout_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (b as u32, 1, 1),
-                block: (32, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (b as u32, 1, 1), block: (32, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(in_cells)
                 .ptr(cells)
@@ -182,8 +153,7 @@ impl Kernels {
         )
     }
 
-    /// Fill RoPE position buffers for the whole batch: `pos_kv [B*sq]`,
-    /// `pos_q [B*sq*H]`.
+    /// Fill RoPE position buffers for the whole batch: `pos_kv [B*sq]`, `pos_q [B*sq*H]`.
     pub fn serve_pos_fill(
         &self,
         cells: &Buffer,
@@ -199,19 +169,12 @@ impl Kernels {
             b * sq,
             128,
             0,
-            KernelArgs::new()
-                .ptr(cells)
-                .ptr(pos_kv)
-                .ptr(pos_q)
-                .i32(b as i32)
-                .i32(sq as i32)
-                .i32(h as i32),
+            KernelArgs::new().ptr(cells).ptr(pos_kv).ptr(pos_q).i32(b as i32).i32(sq as i32).i32(h as i32),
             stream,
         )
     }
 
-    /// Append `src [B*sq, elems]` f32 rows into the paged `pool` through
-    /// the per-slot page tables (`tbl_ptrs [B]` u64).
+    /// Append `src [B*sq, elems]` f32 rows into the paged `pool` through the per-slot page tables (`tbl_ptrs [B]` u64).
     pub fn serve_append_rows(
         &self,
         src: &Buffer,
@@ -226,11 +189,7 @@ impl Kernels {
         let f = self.f("di_serve_append_rows_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (elems.div_ceil(256).max(1) as u32, (b * sq) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (elems.div_ceil(256).max(1) as u32, (b * sq) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(src)
                 .ptr(pool)
@@ -260,11 +219,7 @@ impl Kernels {
         let f = self.f("di_serve_append_norm_rows_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (1, (b * sq) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (1, (b * sq) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(src)
                 .ptr(pool)
@@ -279,8 +234,7 @@ impl Kernels {
         )
     }
 
-    /// KV-cache encode into the paged pool (`fmt` selects f32 / FP8 528 B
-    /// / FP4 288 B rows; `src [B*sq, hd]` roped latent rows).
+    /// KV-cache encode into the paged pool (`fmt` selects f32 / FP8 528 B / FP4 288 B rows; `src [B*sq, hd]` roped latent rows).
     pub fn serve_kv_encode(
         &self,
         src: &Buffer,
@@ -297,11 +251,7 @@ impl Kernels {
         let groups = if fmt_id(fmt) == 2 { hd / 16 } else { hd / 32 };
         f.launch(
             self.device(),
-            Launch {
-                grid: (groups.div_ceil(8).max(1) as u32, (b * sq) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (groups.div_ceil(8).max(1) as u32, (b * sq) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(src)
                 .ptr(pool)
@@ -315,8 +265,7 @@ impl Kernels {
         )
     }
 
-    /// Cascade conv features over the paged `k_pool`, written to the paged
-    /// `feat_pool`.
+    /// Cascade conv features over the paged `k_pool`, written to the paged `feat_pool`.
     #[allow(clippy::too_many_arguments)]
     pub fn serve_conv_feat(
         &self,
@@ -335,11 +284,7 @@ impl Kernels {
         let f = self.f("di_serve_conv_feat_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (hidden.div_ceil(256).max(1) as u32, (b * sq) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (hidden.div_ceil(256).max(1) as u32, (b * sq) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(k_pool)
                 .ptr(feat_pool)
@@ -384,9 +329,7 @@ impl Kernels {
         )
     }
 
-    /// Lightning block quant over the paged k_norm pool (blocks
-    /// `[sqnb, knb)` per slot); `sf_ptrs [B]` u64 point at per-sequence
-    /// `[max_blocks]` u8 scale buffers.
+    /// Lightning block quant over the paged k_norm pool (blocks `[sqnb, knb)` per slot); `sf_ptrs [B]` u64 point at per-sequence `[max_blocks]` u8 scale buffers.
     pub fn serve_lightning_quant(
         &self,
         k_norm_pool: &Buffer,
@@ -403,11 +346,7 @@ impl Kernels {
         let f = self.f("di_serve_lightning_quant_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (max_blocks as u32, b as u32, 1),
-                block: (256, 1, 1),
-                shared: 256 * 4,
-            },
+            Launch { grid: (max_blocks as u32, b as u32, 1), block: (256, 1, 1), shared: 256 * 4 },
             &KernelArgs::new()
                 .ptr(k_norm_pool)
                 .ptr(k_u8_pool)
@@ -493,12 +432,7 @@ impl Kernels {
             // reads knb from the cells; a fully-quantized cache makes
             // this a no-op launch).
             let f = self.f("di_serve_thunder_logits_vec_kernel")?;
-            let grid_x = self
-                .device()
-                .props()
-                .sm_count
-                .max(warps)
-                .min((b * sq).max(1) as u32 * 64);
+            let grid_x = self.device().props().sm_count.max(warps).min((b * sq).max(1) as u32 * 64);
             return f.launch(
                 self.device(),
                 Launch {
@@ -533,12 +467,7 @@ impl Kernels {
             // (fully coalesced), fixed warp-tree reduction order.
             let f = self.f("di_serve_thunder_logits_vec_kernel")?;
             let warps = 8u32; // ATT_WARPS
-            let grid_x = self
-                .device()
-                .props()
-                .sm_count
-                .max(warps)
-                .min((b * sq).max(1) as u32 * 64);
+            let grid_x = self.device().props().sm_count.max(warps).min((b * sq).max(1) as u32 * 64);
             return f.launch(
                 self.device(),
                 Launch {
@@ -571,11 +500,7 @@ impl Kernels {
         let f = self.f("di_serve_thunder_logits_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (32, (b * sq) as u32, 1),
-                block: (256, 1, 1),
-                shared: ((nh * ihd * 4).max(4)) as u32,
-            },
+            Launch { grid: (32, (b * sq) as u32, 1), block: (256, 1, 1), shared: ((nh * ihd * 4).max(4)) as u32 },
             &KernelArgs::new()
                 .ptr(q_f32)
                 .ptr(q_u8)
@@ -617,19 +542,10 @@ impl Kernels {
             // warp-tree reduction order.
             let f = self.f("di_serve_dot_scores_vec_kernel")?;
             let warps = 8u32; // ATT_WARPS
-            let grid_x = self
-                .device()
-                .props()
-                .sm_count
-                .max(warps)
-                .min((b * sq).max(1) as u32 * 64);
+            let grid_x = self.device().props().sm_count.max(warps).min((b * sq).max(1) as u32 * 64);
             return f.launch(
                 self.device(),
-                Launch {
-                    grid: (grid_x, (b * sq) as u32, 1),
-                    block: (warps * self.warp_size(), 1, 1),
-                    shared: 0,
-                },
+                Launch { grid: (grid_x, (b * sq) as u32, 1), block: (warps * self.warp_size(), 1, 1), shared: 0 },
                 &KernelArgs::new()
                     .ptr(q)
                     .ptr(feat_pool)
@@ -646,11 +562,7 @@ impl Kernels {
         let f = self.f("di_serve_dot_scores_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (32, (b * sq) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (32, (b * sq) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(q)
                 .ptr(feat_pool)
@@ -723,8 +635,7 @@ impl Kernels {
         )
     }
 
-    /// Block preselect (fixed `num_blocks` x `per` geometry);
-    /// `cands [B*sq, num_blocks*per]` u64.
+    /// Block preselect (fixed `num_blocks` x `per` geometry); `cands [B*sq, num_blocks*per]` u64.
     pub fn serve_block_preselect(
         &self,
         scores: &Buffer,
@@ -900,11 +811,7 @@ impl Kernels {
         let f = self.f("di_serve_mla_decode_combine_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (d.div_ceil(256).max(1) as u32, (b * sq * h) as u32, 1),
-                block: (256, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: (d.div_ceil(256).max(1) as u32, (b * sq * h) as u32, 1), block: (256, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(pm)
                 .ptr(pl)
@@ -1039,8 +946,7 @@ impl Kernels {
         )
     }
 
-    /// SWA ring append (`x [B*sq, hidden]` into the per-slot rings;
-    /// `ring_ptrs [B * n_cross]` u64).
+    /// SWA ring append (`x [B*sq, hidden]` into the per-slot rings; `ring_ptrs [B * n_cross]` u64).
     pub fn serve_ring_append(
         &self,
         x: &Buffer,
@@ -1056,11 +962,7 @@ impl Kernels {
         let f = self.f("di_serve_ring_append_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: ((b * sq) as u32, n_cross as u32, 1),
-                block: (128, 1, 1),
-                shared: 0,
-            },
+            Launch { grid: ((b * sq) as u32, n_cross as u32, 1), block: (128, 1, 1), shared: 0 },
             &KernelArgs::new()
                 .ptr(x)
                 .ptr(ring_ptrs)
@@ -1074,8 +976,7 @@ impl Kernels {
         )
     }
 
-    /// Sliding-window attention over the per-slot rings
-    /// (`out [B*sq, hidden]`).
+    /// Sliding-window attention over the per-slot rings (`out [B*sq, hidden]`).
     pub fn serve_swa_attention(
         &self,
         x: &Buffer,
@@ -1123,9 +1024,7 @@ pub fn mega_wdtype(d: GemmDType) -> i32 {
     }
 }
 
-/// Weight-tile output rows for the megakernel, by dtype (must divide 128
-/// so a tile never straddles an fp8 scale block; sized to keep the
-/// double-buffered tile + resident rows inside the 48 KiB default smem).
+/// Weight-tile output rows for the megakernel, by dtype (must divide 128 so a tile never straddles an fp8 scale block; sized to keep the double-buffered tile + resident rows inside the 48 KiB default smem).
 pub fn mega_tile_n(wdtype: i32) -> usize {
     match wdtype {
         0 => 32,
@@ -1135,8 +1034,7 @@ pub fn mega_tile_n(wdtype: i32) -> usize {
     }
 }
 
-/// Dynamic shared bytes the megakernel needs (mirror of its layout:
-/// `[fused f32][x tile 512 B][fp8 qa quant pad][2 W tiles]`).
+/// Dynamic shared bytes the megakernel needs (mirror of its layout: `[fused f32][x tile 512 B][fp8 qa quant pad][2 W tiles]`).
 pub fn mega_shared(hidden: usize, q_lora: usize, hd: usize, wdtype: i32) -> usize {
     let _ = hidden; // layout depends on q_lora/hd; kept for ABI clarity
     let fused = q_lora + hd;
@@ -1145,24 +1043,16 @@ pub fn mega_shared(hidden: usize, q_lora: usize, hd: usize, wdtype: i32) -> usiz
         1 => 2,
         _ => 1,
     };
-    let pad = if wdtype == 2 {
-        (q_lora + q_lora.div_ceil(128) + 15) & !15
-    } else {
-        0
-    };
+    let pad = if wdtype == 2 { (q_lora + q_lora.div_ceil(128) + 15) & !15 } else { 0 };
     let tile_n = mega_tile_n(wdtype);
     fused * 4 + 512 + pad + 2 * tile_n * (128 * elt + 16)
 }
 
 impl Kernels {
-    /// P1-7 phase 1: the persistent self-layer block — ONE launch for
-    /// rmsnorm -> GEMV(fused_qkv) -> latent-norm -> rope(kv) -> paged KV
-    /// encode -> GEMV(q_b) -> rope(q), per (row, layer) CTA. All pointer
-    /// tables are `[n_layers]` u64; `q_out` is `[rows * n_heads * hd]`.
+    /// P1-7 phase 1: the persistent self-layer block — ONE launch for rmsnorm -> GEMV(fused_qkv) -> latent-norm -> rope(kv) -> paged KV encode -> GEMV(q_b) -> rope(q), per (row, layer) CTA. All pointer tables are `[n_layers]` u64; `q_out` is `[rows * n_heads * hd]`.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] on geometry the kernel does not support;
-    /// [`Error::Internal`] on launch failures.
+    /// [`Error::InvalidArgument`] on geometry the kernel does not support; [`Error::Internal`] on launch failures.
     #[allow(clippy::too_many_arguments)]
     pub fn mega_self_block(
         &self,
@@ -1201,21 +1091,9 @@ impl Kernels {
             1 => 2,
             _ => 1,
         };
-        ensure!(
-            hidden >= 1 && q_lora >= 1 && hd >= 32,
-            InvalidArgument,
-            "mega: degenerate dims"
-        );
-        ensure!(
-            latent % 2 == 0,
-            InvalidArgument,
-            "mega: latent must be even"
-        );
-        ensure!(
-            hd % 32 == 0,
-            InvalidArgument,
-            "mega: hd must be a multiple of 32"
-        );
+        ensure!(hidden >= 1 && q_lora >= 1 && hd >= 32, InvalidArgument, "mega: degenerate dims");
+        ensure!(latent % 2 == 0, InvalidArgument, "mega: latent must be even");
+        ensure!(hd % 32 == 0, InvalidArgument, "mega: hd must be a multiple of 32");
         ensure!(half >= 1, InvalidArgument, "mega: rope_dim must be >= 2");
         // 16-byte cp.async alignment of the weight rows.
         ensure!(
@@ -1233,11 +1111,7 @@ impl Kernels {
         let f = self.f("di_mega_self_block_kernel")?;
         f.launch(
             self.device(),
-            Launch {
-                grid: (rows as u32, n_layers as u32, 1),
-                block: (256, 1, 1),
-                shared: shared as u32,
-            },
+            Launch { grid: (rows as u32, n_layers as u32, 1), block: (256, 1, 1), shared: shared as u32 },
             &KernelArgs::new()
                 .ptr(h)
                 .ptr(norm_ptrs)
@@ -1285,13 +1159,7 @@ mod tests {
 
     #[test]
     fn cell_words_roundtrip() {
-        let c = ServeCellIn {
-            active: 1,
-            pos: 17,
-            len: 17,
-            sq: 1,
-            sqnb: 0,
-        };
+        let c = ServeCellIn { active: 1, pos: 17, len: 17, sq: 1, sqnb: 0 };
         assert_eq!(c.words(), [1, 17, 17, 1, 0]);
     }
 
@@ -1324,10 +1192,7 @@ mod tests {
             let r = pipe_rows_per_stage(rb);
             assert!(r >= 1);
             let smem = SV_PIPE_STAGES * r * rb;
-            assert!(
-                smem <= 48 * 1024,
-                "{smem} B exceeds the default dynamic smem limit"
-            );
+            assert!(smem <= 48 * 1024, "{smem} B exceeds the default dynamic smem limit");
             // The budget is tight: one more row per stage would not fit
             // (unless the stage is already at the cap).
             assert!(smem + SV_PIPE_STAGES * rb > SV_PIPE_SMEM || r == 64);

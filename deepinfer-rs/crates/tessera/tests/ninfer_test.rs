@@ -1,18 +1,10 @@
-//! NInfer sidecar lifecycle goldens, run against the mock
-//! ninfer-serve binary (built automatically for this test target):
-//! spawn with an auto-picked loopback port, wait for `/health`, drive
-//! both request modes of the OpenAI surface, and verify teardown.
-//! This pins the *process contract* the real `ninfer-serve` must
-//! satisfy (positional artifact, `--model-id`, `{"status":"ok"}`).
+//! NInfer sidecar lifecycle goldens, run against the mock ninfer-serve binary (built automatically for this test target): spawn with an auto-picked loopback port, wait for `/health`, drive both request modes of the OpenAI surface, and verify teardown. This pins the *process contract* the real `ninfer-serve` must satisfy (positional artifact, `--model-id`, `{"status":"ok"}`).
 
 use deepinfer_tessera::ninfer::{default_model_id, NinferServe, NinferServeOptions};
 use std::time::Duration;
 
 fn options() -> NinferServeOptions {
-    let mut opts = NinferServeOptions::new(
-        env!("CARGO_BIN_EXE_mock-ninfer-serve"),
-        "models/qwen3_8_27b.ninfer",
-    );
+    let mut opts = NinferServeOptions::new(env!("CARGO_BIN_EXE_mock-ninfer-serve"), "models/qwen3_8_27b.ninfer");
     opts.ready_timeout = Duration::from_secs(30);
     opts
 }
@@ -31,10 +23,7 @@ fn spawns_becomes_healthy_and_answers() {
     assert!(!serve.has_exited());
     let body = r#"{"model":"qwen3_8_27b","messages":[{"role":"user","content":"hi"}]}"#;
     let answer = serve.chat(body).unwrap();
-    assert!(
-        answer.contains("mock ninfer completion from qwen3_8_27b"),
-        "{answer}"
-    );
+    assert!(answer.contains("mock ninfer completion from qwen3_8_27b"), "{answer}");
     // The artifact stem is the advertised model id (the proxy key).
     assert_eq!(serve.model(), "qwen3_8_27b");
 }
@@ -47,21 +36,15 @@ fn model_id_override_is_honored() {
     assert_eq!(serve.model(), "alias");
     let body = r#"{"model":"alias","messages":[{"role":"user","content":"hi"}]}"#;
     let answer = serve.chat(body).unwrap();
-    assert!(
-        answer.contains("mock ninfer completion from alias"),
-        "{answer}"
-    );
+    assert!(answer.contains("mock ninfer completion from alias"), "{answer}");
 }
 
 #[test]
 fn streams_sse_events() {
     let serve = NinferServe::spawn(&options()).unwrap();
-    let body =
-        r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let body = r#"{"model":"qwen3_8_27b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let mut events = Vec::new();
-    serve
-        .chat_stream(body, |payload| events.push(payload.to_string()))
-        .unwrap();
+    serve.chat_stream(body, |payload| events.push(payload.to_string())).unwrap();
     let joined = events.join("\n");
     assert!(joined.contains("mock "), "{events:?}");
     assert!(joined.contains("ninfer "), "{events:?}");
@@ -104,9 +87,6 @@ fn dropping_the_sidecar_kills_it() {
         let serve = NinferServe::spawn(&options()).unwrap();
         child = serve.child_pid();
     }
-    let status = std::process::Command::new("kill")
-        .arg("-0")
-        .arg(child.to_string())
-        .status();
+    let status = std::process::Command::new("kill").arg("-0").arg(child.to_string()).status();
     assert!(status.map(|s| !s.success()).unwrap_or(true));
 }

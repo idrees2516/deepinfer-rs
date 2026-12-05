@@ -1,10 +1,6 @@
-//! Server metrics: lock-free counters + latency histograms, rendered in
-//! the Prometheus text exposition format.
+//! Server metrics: lock-free counters + latency histograms, rendered in the Prometheus text exposition format.
 //!
-//! Everything is an `AtomicU64` behind an `Arc`, so the engine thread,
-//! connection workers and the accept loop all update without locks.
-//! Latencies accumulate in nanoseconds (`u64` wraps after ~584 years of
-//! summed time — irrelevant).
+//! Everything is an `AtomicU64` behind an `Arc`, so the engine thread, connection workers and the accept loop all update without locks. Latencies accumulate in nanoseconds (`u64` wraps after ~584 years of summed time — irrelevant).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -45,9 +41,7 @@ pub struct Histogram {
 impl Histogram {
     /// The standard latency layout: 5ms .. 30s, 16 buckets.
     fn latency() -> Histogram {
-        Histogram::with_buckets(&[
-            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0,
-        ])
+        Histogram::with_buckets(&[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0])
     }
 
     /// A histogram with explicit bucket upper bounds (seconds).
@@ -123,43 +117,27 @@ pub struct Metrics {
     pub spec_rollbacks: Counter,
     /// Tokens rolled back out of the caches on rejection (serve path).
     pub spec_rollback_tokens: Counter,
-    /// U10 (upstream `7008148` `stats_logger`): predicted-acceptance
-    /// accumulation — the sum of per-position confidence prefix
-    /// products in micro-units (rate x 1e6), one per **verified** draft
-    /// position (the rejected one included). Divided by
-    /// [`Metrics::spec_predicted_steps`] it is upstream's
-    /// `avg_predicted_accept_rate`.
+    /// U10 (upstream `7008148` `stats_logger`): predicted-acceptance accumulation — the sum of per-position confidence prefix products in micro-units (rate x 1e6), one per **verified** draft position (the rejected one included). Divided by [`Metrics::spec_predicted_steps`] it is upstream's `avg_predicted_accept_rate`.
     pub spec_predicted_rate_units: Counter,
-    /// Verified draft positions the predicted rates accumulate over
-    /// (serve path; see [`Metrics::spec_predicted_rate_units`]).
+    /// Verified draft positions the predicted rates accumulate over (serve path; see [`Metrics::spec_predicted_rate_units`]).
     pub spec_predicted_steps: Counter,
-    /// E1: model passes whose energy was recorded (decode steps and
-    /// spec rounds; the per-pass energy lane).
+    /// E1: model passes whose energy was recorded (decode steps and spec rounds; the per-pass energy lane).
     pub energy_passes: Counter,
-    /// E3 (EBM rerank): requests whose `n > 1` choices were reranked
-    /// by sequence energy.
+    /// E3 (EBM rerank): requests whose `n > 1` choices were reranked by sequence energy.
     pub ebm_rerank_requests: Counter,
     /// E3: choices scored by the sequence energy head.
     pub ebm_rerank_choices: Counter,
     /// E1: emitted tokens the recorded energies cover.
     pub energy_tokens: Counter,
-    /// E1: accumulated pass energies in micro-nats (energy x 1e6).
-    /// Divided by [`Metrics::energy_passes`] x 1e6 it is the mean
-    /// nats per pass.
+    /// E1: accumulated pass energies in micro-nats (energy x 1e6). Divided by [`Metrics::energy_passes`] x 1e6 it is the mean nats per pass.
     pub energy_units: Counter,
-    /// DFlash block-drafter rounds executed (serve path; counted next
-    /// to the DSpark round counters above when
-    /// `spec_drafter = block`).
+    /// DFlash block-drafter rounds executed (serve path; counted next to the DSpark round counters above when `spec_drafter = block`).
     pub spec_block_rounds: Counter,
-    /// DFlash acceptance-length accumulation: `produced` per block
-    /// round (accepted drafts + the bonus token — the reference's
-    /// `acceptance_lengths` list). Divided by
-    /// [`Metrics::spec_block_rounds`] it is the mean acceptance length.
+    /// DFlash acceptance-length accumulation: `produced` per block round (accepted drafts + the bonus token — the reference's `acceptance_lengths` list). Divided by [`Metrics::spec_block_rounds`] it is the mean acceptance length.
     pub spec_block_accept_units: Counter,
     /// Prefix-cache admissions that reused cached state.
     pub prefix_cache_hits: Counter,
-    /// Prompt tokens served from cached prefix state instead of a
-    /// fresh prefill.
+    /// Prompt tokens served from cached prefix state instead of a fresh prefill.
     pub prefix_cache_reused_tokens: Counter,
     /// Prompt snapshots inserted into the prefix cache.
     pub prefix_cache_inserts: Counter,
@@ -175,14 +153,11 @@ pub struct Metrics {
     pub pd_transfers: Counter,
     /// P/D: prompt tokens served from imported remote chains.
     pub pd_transfer_tokens: Counter,
-    /// P/D: prompts that fell back to a local prefill (reject,
-    /// abort, link death, decode failure).
+    /// P/D: prompts that fell back to a local prefill (reject, abort, link death, decode failure).
     pub pd_fallbacks: Counter,
-    /// P/D: KV units shipped on-the-fly (while the producing prefill
-    /// chunk was still mid-prompt).
+    /// P/D: KV units shipped on-the-fly (while the producing prefill chunk was still mid-prompt).
     pub pd_stream_units: Counter,
-    /// P/D: requests re-routed from a failed peer to a surviving one
-    /// (multi-peer routing) instead of falling back locally.
+    /// P/D: requests re-routed from a failed peer to a surviving one (multi-peer routing) instead of falling back locally.
     pub pd_reroutes: Counter,
     /// P/D: prefill-role link connections accepted.
     pub pd_links: Counter,
@@ -196,16 +171,12 @@ pub struct Metrics {
     pub connections: Counter,
     /// Rejected connections (over `max_connections`).
     pub connections_rejected: Counter,
+    /// Request dispatches that panicked (isolated: the worker answers 500 and the connection closes; the engine survives).
+    pub panics: Counter,
 }
 
-pub(crate) const ROUTE_LABELS: [&str; 6] = [
-    "/health",
-    "/v1/models",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/metrics",
-    "other",
-];
+pub(crate) const ROUTE_LABELS: [&str; 6] =
+    ["/health", "/v1/models", "/v1/chat/completions", "/v1/completions", "/metrics", "other"];
 
 impl Default for Metrics {
     fn default() -> Metrics {
@@ -254,6 +225,7 @@ impl Default for Metrics {
             request_latency: Histogram::latency(),
             connections: Counter::default(),
             connections_rejected: Counter::default(),
+            panics: Counter::default(),
         }
     }
 }
@@ -261,10 +233,7 @@ impl Default for Metrics {
 impl Metrics {
     /// Route label index for a request path.
     pub fn route_index(path: &str) -> usize {
-        ROUTE_LABELS
-            .iter()
-            .position(|r| *r == path)
-            .unwrap_or(ROUTE_LABELS.len() - 1)
+        ROUTE_LABELS.iter().position(|r| *r == path).unwrap_or(ROUTE_LABELS.len() - 1)
     }
 
     /// Seconds since server start.
@@ -275,10 +244,7 @@ impl Metrics {
 
 /// Unix timestamp in seconds (`created` fields of API responses).
 pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Renders the whole metric set in Prometheus text format (UTF-8).
@@ -300,118 +266,40 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
         "# HELP deepinfer_requests_total Total HTTP requests handled.\n# TYPE deepinfer_requests_total counter\n",
     );
     for (i, label) in ROUTE_LABELS.iter().enumerate() {
-        out.push_str(&format!(
-            "deepinfer_requests_total{{route=\"{label}\"}} {}\n",
-            m.requests[i].get()
-        ));
+        out.push_str(&format!("deepinfer_requests_total{{route=\"{label}\"}} {}\n", m.requests[i].get()));
     }
 
     out.push_str(
         "# HELP deepinfer_requests_failed_total Requests that returned 4xx/5xx.\n# TYPE deepinfer_requests_failed_total counter\n",
     );
     for (i, label) in ROUTE_LABELS.iter().enumerate() {
-        out.push_str(&format!(
-            "deepinfer_requests_failed_total{{route=\"{label}\"}} {}\n",
-            m.failures[i].get()
-        ));
+        out.push_str(&format!("deepinfer_requests_failed_total{{route=\"{label}\"}} {}\n", m.failures[i].get()));
     }
 
     for (name, help, c) in [
-        (
-            "deepinfer_prompt_tokens_total",
-            "Prompt tokens prefilled.",
-            &m.prompt_tokens,
-        ),
-        (
-            "deepinfer_completion_tokens_total",
-            "Completion tokens generated.",
-            &m.completion_tokens,
-        ),
-        (
-            "deepinfer_active_streams",
-            "Currently streaming responses.",
-            &m.active_streams,
-        ),
-        (
-            "deepinfer_engine_active",
-            "Requests inside the scheduler.",
-            &m.engine_active,
-        ),
-        (
-            "deepinfer_engine_queued",
-            "Requests waiting for admission.",
-            &m.engine_queued,
-        ),
-        (
-            "deepinfer_engine_steps_total",
-            "Scheduler steps executed.",
-            &m.engine_steps,
-        ),
-        (
-            "deepinfer_engine_errors_total",
-            "Engine step failures.",
-            &m.engine_errors,
-        ),
-        (
-            "deepinfer_aborted_requests_total",
-            "Requests aborted (disconnect/deadline).",
-            &m.aborted_requests,
-        ),
-        (
-            "deepinfer_spec_rounds_total",
-            "DSpark speculative rounds executed.",
-            &m.spec_rounds,
-        ),
-        (
-            "deepinfer_spec_draft_tokens_total",
-            "Draft tokens proposed by the MTP head.",
-            &m.spec_draft_tokens,
-        ),
-        (
-            "deepinfer_spec_accepted_tokens_total",
-            "Draft tokens accepted by verification.",
-            &m.spec_accepted_tokens,
-        ),
-        (
-            "deepinfer_spec_bonus_tokens_total",
-            "Bonus tokens emitted from the verification row.",
-            &m.spec_bonus_tokens,
-        ),
-        (
-            "deepinfer_spec_rollbacks_total",
-            "Spec rounds that rolled the caches back.",
-            &m.spec_rollbacks,
-        ),
-        (
-            "deepinfer_spec_rollback_tokens_total",
-            "Tokens rolled back on draft rejection.",
-            &m.spec_rollback_tokens,
-        ),
+        ("deepinfer_prompt_tokens_total", "Prompt tokens prefilled.", &m.prompt_tokens),
+        ("deepinfer_completion_tokens_total", "Completion tokens generated.", &m.completion_tokens),
+        ("deepinfer_active_streams", "Currently streaming responses.", &m.active_streams),
+        ("deepinfer_engine_active", "Requests inside the scheduler.", &m.engine_active),
+        ("deepinfer_engine_queued", "Requests waiting for admission.", &m.engine_queued),
+        ("deepinfer_engine_steps_total", "Scheduler steps executed.", &m.engine_steps),
+        ("deepinfer_engine_errors_total", "Engine step failures.", &m.engine_errors),
+        ("deepinfer_aborted_requests_total", "Requests aborted (disconnect/deadline).", &m.aborted_requests),
+        ("deepinfer_spec_rounds_total", "DSpark speculative rounds executed.", &m.spec_rounds),
+        ("deepinfer_spec_draft_tokens_total", "Draft tokens proposed by the MTP head.", &m.spec_draft_tokens),
+        ("deepinfer_spec_accepted_tokens_total", "Draft tokens accepted by verification.", &m.spec_accepted_tokens),
+        ("deepinfer_spec_bonus_tokens_total", "Bonus tokens emitted from the verification row.", &m.spec_bonus_tokens),
+        ("deepinfer_spec_rollbacks_total", "Spec rounds that rolled the caches back.", &m.spec_rollbacks),
+        ("deepinfer_spec_rollback_tokens_total", "Tokens rolled back on draft rejection.", &m.spec_rollback_tokens),
         (
             "deepinfer_ebm_rerank_requests_total",
             "Requests whose n>1 choices were reranked by sequence energy.",
             &m.ebm_rerank_requests,
         ),
-        (
-            "deepinfer_ebm_rerank_choices_total",
-            "Choices scored by the sequence energy head.",
-            &m.ebm_rerank_choices,
-        ),
-        (
-            "deepinfer_energy_passes_total",
-            "Model passes with recorded energy (the E1 lane).",
-            &m.energy_passes,
-        ),
-        (
-            "deepinfer_energy_tokens_total",
-            "Emitted tokens the recorded energies cover.",
-            &m.energy_tokens,
-        ),
-        (
-            "deepinfer_energy_units_total",
-            "Accumulated pass energies in micro-nats.",
-            &m.energy_units,
-        ),
+        ("deepinfer_ebm_rerank_choices_total", "Choices scored by the sequence energy head.", &m.ebm_rerank_choices),
+        ("deepinfer_energy_passes_total", "Model passes with recorded energy (the E1 lane).", &m.energy_passes),
+        ("deepinfer_energy_tokens_total", "Emitted tokens the recorded energies cover.", &m.energy_tokens),
+        ("deepinfer_energy_units_total", "Accumulated pass energies in micro-nats.", &m.energy_units),
         (
             "deepinfer_spec_block_rounds_total",
             "DFlash block-drafter speculative rounds executed.",
@@ -437,11 +325,7 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             "Prompt snapshots inserted into the prefix cache.",
             &m.prefix_cache_inserts,
         ),
-        (
-            "deepinfer_prefix_cache_entries",
-            "Live prefix-cache entries.",
-            &m.prefix_cache_entries,
-        ),
+        ("deepinfer_prefix_cache_entries", "Live prefix-cache entries.", &m.prefix_cache_entries),
         (
             "deepinfer_prefix_cache_tokens",
             "Tokens covered by live prefix-cache snapshots.",
@@ -452,16 +336,8 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             "Prefix-cache entries evicted (LRU or pressure).",
             &m.prefix_cache_evictions,
         ),
-        (
-            "deepinfer_pd_submissions_total",
-            "Prompts submitted to the remote prefill link.",
-            &m.pd_submissions,
-        ),
-        (
-            "deepinfer_pd_transfers_total",
-            "Remote prefills completed and imported.",
-            &m.pd_transfers,
-        ),
+        ("deepinfer_pd_submissions_total", "Prompts submitted to the remote prefill link.", &m.pd_submissions),
+        ("deepinfer_pd_transfers_total", "Remote prefills completed and imported.", &m.pd_transfers),
         (
             "deepinfer_pd_transfer_tokens_total",
             "Prompt tokens served from imported remote chains.",
@@ -477,38 +353,16 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
             "KV units shipped on-the-fly (while the producing prefill chunk was mid-prompt).",
             &m.pd_stream_units,
         ),
-        (
-            "deepinfer_pd_reroutes_total",
-            "Requests re-routed from a failed peer to a surviving one.",
-            &m.pd_reroutes,
-        ),
-        (
-            "deepinfer_pd_links_total",
-            "Prefill-role P/D link connections accepted.",
-            &m.pd_links,
-        ),
-        (
-            "deepinfer_pd_inflight",
-            "Prompts currently parked on the remote link.",
-            &m.pd_inflight,
-        ),
-        (
-            "deepinfer_connections_total",
-            "Accepted TCP connections.",
-            &m.connections,
-        ),
-        (
-            "deepinfer_connections_rejected_total",
-            "Connections rejected over the cap.",
-            &m.connections_rejected,
-        ),
+        ("deepinfer_pd_reroutes_total", "Requests re-routed from a failed peer to a surviving one.", &m.pd_reroutes),
+        ("deepinfer_pd_links_total", "Prefill-role P/D link connections accepted.", &m.pd_links),
+        ("deepinfer_pd_inflight", "Prompts currently parked on the remote link.", &m.pd_inflight),
+        ("deepinfer_connections_total", "Accepted TCP connections.", &m.connections),
+        ("deepinfer_connections_rejected_total", "Connections rejected over the cap.", &m.connections_rejected),
+        ("deepinfer_panics_total", "Request dispatches that panicked and were isolated.", &m.panics),
     ] {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} {}\n",
-            if name.ends_with("_total")
-                || name.ends_with("_steps_total")
-                || name.ends_with("connections_total")
-            {
+            if name.ends_with("_total") || name.ends_with("_steps_total") || name.ends_with("connections_total") {
                 "counter"
             } else {
                 "gauge"
@@ -546,16 +400,10 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
 
     // E1: the energy lane gauges — mean nats per pass and passes per
     // token (the loop governors of E2/L4 will read the same ring).
-    let energy_mean = if m.energy_passes.get() > 0 {
-        m.energy_units.get() as f64 / 1e6 / m.energy_passes.get() as f64
-    } else {
-        0.0
-    };
-    let passes_per_token = if m.energy_tokens.get() > 0 {
-        m.energy_passes.get() as f64 / m.energy_tokens.get() as f64
-    } else {
-        0.0
-    };
+    let energy_mean =
+        if m.energy_passes.get() > 0 { m.energy_units.get() as f64 / 1e6 / m.energy_passes.get() as f64 } else { 0.0 };
+    let passes_per_token =
+        if m.energy_tokens.get() > 0 { m.energy_passes.get() as f64 / m.energy_tokens.get() as f64 } else { 0.0 };
     out.push_str(&format!(
         "# HELP deepinfer_energy_mean_nats Mean pass energy in nats (NLL of emitted tokens per model pass).\n# TYPE deepinfer_energy_mean_nats gauge\ndeepinfer_energy_mean_nats {}\n",
         fmt_f64(energy_mean)
@@ -566,25 +414,13 @@ pub fn render_prometheus(m: &Metrics, model_name: &str, engine: &str) -> String 
     ));
 
     for (name, help, h) in [
-        (
-            "deepinfer_ttft_seconds",
-            "Time to first generated token.",
-            &m.ttft,
-        ),
-        (
-            "deepinfer_request_latency_seconds",
-            "Whole-request latency.",
-            &m.request_latency,
-        ),
+        ("deepinfer_ttft_seconds", "Time to first generated token.", &m.ttft),
+        ("deepinfer_request_latency_seconds", "Whole-request latency.", &m.request_latency),
     ] {
         let (buckets, sum, count) = h.snapshot();
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
         for (b, c) in &buckets {
-            let le = if b.is_infinite() {
-                "+Inf".to_string()
-            } else {
-                fmt_f64(*b)
-            };
+            let le = if b.is_infinite() { "+Inf".to_string() } else { fmt_f64(*b) };
             out.push_str(&format!("{name}_bucket{{le=\"{le}\"}} {c}\n"));
         }
         out.push_str(&format!("{name}_sum {}\n", fmt_f64(sum)));

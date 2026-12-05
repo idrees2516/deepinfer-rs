@@ -1,21 +1,8 @@
-//! Byte-level epsilon-NFA (Thompson construction) shared by every grammar
-//! front-end of `deepinfer-grammar`.
+//! Byte-level epsilon-NFA (Thompson construction) shared by every grammar front-end of `deepinfer-grammar`.
 //!
-//! This follows the classical Thompson NFA pipeline used by XGrammar
-//! (mlc-ai/xgrammar, `xgrammar/ebnf_script/` + `grammar.cc`): a parsed
-//! grammar tree is lowered to an NFA whose states are `u32` indices and
-//! whose transitions are either epsilon edges or single-byte edges
-//! (`0..=255`). Every construction path is allocation-bounded by
-//! [`GrammarLimits::max_nfa_nodes`] so that untrusted grammar input can
-//! never trigger unbounded memory growth — the builder returns
-//! `Error::CapacityExceeded` instead.
+//! This follows the classical Thompson NFA pipeline used by XGrammar (mlc-ai/xgrammar, `xgrammar/ebnf_script/` + `grammar.cc`): a parsed grammar tree is lowered to an NFA whose states are `u32` indices and whose transitions are either epsilon edges or single-byte edges (`0..=255`). Every construction path is allocation-bounded by [`GrammarLimits::max_nfa_nodes`] so that untrusted grammar input can never trigger unbounded memory growth — the builder returns `Error::CapacityExceeded` instead.
 //!
-//! Fragments are `(start, end)` node pairs with the invariant that the
-//! `end` node has no outgoing edges *at the time the fragment is
-//! returned*; combinators may then wire `end` onwards. `None` (of the
-//! `Option<Fragment>` returned by the lowerers) denotes the empty
-//! language (a dead branch), which is distinct from the empty *string*
-//! (a fragment whose start equals its end).
+//! Fragments are `(start, end)` node pairs with the invariant that the `end` node has no outgoing edges *at the time the fragment is returned*; combinators may then wire `end` onwards. `None` (of the `Option<Fragment>` returned by the lowerers) denotes the empty language (a dead branch), which is distinct from the empty *string* (a fragment whose start equals its end).
 
 use deepinfer_core::{ensure, Result};
 
@@ -36,9 +23,7 @@ impl ClassSet {
 
     /// All 256 bytes.
     pub fn full() -> ClassSet {
-        ClassSet {
-            bits: [u64::MAX; 4],
-        }
+        ClassSet { bits: [u64::MAX; 4] }
     }
 
     /// Adds a single byte.
@@ -87,9 +72,7 @@ impl ClassSet {
 
     /// Iterates member bytes in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u8> + '_ {
-        (0..=255u16)
-            .filter(move |&b| self.contains(b as u8))
-            .map(|b| b as u8)
+        (0..=255u16).filter(move |&b| self.contains(b as u8)).map(|b| b as u8)
     }
 }
 
@@ -132,10 +115,7 @@ pub struct NfaBuilder {
 impl NfaBuilder {
     /// Creates a builder bounded by `max_nodes`.
     pub fn new(max_nodes: usize) -> NfaBuilder {
-        NfaBuilder {
-            nfa: Nfa::default(),
-            max_nodes,
-        }
+        NfaBuilder { nfa: Nfa::default(), max_nodes }
     }
 
     /// Allocates a fresh node, enforcing the node budget.
@@ -173,8 +153,7 @@ impl NfaBuilder {
         Ok(Fragment { start: n, end: n })
     }
 
-    /// A fragment matching exactly one byte of `class`
-    /// (`None` if the class is empty = empty language).
+    /// A fragment matching exactly one byte of `class` (`None` if the class is empty = empty language).
     pub fn frag_class(&mut self, class: &ClassSet) -> Result<Option<Fragment>> {
         if class.is_empty() {
             return Ok(None);
@@ -202,9 +181,7 @@ impl NfaBuilder {
 
     /// Concatenation. Any dead (`None`) part makes the whole sequence dead.
     ///
-    /// The returned fragment keeps the FIRST part's start and the LAST
-    /// part's end — the entry point of a concatenation is its first
-    /// element, not its last.
+    /// The returned fragment keeps the FIRST part's start and the LAST part's end — the entry point of a concatenation is its first element, not its last.
     pub fn seq(&mut self, parts: Vec<Option<Fragment>>) -> Result<Option<Fragment>> {
         let mut it = parts.into_iter();
         let Some(first) = it.next() else {
@@ -223,14 +200,10 @@ impl NfaBuilder {
                 None => return Ok(None),
             }
         }
-        Ok(Some(Fragment {
-            start,
-            end: acc.end,
-        }))
+        Ok(Some(Fragment { start, end: acc.end }))
     }
 
-    /// Alternation. `None` if every branch is dead; a single live branch is
-    /// passed through unchanged.
+    /// Alternation. `None` if every branch is dead; a single live branch is passed through unchanged.
     pub fn alt(&mut self, branches: Vec<Option<Fragment>>) -> Result<Option<Fragment>> {
         let live: Vec<Fragment> = branches.into_iter().flatten().collect();
         match live.len() {
@@ -269,8 +242,7 @@ impl NfaBuilder {
         Ok(Fragment { start: s, end: e })
     }
 
-    /// Finishes the NFA: marks the fragment's end accepting. `None`
-    /// produces a valid NFA for the empty language (one dead start node).
+    /// Finishes the NFA: marks the fragment's end accepting. `None` produces a valid NFA for the empty language (one dead start node).
     pub fn finish(mut self, frag: Option<Fragment>) -> Result<Nfa> {
         match frag {
             Some(f) => {

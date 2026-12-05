@@ -1,40 +1,20 @@
 //! The free-block allocator policy behind the paged KV pools.
 //!
-//! Upstream commit `7008148` (`csrc/engine/block_allocator.{hpp,cpp}`)
-//! splits the block manager into a pure allocation policy beside the
-//! ref-counted manager: a plain free-list (default) or a buddy allocator
-//! that keeps block tables physically contiguous (chunked prefill and
-//! preemption-recompute friendly). This module ports both policies
-//! behind one interface for [`crate::serve::PagedState`]; the selection
-//! knob is `DEEPINFER_KV_BLOCK_ALLOCATOR` (`freelist` | `buddy`).
+//! Upstream commit `7008148` (`csrc/engine/block_allocator.{hpp,cpp}`) splits the block manager into a pure allocation policy beside the ref-counted manager: a plain free-list (default) or a buddy allocator that keeps block tables physically contiguous (chunked prefill and preemption-recompute friendly). This module ports both policies behind one interface for [`crate::serve::PagedState`]; the selection knob is `DEEPINFER_KV_BLOCK_ALLOCATOR` (`freelist` | `buddy`).
 //!
-//! Divergence from upstream (documented): the upstream free-list is an
-//! intrusive singly-linked FIFO that reserves block 0 as the null
-//! sentinel and reuses freed blocks oldest-first. Our historical Rust
-//! engine hands out pages `0, 1, 2, ...` from a `Vec`-backed stack and
-//! reuses freed pages most-recently-freed-first, and the deterministic
-//! modeled-trace CI lane pins that exact order. The default `Freelist`
-//! policy therefore reproduces the historical Rust behavior
-//! byte-for-byte (page 0 stays allocatable; emptiness is tracked by the
-//! container, not a sentinel). The `Buddy` policy is ported faithfully:
-//! block 0 stays reserved (the buddy merge guard needs an out-of-band
-//! block), free lists are intrusive circular doubly-linked lists per
-//! power-of-two order, and allocation prefers physical contiguity.
+//! Divergence from upstream (documented): the upstream free-list is an intrusive singly-linked FIFO that reserves block 0 as the null sentinel and reuses freed blocks oldest-first. Our historical Rust engine hands out pages `0, 1, 2, ...` from a `Vec`-backed stack and reuses freed pages most-recently-freed-first, and the deterministic modeled-trace CI lane pins that exact order. The default `Freelist` policy therefore reproduces the historical Rust behavior byte-for-byte (page 0 stays allocatable; emptiness is tracked by the container, not a sentinel). The `Buddy` policy is ported faithfully: block 0 stays reserved (the buddy merge guard needs an out-of-band block), free lists are intrusive circular doubly-linked lists per power-of-two order, and allocation prefers physical contiguity.
 
 use deepinfer_core::{ensure, env::KvBlockAllocator, Result};
 
 /// The allocation policy for the paged KV pools.
 #[derive(Debug)]
 pub(crate) enum BlockAllocator {
-    /// The historical engine free-list: a `Vec`-backed stack granting
-    /// pages `0, 1, 2, ...` then reusing freed pages
-    /// most-recently-freed-first (behavior-identical default).
+    /// The historical engine free-list: a `Vec`-backed stack granting pages `0, 1, 2, ...` then reusing freed pages most-recently-freed-first (behavior-identical default).
     Freelist {
         /// Free pages; the top of the stack is granted first.
         free: Vec<u32>,
     },
-    /// Upstream's power-of-two buddy allocator over `[1, n)` (block 0
-    /// reserved as the merge guard).
+    /// Upstream's power-of-two buddy allocator over `[1, n)` (block 0 reserved as the merge guard).
     Buddy(BuddyAllocator),
 }
 
@@ -42,15 +22,10 @@ impl BlockAllocator {
     /// Builds the policy `policy` over `n` pages.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] under the buddy policy when `n <= 1`
-    /// (upstream: "GPU blocks are too few") or when the order
-    /// bookkeeping would not fit (upstream's `int` overflow guard,
-    /// lifted to a practical bound).
+    /// [`Error::InvalidArgument`] under the buddy policy when `n <= 1` (upstream: "GPU blocks are too few") or when the order bookkeeping would not fit (upstream's `int` overflow guard, lifted to a practical bound).
     pub(crate) fn new(policy: KvBlockAllocator, n: usize) -> Result<Self> {
         match policy {
-            KvBlockAllocator::Freelist => Ok(BlockAllocator::Freelist {
-                free: (0..n as u32).rev().collect(),
-            }),
+            KvBlockAllocator::Freelist => Ok(BlockAllocator::Freelist { free: (0..n as u32).rev().collect() }),
             KvBlockAllocator::Buddy => Ok(BlockAllocator::Buddy(BuddyAllocator::new(n)?)),
         }
     }
@@ -63,10 +38,7 @@ impl BlockAllocator {
         }
     }
 
-    /// Grants one page, preferring `last + 1` when it is free so page
-    /// tables stay physically contiguous (the append path). With no
-    /// predecessor (`last == 0`) or a busy successor this falls back to
-    /// the policy's own choice.
+    /// Grants one page, preferring `last + 1` when it is free so page tables stay physically contiguous (the append path). With no predecessor (`last == 0`) or a busy successor this falls back to the policy's own choice.
     pub(crate) fn allocate_next(&mut self, last: u32) -> Option<u32> {
         match self {
             BlockAllocator::Freelist { free } => free.pop(),
@@ -74,8 +46,7 @@ impl BlockAllocator {
         }
     }
 
-    /// Returns page `p` to the policy (the manager has already dropped
-    /// its last lease).
+    /// Returns page `p` to the policy (the manager has already dropped its last lease).
     pub(crate) fn free_single(&mut self, p: u32) {
         match self {
             BlockAllocator::Freelist { free } => free.push(p),
@@ -83,11 +54,7 @@ impl BlockAllocator {
         }
     }
 
-    /// Frees an ascending run in one call (upstream's batch fast path:
-    /// the buddy policy decomposes the run into maximal power-of-two
-    /// chunks and merges buddies as it goes). The default free-list
-    /// appends the run in order, so the LIFO stack replays the run
-    /// reversed — exactly what successive single frees produce.
+    /// Frees an ascending run in one call (upstream's batch fast path: the buddy policy decomposes the run into maximal power-of-two chunks and merges buddies as it goes). The default free-list appends the run in order, so the LIFO stack replays the run reversed — exactly what successive single frees produce.
     pub(crate) fn free_batch(&mut self, run: &[u32]) {
         match self {
             BlockAllocator::Freelist { free } => {
@@ -100,18 +67,9 @@ impl BlockAllocator {
     }
 }
 
-/// Upstream `BlockManager::free_blocks_nolock` (commit `7008148`): drop
-/// one sequence's page leases from the table tail, freeing each maximal
-/// suffix of pages whose final lease just dropped through one batch
-/// allocator call (the buddy run fast path); a still-shared page splits
-/// the run and is skipped (its remaining leases stay held by the radix
-/// tree or other sequences). The refcounts are decremented as the walk
-/// proceeds, exactly like the upstream loop.
+/// Upstream `BlockManager::free_blocks_nolock` (commit `7008148`): drop one sequence's page leases from the table tail, freeing each maximal suffix of pages whose final lease just dropped through one batch allocator call (the buddy run fast path); a still-shared page splits the run and is skipped (its remaining leases stay held by the radix tree or other sequences). The refcounts are decremented as the walk proceeds, exactly like the upstream loop.
 ///
-/// This batched walk changes the free-list insertion order (tail groups
-/// first), so the byte-identical freelist default keeps the historical
-/// per-page ascending release instead; only the buddy policy routes
-/// its sequence detaches through here.
+/// This batched walk changes the free-list insertion order (tail groups first), so the byte-identical freelist default keeps the historical per-page ascending release instead; only the buddy policy routes its sequence detaches through here.
 pub(crate) fn free_refcounted(pages: &[u32], refs: &mut [u32], alloc: &mut BlockAllocator) {
     let mut end = pages.len();
     while end > 0 {
@@ -144,9 +102,7 @@ fn ilog2(x: u32) -> u32 {
     31 - x.leading_zeros()
 }
 
-/// Upstream's buddy allocator: `blocks[0..n]` are the page nodes and
-/// `blocks[n..n + num_orders]` are the circular heads of the per-order
-/// free lists. `order == -1` marks an allocated (or reserved) node.
+/// Upstream's buddy allocator: `blocks[0..n]` are the page nodes and `blocks[n..n + num_orders]` are the circular heads of the per-order free lists. `order == -1` marks an allocated (or reserved) node.
 #[derive(Debug)]
 pub(crate) struct BuddyAllocator {
     /// Total pages `[0, n)`; page 0 is reserved and never granted.
@@ -157,9 +113,7 @@ pub(crate) struct BuddyAllocator {
     blocks: Vec<BuddyNode>,
 }
 
-/// One buddy node: intrusive circular doubly-linked list membership and
-/// the order of the free block it heads (`-1` = allocated / not a free
-/// block head).
+/// One buddy node: intrusive circular doubly-linked list membership and the order of the free block it heads (`-1` = allocated / not a free block head).
 #[derive(Debug, Clone, Copy)]
 struct BuddyNode {
     next: u32,
@@ -170,11 +124,7 @@ struct BuddyNode {
 impl BuddyNode {
     /// An allocated node (no list membership).
     const fn allocated() -> BuddyNode {
-        BuddyNode {
-            next: 0,
-            prev: 0,
-            order: -1,
-        }
+        BuddyNode { next: 0, prev: 0, order: -1 }
     }
 }
 
@@ -182,19 +132,10 @@ impl BuddyAllocator {
     /// Builds the buddy policy over `n` pages with `[1, n)` free.
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when `n <= 1` or the order
-    /// bookkeeping would not fit.
+    /// [`Error::InvalidArgument`] when `n <= 1` or the order bookkeeping would not fit.
     fn new(n: usize) -> Result<Self> {
-        ensure!(
-            n > 1,
-            InvalidArgument,
-            "paged cache needs more than 1 page for the buddy allocator"
-        );
-        ensure!(
-            n <= (u32::MAX >> 1) as usize,
-            InvalidArgument,
-            "paged cache page count overflows the buddy allocator"
-        );
+        ensure!(n > 1, InvalidArgument, "paged cache needs more than 1 page for the buddy allocator");
+        ensure!(n <= (u32::MAX >> 1) as usize, InvalidArgument, "paged cache page count overflows the buddy allocator");
         let n = n as u32;
         let num_orders = 32 - (n - 1).leading_zeros(); // bit_width(n-1)
         let mut blocks = vec![BuddyNode::allocated(); (n + num_orders) as usize];
@@ -206,11 +147,7 @@ impl BuddyAllocator {
                 order: -1, // heads are not free block heads
             };
         }
-        let mut b = BuddyAllocator {
-            num_blocks: n,
-            num_orders,
-            blocks,
-        };
+        let mut b = BuddyAllocator { num_blocks: n, num_orders, blocks };
         b.insert_range(1, n);
         Ok(b)
     }
@@ -224,9 +161,7 @@ impl BuddyAllocator {
         })
     }
 
-    /// The canonical free partition: one `(start, order)` per free
-    /// block, collected per order in list order (test oracle for the
-    /// merge invariants).
+    /// The canonical free partition: one `(start, order)` per free block, collected per order in list order (test oracle for the merge invariants).
     #[cfg(test)]
     fn free_partition(&self) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
@@ -272,9 +207,7 @@ impl BuddyAllocator {
         node.order = -1;
     }
 
-    /// Decomposes `[start, end)` into ctz-aligned power-of-two chunks
-    /// and links each without buddy merging (the constructor and
-    /// split-remainder path).
+    /// Decomposes `[start, end)` into ctz-aligned power-of-two chunks and links each without buddy merging (the constructor and split-remainder path).
     fn insert_range(&mut self, mut start: u32, end: u32) {
         while start < end {
             let order = ctz(start).min(ilog2(end - start));
@@ -283,8 +216,7 @@ impl BuddyAllocator {
         }
     }
 
-    /// Grants `count` pages from the free block headed at `start`,
-    /// relinking the remainder `[start + count, start + 2^order)`.
+    /// Grants `count` pages from the free block headed at `start`, relinking the remainder `[start + count, start + 2^order)`.
     fn take_prefix(&mut self, start: u32, count: u32) {
         let order = self.blocks[start as usize].order as u32;
         debug_assert!(count > 0 && count <= (1 << order));
@@ -302,13 +234,9 @@ impl BuddyAllocator {
         Some(start)
     }
 
-    /// Upstream `allocate_next`: grant `last + 1` when it heads a free
-    /// block (keeping tables contiguous), else the largest free block.
+    /// Upstream `allocate_next`: grant `last + 1` when it heads a free block (keeping tables contiguous), else the largest free block.
     fn allocate_next(&mut self, last: u32) -> Option<u32> {
-        let start = if last > 0
-            && last + 1 < self.num_blocks
-            && self.blocks[(last + 1) as usize].order >= 0
-        {
+        let start = if last > 0 && last + 1 < self.num_blocks && self.blocks[(last + 1) as usize].order >= 0 {
             last + 1
         } else {
             self.largest_free_block()?
@@ -317,32 +245,23 @@ impl BuddyAllocator {
         Some(start)
     }
 
-    /// Frees one page with buddy merging (canonical: the free-block
-    /// partition depends only on the free page set, not the free
-    /// order).
+    /// Frees one page with buddy merging (canonical: the free-block partition depends only on the free page set, not the free order).
     fn free_single(&mut self, p: u32) {
         self.free_batch(std::slice::from_ref(&p));
     }
 
-    /// Frees an ascending run: each maximal power-of-two chunk is
-    /// merged along the buddy chain before linking (upstream
-    /// `free_batch`'s ascending-run fast path).
+    /// Frees an ascending run: each maximal power-of-two chunk is merged along the buddy chain before linking (upstream `free_batch`'s ascending-run fast path).
     fn free_batch(&mut self, run: &[u32]) {
         for chunk in AscendingRuns::new(run) {
             self.free_merged(chunk.0, chunk.1);
         }
     }
 
-    /// Frees `[start, start + 2^order)` as one order-sized block,
-    /// merging up the buddy chain while the buddy is a free block of
-    /// the same order.
+    /// Frees `[start, start + 2^order)` as one order-sized block, merging up the buddy chain while the buddy is a free block of the same order.
     fn free_merged(&mut self, mut start: u32, mut order: u32) {
         while order < self.num_orders {
             let buddy = start ^ (1 << order);
-            if buddy == 0
-                || buddy >= self.num_blocks
-                || self.blocks[buddy as usize].order as u32 != order
-            {
+            if buddy == 0 || buddy >= self.num_blocks || self.blocks[buddy as usize].order as u32 != order {
                 break;
             }
             self.list_del(buddy);
@@ -353,12 +272,7 @@ impl BuddyAllocator {
     }
 }
 
-/// Iterator over the maximal power-of-two chunks of ascending runs —
-/// upstream `free_batch`'s run decomposition (`order =
-/// min(ctz(start), ilog2(end - start))`, repeating inside a run until
-/// it is covered), yielding `(start, order)`. Non-consecutive entries
-/// (the manager never produces them) decompose as singleton runs,
-/// mirroring upstream's window scan.
+/// Iterator over the maximal power-of-two chunks of ascending runs — upstream `free_batch`'s run decomposition (`order = min(ctz(start), ilog2(end - start))`, repeating inside a run until it is covered), yielding `(start, order)`. Non-consecutive entries (the manager never produces them) decompose as singleton runs, mirroring upstream's window scan.
 struct AscendingRuns<'a> {
     run: &'a [u32],
     pos: usize,
@@ -412,8 +326,7 @@ impl Iterator for AscendingRuns<'_> {
 mod tests {
     use super::*;
 
-    /// Freelist byte-identity: the policy must reproduce the historical
-    /// `Vec` stack exactly (ascending initial grants, LIFO reuse).
+    /// Freelist byte-identity: the policy must reproduce the historical `Vec` stack exactly (ascending initial grants, LIFO reuse).
     #[test]
     fn freelist_matches_historical_vec() {
         let mut policy = BlockAllocator::new(KvBlockAllocator::Freelist, 8).unwrap();
@@ -438,8 +351,7 @@ mod tests {
         }
     }
 
-    /// Freelist `free_batch` of an ascending run appends in reverse —
-    /// exactly what successive single frees produce.
+    /// Freelist `free_batch` of an ascending run appends in reverse — exactly what successive single frees produce.
     #[test]
     fn freelist_free_batch_matches_singles() {
         let mut a = BlockAllocator::new(KvBlockAllocator::Freelist, 16).unwrap();
@@ -457,8 +369,7 @@ mod tests {
         }
     }
 
-    /// `allocate_next` ignores the predecessor under the freelist
-    /// policy (the historical stack has no contiguity preference).
+    /// `allocate_next` ignores the predecessor under the freelist policy (the historical stack has no contiguity preference).
     #[test]
     fn freelist_allocate_next_is_pop() {
         let mut policy = BlockAllocator::new(KvBlockAllocator::Freelist, 4).unwrap();
@@ -469,9 +380,7 @@ mod tests {
         assert!(policy.allocate_next(3).is_none());
     }
 
-    /// Buddy: page 0 is reserved and exactly `n - 1` pages come out;
-    /// freeing everything restores the constructor's canonical
-    /// partition.
+    /// Buddy: page 0 is reserved and exactly `n - 1` pages come out; freeing everything restores the constructor's canonical partition.
     #[test]
     fn buddy_reserves_block_zero_and_remerges() {
         let mut b = BuddyAllocator::new(9).unwrap();
@@ -491,9 +400,7 @@ mod tests {
         assert_eq!(b.free_partition(), ctor_partition);
     }
 
-    /// Buddy freeing an ascending run keeps the run grantable as one
-    /// physically-contiguous region (largest block preferred, then
-    /// `allocate_next` extends it).
+    /// Buddy freeing an ascending run keeps the run grantable as one physically-contiguous region (largest block preferred, then `allocate_next` extends it).
     #[test]
     fn buddy_batch_prefers_contiguity() {
         let mut b = BuddyAllocator::new(17).unwrap();
@@ -511,8 +418,7 @@ mod tests {
         assert_eq!((a, c, d), (4, 5, 6));
     }
 
-    /// Buddy `allocate_next` builds a long physically-contiguous page
-    /// table from fresh space.
+    /// Buddy `allocate_next` builds a long physically-contiguous page table from fresh space.
     #[test]
     fn buddy_allocate_next_extends_runs() {
         let mut b = BuddyAllocator::new(33).unwrap();
@@ -526,9 +432,7 @@ mod tests {
         assert_eq!(run, (first..first + 8).collect::<Vec<u32>>());
     }
 
-    /// Buddy merging is canonical: per-page frees reach the same free
-    /// partition as one batch free of the same page set (the invariant
-    /// our per-page release path relies on).
+    /// Buddy merging is canonical: per-page frees reach the same free partition as one batch free of the same page set (the invariant our per-page release path relies on).
     #[test]
     fn buddy_per_page_frees_converge_to_batch_free() {
         let mut a = BuddyAllocator::new(32).unwrap();
@@ -559,8 +463,7 @@ mod tests {
         assert!(BuddyAllocator::new(2).is_ok());
     }
 
-    /// The run decomposition matches upstream's `min(ctz(start),
-    /// ilog2(end - start))` chunking.
+    /// The run decomposition matches upstream's `min(ctz(start), ilog2(end - start))` chunking.
     #[test]
     fn ascending_runs_decompose_like_upstream() {
         let run = [4u32, 5, 6, 7, 8, 9];
@@ -577,8 +480,7 @@ mod tests {
         assert_eq!(chunks, vec![(8, 0), (4, 0)]);
     }
 
-    /// The policy adapter: buddy mode is observable through
-    /// [`BlockAllocator`], including exhaustion.
+    /// The policy adapter: buddy mode is observable through [`BlockAllocator`], including exhaustion.
     #[test]
     fn block_allocator_adapter_buddy_lifecycle() {
         let mut p = BlockAllocator::new(KvBlockAllocator::Buddy, 5).unwrap();
@@ -596,9 +498,7 @@ mod tests {
         assert_eq!(p.allocate_single(), Some(2));
     }
 
-    /// Upstream's refcount tail walk: a plain ascending table with
-    /// single leases frees as one tail group (one batch call), and a
-    /// shared page splits the walk while keeping its remaining lease.
+    /// Upstream's refcount tail walk: a plain ascending table with single leases frees as one tail group (one batch call), and a shared page splits the walk while keeping its remaining lease.
     #[test]
     fn free_refcounted_tail_groups_and_shared_splits() {
         // Buddy over 16 pages; grant [1, 9) as one table.
@@ -654,10 +554,7 @@ mod tests {
         assert_eq!(alloc2.allocate_single(), Some(pick));
     }
 
-    /// The freelist tail walk frees exactly the same page set as
-    /// per-page releases (the default policy keeps the historical
-    /// ascending per-page order for byte-identical traces; this pins
-    /// the walk's set semantics, shared pages included).
+    /// The freelist tail walk frees exactly the same page set as per-page releases (the default policy keeps the historical ascending per-page order for byte-identical traces; this pins the walk's set semantics, shared pages included).
     #[test]
     fn free_refcounted_freelist_frees_the_same_set() {
         let mut a = BlockAllocator::new(KvBlockAllocator::Freelist, 16).unwrap();

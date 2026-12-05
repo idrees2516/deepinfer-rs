@@ -1,16 +1,6 @@
 //! # deepinfer-mla
 //!
-//! FlashMLA-equivalent Multi-head Latent Attention (MLA) for
-//! DeepSeek-V4.1-Flash, following DeepSeek's FlashMLA reference
-//! implementation (github.com/deepseek-ai/FlashMLA): absorbed MQA over a
-//! compressed 512-dim KV row (448 latent + 64 interleaved rope dims), a
-//! paged KV cache with 64-token pages and Bf16 / FP8 (528 B) / FP4
-//! (288 B) V4.1 row formats, sparse decode with FlashMLA's split-K
-//! online-softmax structure, an exact transcription of the README's
-//! sparse-prefill pseudocode (DSA top-k selection, `topk_length`,
-//! `attn_sink`), causal dense prefill, the O-RoPE output conjugate, and
-//! the fused e4m3+e8m0 output cast consumed by the DeepGEMM-style
-//! epilogue einsum.
+//! FlashMLA-equivalent Multi-head Latent Attention (MLA) for DeepSeek-V4.1-Flash, following DeepSeek's FlashMLA reference implementation (github.com/deepseek-ai/FlashMLA): absorbed MQA over a compressed 512-dim KV row (448 latent + 64 interleaved rope dims), a paged KV cache with 64-token pages and Bf16 / FP8 (528 B) / FP4 (288 B) V4.1 row formats, sparse decode with FlashMLA's split-K online-softmax structure, an exact transcription of the README's sparse-prefill pseudocode (DSA top-k selection, `topk_length`, `attn_sink`), causal dense prefill, the O-RoPE output conjugate, and the fused e4m3+e8m0 output cast consumed by the DeepGEMM-style epilogue einsum.
 //!
 //! Fidelity notes:
 //! * [`flash_mla_decode`] processes the gathered KV rows in 64-row chunks

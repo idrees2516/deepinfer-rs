@@ -1,17 +1,12 @@
-//! The DSA "thunder" branch: semantic (content-based) scoring of
-//! (query, key) pairs.
+//! The DSA "thunder" branch: semantic (content-based) scoring of (query, key) pairs.
 //!
-//! This implements the exact semantics of DeepGEMM's V3.2
-//! `fp8_fp4_mqa_logits` kernel (DeepGEMM README, "MQA logits" section, as
-//! used by DeepSeek Sparse Attention — arXiv:2509.07152):
+//! This implements the exact semantics of DeepGEMM's V3.2 `fp8_fp4_mqa_logits` kernel (DeepGEMM README, "MQA logits" section, as used by DeepSeek Sparse Attention — arXiv:2509.07152):
 //!
 //! ```text
 //! score(i, j) = sum_h relu( qtilde_i^h . ktilde_j^h ) * w_i^h
 //! ```
 //!
-//! where the ReLU is applied to the per-head dot product **before** the
-//! per-head weighting and there is **no** `1/sqrt(d)` scaling. `qtilde` /
-//! `ktilde` are the projected indexer vectors after:
+//! where the ReLU is applied to the per-head dot product **before** the per-head weighting and there is **no** `1/sqrt(d)` scaling. `qtilde` / `ktilde` are the projected indexer vectors after:
 //!
 //! 1. per-(token, head) RMSNorm over the `head_dim` slice (eps 1e-6, no
 //!    weight);
@@ -49,9 +44,7 @@ const E4M3_MAX: f32 = 448.0;
 ///   queries are the SUFFIX of the KV sequence — the runtime convention;
 ///   `j == p_i` is kept, the V3.2 "current token" fix).
 ///
-/// Determinism: fixed sequential f32 accumulation (heads in ascending
-/// order, `deepinfer_core::math::dot` over the head slice), so the same
-/// inputs always produce bit-identical output.
+/// Determinism: fixed sequential f32 accumulation (heads in ascending order, `deepinfer_core::math::dot` over the head slice), so the same inputs always produce bit-identical output.
 pub fn thunder_scores(
     q: &[f32],
     k: &[f32],
@@ -63,43 +56,16 @@ pub fn thunder_scores(
     quant_block: usize,
     causal: bool,
 ) -> Result<Vec<f32>> {
-    ensure!(
-        num_heads >= 1,
-        InvalidArgument,
-        "num_heads must be >= 1 (got {num_heads})"
-    );
-    ensure!(
-        head_dim >= 1,
-        InvalidArgument,
-        "head_dim must be >= 1 (got {head_dim})"
-    );
-    ensure!(
-        quant_block >= 1,
-        InvalidArgument,
-        "quant_block must be >= 1 (got {quant_block})"
-    );
+    ensure!(num_heads >= 1, InvalidArgument, "num_heads must be >= 1 (got {num_heads})");
+    ensure!(head_dim >= 1, InvalidArgument, "head_dim must be >= 1 (got {head_dim})");
+    ensure!(quant_block >= 1, InvalidArgument, "quant_block must be >= 1 (got {quant_block})");
     let index_dim = checked_dim(num_heads, head_dim, "index dim")?;
     let q_len = checked_dim(s_q, index_dim, "q length")?;
-    ensure!(
-        q.len() == q_len,
-        DimensionMismatch,
-        "q has {} elements, expected s_q*index_dim = {q_len}",
-        q.len()
-    );
+    ensure!(q.len() == q_len, DimensionMismatch, "q has {} elements, expected s_q*index_dim = {q_len}", q.len());
     let k_len = checked_dim(s_kv, index_dim, "k length")?;
-    ensure!(
-        k.len() == k_len,
-        DimensionMismatch,
-        "k has {} elements, expected s_kv*index_dim = {k_len}",
-        k.len()
-    );
+    ensure!(k.len() == k_len, DimensionMismatch, "k has {} elements, expected s_kv*index_dim = {k_len}", k.len());
     let w_len = checked_dim(s_q, num_heads, "w length")?;
-    ensure!(
-        w.len() == w_len,
-        DimensionMismatch,
-        "w has {} elements, expected s_q*num_heads = {w_len}",
-        w.len()
-    );
+    ensure!(w.len() == w_len, DimensionMismatch, "w has {} elements, expected s_q*num_heads = {w_len}", w.len());
     ensure_finite(q, "q")?;
     ensure_finite(k, "k")?;
     ensure_finite(w, "w")?;
@@ -117,22 +83,10 @@ pub fn thunder_scores(
     rmsnorm_per_head(&mut kt, s_kv, num_heads, head_dim);
     lightning_quant(&mut kt, s_kv, index_dim, quant_block)?;
 
-    Ok(thunder_scoring_core(
-        &qt,
-        &KeyRows::single(&kt),
-        w,
-        s_q,
-        s_kv,
-        num_heads,
-        head_dim,
-        causal,
-    ))
+    Ok(thunder_scoring_core(&qt, &KeyRows::single(&kt), w, s_q, s_kv, num_heads, head_dim, causal))
 }
 
-/// Prepares the QUERY side in place: per-(token, head) RMSNorm then
-/// lightning quantization of every complete block — the same per-call
-/// preparation [`thunder_scores`] applies to its query matrix (the
-/// incremental path reuses it for the `s_q` fresh query rows).
+/// Prepares the QUERY side in place: per-(token, head) RMSNorm then lightning quantization of every complete block — the same per-call preparation [`thunder_scores`] applies to its query matrix (the incremental path reuses it for the `s_q` fresh query rows).
 pub(crate) fn prepare_queries_inplace(
     q: &mut [f32],
     s_q: usize,
@@ -145,9 +99,7 @@ pub(crate) fn prepare_queries_inplace(
     lightning_quant(q, s_q, index_dim, quant_block)
 }
 
-/// A two-segment key-state view: rows `[0, rows_a)` from `a`, the rest
-/// from `b` (the incremental path scores the lightning-quantized complete
-/// blocks from `a` and the RMSNormed trailing block from `b`).
+/// A two-segment key-state view: rows `[0, rows_a)` from `a`, the rest from `b` (the incremental path scores the lightning-quantized complete blocks from `a` and the RMSNormed trailing block from `b`).
 #[derive(Clone, Copy)]
 pub(crate) struct KeyRows<'a> {
     a: &'a [f32],
@@ -158,15 +110,10 @@ pub(crate) struct KeyRows<'a> {
 impl<'a> KeyRows<'a> {
     /// A single-segment view over `a`.
     pub(crate) fn single(a: &'a [f32]) -> Self {
-        KeyRows {
-            a,
-            b: &[],
-            rows_a: usize::MAX,
-        }
+        KeyRows { a, b: &[], rows_a: usize::MAX }
     }
 
-    /// A two-segment view (the first `rows_a` rows from `a`, the rest
-    /// from `b`).
+    /// A two-segment view (the first `rows_a` rows from `a`, the rest from `b`).
     pub(crate) fn split(a: &'a [f32], rows_a: usize, b: &'a [f32]) -> Self {
         KeyRows { a, b, rows_a }
     }
@@ -174,18 +121,13 @@ impl<'a> KeyRows<'a> {
     /// The `head_dim`-wide head slice `h` of key row `j`.
     #[inline]
     fn head_slice(&self, j: usize, h: usize, index_dim: usize, head_dim: usize) -> &'a [f32] {
-        let base: &[f32] = if j < self.rows_a {
-            &self.a[j * index_dim..]
-        } else {
-            &self.b[(j - self.rows_a) * index_dim..]
-        };
+        let base: &[f32] =
+            if j < self.rows_a { &self.a[j * index_dim..] } else { &self.b[(j - self.rows_a) * index_dim..] };
         &base[h * head_dim..(h + 1) * head_dim]
     }
 }
 
-/// The thunder scoring loop over PREPARED states (`qt`/`kt` per-head
-/// normed and block-quantized). Every cell accumulates `h`-ascending —
-/// bit-identical to the naive (i, j, h) nest.
+/// The thunder scoring loop over PREPARED states (`qt`/`kt` per-head normed and block-quantized). Every cell accumulates `h`-ascending — bit-identical to the naive (i, j, h) nest.
 pub(crate) fn thunder_scoring_core(
     qt: &[f32],
     kt: &KeyRows<'_>,
@@ -265,9 +207,7 @@ fn rmsnorm_per_head(x: &mut [f32], rows: usize, num_heads: usize, head_dim: usiz
     }
 }
 
-/// Lightning quantization: FP8 E4M3 with one E8M0 scale per COMPLETE
-/// `quant_block`-token chunk (the scale covers all heads and dims of the
-/// chunk). Trailing partial chunks are left in f32.
+/// Lightning quantization: FP8 E4M3 with one E8M0 scale per COMPLETE `quant_block`-token chunk (the scale covers all heads and dims of the chunk). Trailing partial chunks are left in f32.
 fn lightning_quant(x: &mut [f32], rows: usize, dim: usize, quant_block: usize) -> Result<()> {
     for b in 0..rows / quant_block {
         let start = b * quant_block * dim;
@@ -303,8 +243,7 @@ mod tests {
     use deepinfer_core::prop::{prop, random_vec};
     use deepinfer_core::rng::Philox;
 
-    /// Test-side re-implementation of the lightning quant (same semantics:
-    /// complete blocks only, E8M0 ceil scale, E4M3 RNE with saturation).
+    /// Test-side re-implementation of the lightning quant (same semantics: complete blocks only, E8M0 ceil scale, E4M3 RNE with saturation).
     fn naive_quant(x: &[f32], rows: usize, dim: usize, quant_block: usize) -> Vec<f32> {
         let mut out = x.to_vec();
         for b in 0..rows / quant_block {
@@ -332,8 +271,7 @@ mod tests {
         out
     }
 
-    /// Naive double-loop transcription of the thunder semantics (the
-    /// suffix-position causal clip).
+    /// Naive double-loop transcription of the thunder semantics (the suffix-position causal clip).
     fn naive_thunder(
         q: &[f32],
         k: &[f32],
@@ -368,10 +306,7 @@ mod tests {
             for j in 0..s_kv {
                 let mut acc = 0.0f32;
                 for h in 0..nh {
-                    let dv = dot(
-                        &qt[i * d + h * hd..i * d + (h + 1) * hd],
-                        &kt[j * d + h * hd..j * d + (h + 1) * hd],
-                    );
+                    let dv = dot(&qt[i * d + h * hd..i * d + (h + 1) * hd], &kt[j * d + h * hd..j * d + (h + 1) * hd]);
                     acc += (if dv > 0.0 { dv } else { 0.0 }) * w[i * nh + h];
                 }
                 out[i * s_kv + j] = acc;
@@ -468,24 +403,9 @@ mod tests {
         assert!(thunder_scores(&[1.0], &[1.0, 1.0], &[1.0, 1.0], 1, 1, 2, 1, 8, false).is_err());
         assert!(thunder_scores(&[1.0, 1.0], &[1.0], &[1.0, 1.0], 1, 1, 2, 1, 8, false).is_err());
         assert!(thunder_scores(&[1.0, 1.0], &[1.0, 1.0], &[1.0], 1, 1, 2, 1, 8, false).is_err());
-        assert!(
-            thunder_scores(&[1.0, 1.0], &[1.0, 1.0], &[1.0, 1.0], 1, 1, 0, 1, 8, false).is_err()
-        );
-        assert!(
-            thunder_scores(&[1.0, 1.0], &[1.0, 1.0], &[1.0, 1.0], 1, 1, 1, 1, 0, false).is_err()
-        );
-        assert!(thunder_scores(
-            &[f32::NAN, 1.0],
-            &[1.0, 1.0],
-            &[1.0, 1.0],
-            1,
-            1,
-            2,
-            1,
-            8,
-            false
-        )
-        .is_err());
+        assert!(thunder_scores(&[1.0, 1.0], &[1.0, 1.0], &[1.0, 1.0], 1, 1, 0, 1, 8, false).is_err());
+        assert!(thunder_scores(&[1.0, 1.0], &[1.0, 1.0], &[1.0, 1.0], 1, 1, 1, 1, 0, false).is_err());
+        assert!(thunder_scores(&[f32::NAN, 1.0], &[1.0, 1.0], &[1.0, 1.0], 1, 1, 2, 1, 8, false).is_err());
     }
 
     #[test]
@@ -502,11 +422,7 @@ mod tests {
             let qb = rng.uniform_usize(1, 4);
             let got = thunder_scores(&q, &k, &w, s_q, s_kv, nh, hd, qb, causal)?;
             let want = naive_thunder(&q, &k, &w, s_q, s_kv, nh, hd, qb, causal);
-            ensure!(
-                got == want,
-                Internal,
-                "thunder mismatch (qb={qb}, causal={causal})"
-            );
+            ensure!(got == want, Internal, "thunder mismatch (qb={qb}, causal={causal})");
             Ok(())
         });
     }

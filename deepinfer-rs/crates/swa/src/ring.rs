@@ -1,28 +1,16 @@
 //! Sliding-window KV row ring cache for YOCO decoder self-attention.
 //!
-//! YOCO ("You Only Cache Once", Sun et al., arXiv:2405.05254) replaces the
-//! self-attention half of the decoder with layers whose keys/values are
-//! only ever consumed inside a sliding window, so each such layer retains
-//! just the last `window` rows per sequence (DeepInfer upstream README:
-//! "YOCO SWA bounded replay"). MTP draft verification may reject suffix
-//! tokens, so the cache can also drop its newest rows before replaying
-//! from an earlier position (the `max_backtrack` headroom in
-//! [`crate::SwaConfig`]).
+//! YOCO ("You Only Cache Once", Sun et al., arXiv:2405.05254) replaces the self-attention half of the decoder with layers whose keys/values are only ever consumed inside a sliding window, so each such layer retains just the last `window` rows per sequence (DeepInfer upstream README: "YOCO SWA bounded replay"). MTP draft verification may reject suffix tokens, so the cache can also drop its newest rows before replaying from an earlier position (the `max_backtrack` headroom in [`crate::SwaConfig`]).
 //!
-//! The store is a `VecDeque` ring of owned `[dim]` rows: pushes and
-//! evictions are O(1), rows are allocated as they are pushed (never
-//! `window * dim` up front, so constructing a cache cannot be used for a
-//! denial-of-service), and the logical row order is fully deterministic.
+//! The store is a `VecDeque` ring of owned `[dim]` rows: pushes and evictions are O(1), rows are allocated as they are pushed (never `window * dim` up front, so constructing a cache cannot be used for a denial-of-service), and the logical row order is fully deterministic.
 
 use std::collections::VecDeque;
 
 use deepinfer_core::{ensure, Result};
 
-/// Ring buffer of the most recent decoder KV rows (one cache per
-/// self-attention layer per sequence), supporting MTP rollback.
+/// Ring buffer of the most recent decoder KV rows (one cache per self-attention layer per sequence), supporting MTP rollback.
 ///
-/// Rows are retained in logical order oldest..newest, at most `window` of
-/// them (the `window` passed to [`SwaRingCache::new`]).
+/// Rows are retained in logical order oldest..newest, at most `window` of them (the `window` passed to [`SwaRingCache::new`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwaRingCache {
     window: usize,
@@ -33,15 +21,9 @@ pub struct SwaRingCache {
 impl SwaRingCache {
     /// Creates a cache that retains up to `window` rows of width `dim`.
     ///
-    /// No allocation happens here (rows are stored as they are pushed), so
-    /// any `window` / `dim` — including `0` — is accepted: a
-    /// `window == 0` cache drops every pushed row and stays empty forever.
+    /// No allocation happens here (rows are stored as they are pushed), so any `window` / `dim` — including `0` — is accepted: a `window == 0` cache drops every pushed row and stays empty forever.
     pub fn new(window: usize, dim: usize) -> SwaRingCache {
-        SwaRingCache {
-            window,
-            dim,
-            rows: VecDeque::new(),
-        }
+        SwaRingCache { window, dim, rows: VecDeque::new() }
     }
 
     /// Number of retained rows (always `<= window`).
@@ -54,12 +36,10 @@ impl SwaRingCache {
         self.rows.is_empty()
     }
 
-    /// Appends `row` as the newest row, validating its width; when the
-    /// cache already holds `window` rows the oldest is evicted.
+    /// Appends `row` as the newest row, validating its width; when the cache already holds `window` rows the oldest is evicted.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::DimensionMismatch`] when
-    /// `row.len() != dim`; the cache is left untouched.
+    /// [`deepinfer_core::Error::DimensionMismatch`] when `row.len() != dim`; the cache is left untouched.
     pub fn push(&mut self, row: &[f32]) -> Result<()> {
         ensure!(
             row.len() == self.dim,
@@ -79,12 +59,10 @@ impl SwaRingCache {
         Ok(())
     }
 
-    /// Drops the `n` newest rows (MTP rollback of rejected draft tokens),
-    /// leaving older rows untouched.
+    /// Drops the `n` newest rows (MTP rollback of rejected draft tokens), leaving older rows untouched.
     ///
     /// # Errors
-    /// [`deepinfer_core::Error::InvalidArgument`] when `n > len`; the
-    /// cache is left untouched.
+    /// [`deepinfer_core::Error::InvalidArgument`] when `n > len`; the cache is left untouched.
     pub fn rollback(&mut self, n: usize) -> Result<()> {
         ensure!(
             n <= self.rows.len(),
@@ -99,8 +77,7 @@ impl SwaRingCache {
         Ok(())
     }
 
-    /// Returns the retained rows in logical order oldest..newest (at most
-    /// `window` rows).
+    /// Returns the retained rows in logical order oldest..newest (at most `window` rows).
     pub fn window_rows(&self) -> Vec<Vec<f32>> {
         self.rows.iter().cloned().collect()
     }
@@ -115,13 +92,9 @@ impl SwaRingCache {
         self.dim
     }
 
-    /// Absolute position of the oldest retained row, given `newest_pos` —
-    /// the absolute position of the newest retained row:
-    /// `newest_pos + 1 - len`.
+    /// Absolute position of the oldest retained row, given `newest_pos` — the absolute position of the newest retained row: `newest_pos + 1 - len`.
     ///
-    /// For an empty cache this is `newest_pos + 1` (the position the next
-    /// row would occupy). The subtraction saturates at `0` for
-    /// inconsistent inputs (`newest_pos + 1 < len`) instead of panicking.
+    /// For an empty cache this is `newest_pos + 1` (the position the next row would occupy). The subtraction saturates at `0` for inconsistent inputs (`newest_pos + 1 < len`) instead of panicking.
     pub fn start_position(&self, newest_pos: usize) -> usize {
         newest_pos.saturating_add(1).saturating_sub(self.rows.len())
     }
@@ -153,10 +126,7 @@ mod tests {
         c.push(&[1.0, 2.0]).unwrap();
         c.push(&[3.0, 4.0]).unwrap();
         c.push(&[5.0, 6.0]).unwrap();
-        assert_eq!(
-            c.window_rows(),
-            vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]
-        );
+        assert_eq!(c.window_rows(), vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]);
     }
 
     #[test]
@@ -206,10 +176,7 @@ mod tests {
     #[test]
     fn push_wrong_dim_errors_and_preserves_state() {
         let mut c = SwaRingCache::new(4, 3);
-        assert!(matches!(
-            c.push(&[1.0, 2.0]),
-            Err(Error::DimensionMismatch(_))
-        ));
+        assert!(matches!(c.push(&[1.0, 2.0]), Err(Error::DimensionMismatch(_))));
         assert!(c.is_empty());
         assert!(c.push(&[1.0, 2.0, 3.0]).is_ok());
         // Zero-width row for a dim-3 cache is also a mismatch.
@@ -281,22 +248,14 @@ mod tests {
                 }
                 ensure!(cache.len() == model.len(), Internal, "len at step {step}");
                 ensure!(cache.len() <= window, Internal, "capacity at step {step}");
-                ensure!(
-                    cache.is_empty() == model.is_empty(),
-                    Internal,
-                    "is_empty at step {step}"
-                );
+                ensure!(cache.is_empty() == model.is_empty(), Internal, "is_empty at step {step}");
                 let got = cache.window_rows();
                 let want: Vec<Vec<f32>> = model.iter().map(|(_, r)| r.clone()).collect();
                 ensure!(got == want, Internal, "rows at step {step}");
                 // start_position formula, including edge inputs.
                 for &p in &[0usize, 1, 7, 33] {
                     let expect = p.saturating_add(1).saturating_sub(model.len());
-                    ensure!(
-                        cache.start_position(p) == expect,
-                        Internal,
-                        "start_position({p}) at step {step}"
-                    );
+                    ensure!(cache.start_position(p) == expect, Internal, "start_position({p}) at step {step}");
                 }
             }
             Ok(())

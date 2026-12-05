@@ -1,12 +1,6 @@
 //! # deepinfer-mtp
 //!
-//! DSpark speculative decoding for DeepInfer-rs: the DeepSeek-V3
-//! Multi-Token-Prediction (MTP) draft module — V4.1-Flash ships exactly
-//! the first depth as its "NEXTN" decode layer (V3 technical report §2.3;
-//! DeepInfer env `DEEPINFER_USE_NEXTN_DECODE`, default 5) — plus
-//! DeepInfer's DSpark confidence-scheduled verification and the
-//! backtracking bookkeeping the runtime needs to roll rejected draft
-//! positions out of the KV/SWA caches.
+//! DSpark speculative decoding for DeepInfer-rs: the DeepSeek-V3 Multi-Token-Prediction (MTP) draft module — V4.1-Flash ships exactly the first depth as its "NEXTN" decode layer (V3 technical report §2.3; DeepInfer env `DEEPINFER_USE_NEXTN_DECODE`, default 5) — plus DeepInfer's DSpark confidence-scheduled verification and the backtracking bookkeeping the runtime needs to roll rejected draft positions out of the KV/SWA caches.
 //!
 //! Components:
 //! * [`MtpConfig`] — env-derived configuration.
@@ -24,12 +18,7 @@
 //!   DP draft-width synchronization (upstream `csrc/engine/mtp_varlen.hpp`,
 //!   commit `7008148`).
 //!
-//! Fidelity notes (CPU reference): the draft context is the single hidden
-//! vector of the last accepted position, so the shared block runs on a
-//! sequence of length 1 (single-head attention degenerates to the value
-//! path — see [`weights`]); stochastic verification resamples each
-//! position from the temperature-scaled target distribution with **no**
-//! nucleus filtering, per the DSpark verification contract.
+//! Fidelity notes (CPU reference): the draft context is the single hidden vector of the last accepted position, so the shared block runs on a sequence of length 1 (single-head attention degenerates to the value path — see [`weights`]); stochastic verification resamples each position from the temperature-scaled target distribution with **no** nucleus filtering, per the DSpark verification contract.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -44,16 +33,16 @@ pub mod verify;
 pub mod weights;
 
 pub use block::{
-    build_target_layer_ids, BlockDrafter, BlockDrafterConfig, BlockDrafterWeights, BlockKnobs,
-    BlockLayerWeights, MAX_BLOCK_LEN, MAX_DRAFT_LAYERS,
+    build_target_layer_ids, BlockDrafter, BlockDrafterConfig, BlockDrafterWeights, BlockKnobs, BlockLayerWeights,
+    MAX_BLOCK_LEN, MAX_DRAFT_LAYERS,
 };
 pub use config::MtpConfig;
 pub use draft::{DraftModel, DraftToken, NextNetDraft};
 pub use parallel::{ParallelDraftHead, MAX_PARALLEL_HEADS};
 pub use varlen::{has_draft_info, DpComm, LocalDpComm, VarlenBucket, VarlenError, VarlenPlanner};
 pub use verify::{
-    backtrack_steps, curve_depth, predicted_accept_rates, verify_greedy, verify_greedy_from_picks,
-    verify_stochastic, Decision, DsparkScheduler, VerificationOutcome,
+    backtrack_steps, curve_depth, predicted_accept_rates, verify_greedy, verify_greedy_from_picks, verify_stochastic,
+    Decision, DsparkScheduler, VerificationOutcome,
 };
 pub use weights::{MtpBlockWeights, MtpWeights};
 
@@ -62,15 +51,10 @@ mod tests {
     use super::*;
     use deepinfer_core::rng::Philox;
 
-    /// One full DSpark round: draft under the confidence scheduler, score
-    /// a synthetic target, verify greedily, check the rollback math.
+    /// One full DSpark round: draft under the confidence scheduler, score a synthetic target, verify greedily, check the rollback math.
     #[test]
     fn dspark_round_trip() {
-        let cfg = MtpConfig {
-            hidden: 8,
-            vocab: 12,
-            draft_len: 4,
-        };
+        let cfg = MtpConfig { hidden: 8, vocab: 12, draft_len: 4 };
         let mut rng = Philox::new(0xD5A2C, 1);
         let mut draft = NextNetDraft::from_config(&cfg, &mut rng);
         let sched = DsparkScheduler::new(cfg.draft_len);
@@ -83,10 +67,7 @@ mod tests {
             if sched.should_verify(&drafts) == Decision::VerifyNow {
                 break;
             }
-            assert!(
-                drafts.len() < cfg.draft_len,
-                "scheduler never asked to verify"
-            );
+            assert!(drafts.len() < cfg.draft_len, "scheduler never asked to verify");
             let d = draft.draft_step(last, &hidden).unwrap();
             last = d.token;
             drafts.push(d);

@@ -1,11 +1,6 @@
 //! # deepinfer-m4
 //!
-//! The MiniMax-M4 serving lane (arXiv:2612.08765): **MSA2** (MiniMax
-//! Sparse Attention 2) and **MFlashKV** — the attention and storage
-//! co-design the paper credits for its long-context serving
-//! efficiency, ported as a deterministic CPU reference under the
-//! house contract (`#![forbid(unsafe_code)]`, bit-exact goldens,
-//! Philox-deterministic weights).
+//! The MiniMax-M4 serving lane (arXiv:2612.08765): **MSA2** (MiniMax Sparse Attention 2) and **MFlashKV** — the attention and storage co-design the paper credits for its long-context serving efficiency, ported as a deterministic CPU reference under the house contract (`#![forbid(unsafe_code)]`, bit-exact goldens, Philox-deterministic weights).
 //!
 //! ## MSA2 (§2.1, Eq. 1–6)
 //!
@@ -48,48 +43,19 @@
 //!
 //! ## MFlashKV (§3.3.2)
 //!
-//! Long-context KV lives on the SSD tier as **4 KiB pages** — one
-//! 16-token block of the 8-bit shared KV (`16 × 256 = 4096` B) per
-//! page — while HBM holds the active session's **slot cache** with
-//! pinned sink/local blocks, reserved reads, and LRU historical
-//! blocks. The planner dedupes selections across query positions,
-//! resolves hits, and reserves+submits the missing page reads; the
-//! submission kernel returns immediately, virtual time advances with
-//! model computation, and the completion kernel validates before the
-//! consuming attention (Figure 11). See [`mflashkv`].
+//! Long-context KV lives on the SSD tier as **4 KiB pages** — one 16-token block of the 8-bit shared KV (`16 × 256 = 4096` B) per page — while HBM holds the active session's **slot cache** with pinned sink/local blocks, reserved reads, and LRU historical blocks. The planner dedupes selections across query positions, resolves hits, and reserves+submits the missing page reads; the submission kernel returns immediately, virtual time advances with model computation, and the completion kernel validates before the consuming attention (Figure 11). See [`mflashkv`].
 //!
 //! ## Storage accounting (§3.1/§3.3.2)
 //!
-//! `288 B/token/layer` at 8-bit precision (256 shared + 32 compressed
-//! index), one 4 KiB page per block, 65,536 block candidates at the
-//! 1M-token context — [`config::Msa2Config`] exposes the accounting
-//! and [`config::Msa2Config::m4_default`] pins the paper's operating
-//! point.
+//! `288 B/token/layer` at 8-bit precision (256 shared + 32 compressed index), one 4 KiB page per block, 65,536 block candidates at the 1M-token context — [`config::Msa2Config`] exposes the accounting and [`config::Msa2Config::m4_default`] pins the paper's operating point.
 //!
 //! ## The serving seam ([`serve`])
 //!
-//! [`serve::Msa2Serving`] ties the pieces into the per-token decode
-//! loop with the Figure-11 timeline: commit the token's shared-KV row
-//! (page at block completion, hot tail in HBM), consume the selection
-//! planned `m` layers ago (or the own-input selection for the first
-//! `m` layers), attend through the paged [`attn::KvBlockSource`]
-//! view with the speculative kernel, observe `x'_l`, and plan layer
-//! `l+m`'s selection + prefetch right then.
+//! [`serve::Msa2Serving`] ties the pieces into the per-token decode loop with the Figure-11 timeline: commit the token's shared-KV row (page at block completion, hot tail in HBM), consume the selection planned `m` layers ago (or the own-input selection for the first `m` layers), attend through the paged [`attn::KvBlockSource`] view with the speculative kernel, observe `x'_l`, and plan layer `l+m`'s selection + prefetch right then.
 //!
 //! ## Determinism contract
 //!
-//! Every stage is a deterministic function of its inputs with a
-//! pinned arithmetic order: the compressed indexer's pooled keys, the
-//! packed-u32 TopK (a total order over candidates), the reference
-//! softmax (position-ascending two-pass) and the speculative kernel
-//! (fixed descending traversal) are all bit-deterministic, and the
-//! incremental states (`IndexKeyState`, `SharedKvCache`) are
-//! bit-identical to cold rebuilds at every prefix with exact
-//! truncate-then-reappend rollback. The speculative kernel and the
-//! E4M3-refetched page path trade ULP-level differences for speed /
-//! capacity — both are deterministic given the same call sequence,
-//! and both are bounded against the canonical reference by
-//! tolerance-checked goldens.
+//! Every stage is a deterministic function of its inputs with a pinned arithmetic order: the compressed indexer's pooled keys, the packed-u32 TopK (a total order over candidates), the reference softmax (position-ascending two-pass) and the speculative kernel (fixed descending traversal) are all bit-deterministic, and the incremental states (`IndexKeyState`, `SharedKvCache`) are bit-identical to cold rebuilds at every prefix with exact truncate-then-reappend rollback. The speculative kernel and the E4M3-refetched page path trade ULP-level differences for speed / capacity — both are deterministic given the same call sequence, and both are bounded against the canonical reference by tolerance-checked goldens.
 //!
 //! ## Modeling choices
 //!
@@ -124,33 +90,26 @@ pub mod serve;
 pub mod weights;
 
 pub use attn::{
-    project_c_rows, project_main_queries, project_output, selected_attention_reference,
-    selected_attention_speculative, KvBlockSource, SharedKvCache, SpeculativeStats,
+    project_c_rows, project_main_queries, project_output, selected_attention_reference, selected_attention_speculative,
+    KvBlockSource, SharedKvCache, SpeculativeStats,
 };
 pub use config::Msa2Config;
-pub use indexer::{
-    index_key_rows, index_query_rows, index_scores, scores_over_pooled, IndexKeyState, Window,
-};
+pub use indexer::{index_key_rows, index_query_rows, index_scores, scores_over_pooled, IndexKeyState, Window};
 pub use lookahead::LookaheadFeeder;
 pub use mflashkv::{
-    dequantize_block_page, quantize_block_page, IoEngine, MFlashKV, PagedLayerView, SlotCache,
-    SsdTier,
+    dequantize_block_page, quantize_block_page, IoEngine, MFlashKV, PagedLayerView, SlotCache, SsdTier,
 };
-pub use select::{
-    pack_desc, score_to_u16, select_blocks, unpack_block, unpack_score_u16, BlockSelection,
-};
+pub use select::{pack_desc, score_to_u16, select_blocks, unpack_block, unpack_score_u16, BlockSelection};
 pub use serve::Msa2Serving;
 pub use weights::Msa2Weights;
 
-/// RMSNorm epsilon shared by the MSA2 normalizations (the per-head
-/// query/key norms and the Eq. 6 attention-input norms).
+/// RMSNorm epsilon shared by the MSA2 normalizations (the per-head query/key norms and the Eq. 6 attention-input norms).
 pub(crate) const NORM_EPS: f32 = 1e-6;
 
 /// Checked multiplication for allocation-size math (DoS guard).
 pub(crate) fn checked_dim(a: usize, b: usize, what: &str) -> deepinfer_core::Result<usize> {
-    a.checked_mul(b).ok_or_else(|| {
-        deepinfer_core::Error::CapacityExceeded(format!("{what}: {a} * {b} overflows usize"))
-    })
+    a.checked_mul(b)
+        .ok_or_else(|| deepinfer_core::Error::CapacityExceeded(format!("{what}: {a} * {b} overflows usize")))
 }
 
 /// Ensures every element of `x` is finite.
@@ -161,8 +120,7 @@ pub(crate) fn ensure_finite(x: &[f32], name: &str) -> deepinfer_core::Result<()>
     Ok(())
 }
 
-/// Ensures every element is finite or exactly `-inf` (the causal-mask
-/// sentinel).
+/// Ensures every element is finite or exactly `-inf` (the causal-mask sentinel).
 pub(crate) fn ensure_scores_valid(x: &[f32], name: &str) -> deepinfer_core::Result<()> {
     for (i, &v) in x.iter().enumerate() {
         deepinfer_core::ensure!(
@@ -174,19 +132,8 @@ pub(crate) fn ensure_scores_valid(x: &[f32], name: &str) -> deepinfer_core::Resu
     Ok(())
 }
 
-/// Row-major `X @ W^T` projection — the house register-blocked form
-/// (4 independent accumulators per token; every output element still
-/// accumulates strictly `u`-ascending, so the result is bit-identical
-/// to the sequential-order determinism contract — the 4-row block is
-/// ILP, not reassociation).
-pub(crate) fn project_xwt(
-    out: &mut [f32],
-    w: &[f32],
-    x: &[f32],
-    n: usize,
-    cols: usize,
-    rows: usize,
-) {
+/// Row-major `X @ W^T` projection — the house register-blocked form (4 independent accumulators per token; every output element still accumulates strictly `u`-ascending, so the result is bit-identical to the sequential-order determinism contract — the 4-row block is ILP, not reassociation).
+pub(crate) fn project_xwt(out: &mut [f32], w: &[f32], x: &[f32], n: usize, cols: usize, rows: usize) {
     for t in 0..n {
         let xr = &x[t * cols..t * cols + cols];
         let or_ = &mut out[t * rows..t * rows + rows];

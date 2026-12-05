@@ -1,0 +1,16 @@
+[package]
+name = "deepinfer-graph"
+description = "Compute-graph optimizer for DeepInfer-rs: a typed layer op-graph with peephole passes (dead-op elimination, elementwise fusion, constant folding), a liveness-driven buffer planner, and the prefill/decode graph-bucket planner the CUDA/HIP graph capture consumes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["deepseek", "graph", "optimizer", "fusion", "cuda-graph"]
+categories = ["science"]
+
+[dependencies]
+deepinfer-core = { path = "../core" }
+
+[lints]
+workspace = true

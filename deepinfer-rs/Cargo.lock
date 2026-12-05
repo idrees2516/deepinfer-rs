@@ -372,6 +372,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepinfer-graph"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+]
+
+[[package]]
 name = "deepinfer-kernels"
 version = "0.1.0"
 dependencies = [
@@ -437,6 +444,7 @@ dependencies = [
  "deepinfer-gemm",
  "deepinfer-gpu",
  "deepinfer-grammar",
+ "deepinfer-graph",
  "deepinfer-kernels",
  "deepinfer-mla",
  "deepinfer-moe",

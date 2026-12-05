@@ -1,10 +1,6 @@
 //! Private KV-cache row codecs for the three [`CacheFormat`] variants.
 //!
-//! The `deepinfer-fp8` crate (which owns the V4.1 KV-cache codecs per the
-//! workspace SPEC: `quantize_kv_cache_v41_fp8` / `dequantize_kv_cache_v41_fp8`
-//! and the `_fp4` pair) is still a placeholder at the time of writing, so
-//! this module carries private mirrors with byte-identical semantics
-//! (FlashMLA README, V4.1 cache formats):
+//! The `deepinfer-fp8` crate (which owns the V4.1 KV-cache codecs per the workspace SPEC: `quantize_kv_cache_v41_fp8` / `dequantize_kv_cache_v41_fp8` and the `_fp4` pair) is still a placeholder at the time of writing, so this module carries private mirrors with byte-identical semantics (FlashMLA README, V4.1 cache formats):
 //!
 //! * **FP8** (`Fp8Group32`, 528 B per 512-dim row): one E4M3 value per dim
 //!   followed by one UE8M0 scale per 32 dims, with scale =
@@ -16,14 +12,12 @@
 //!   floored to at least the smallest positive E4M3 normal (2^-6).
 //! * **BF16**: little-endian BF16 per dim.
 //!
-//! The helpers are dimension-generic (the canonical 512-dim row yields
-//! exactly 528 / 288 / 1024 bytes); switching to the `deepinfer-fp8` APIs
-//! once that crate lands is a drop-in replacement.
+//! The helpers are dimension-generic (the canonical 512-dim row yields exactly 528 / 288 / 1024 bytes); switching to the `deepinfer-fp8` APIs once that crate lands is a drop-in replacement.
 
 use crate::config::CacheFormat;
 use deepinfer_core::format::{
-    bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f32_to_bf16_rne, f32_to_e2m1_rne,
-    f32_to_e4m3_rne, f32_to_e8m0, E8M0Round,
+    bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f32_to_bf16_rne, f32_to_e2m1_rne, f32_to_e4m3_rne, f32_to_e8m0,
+    E8M0Round,
 };
 use deepinfer_core::{ensure, Error, Result};
 
@@ -43,8 +37,7 @@ pub(crate) fn row_bytes(format: CacheFormat, head_dim: usize) -> Option<usize> {
     }
 }
 
-/// UE8M0 scale byte for one group: `2^ceil(log2(amax / 448))`, `0`
-/// (2^-127) for an all-zero group. Mirrors DeepGEMM's activation recipe.
+/// UE8M0 scale byte for one group: `2^ceil(log2(amax / 448))`, `0` (2^-127) for an all-zero group. Mirrors DeepGEMM's activation recipe.
 fn fp8_group_scale(group: &[f32]) -> Result<u8> {
     let mut amax = 0.0f32;
     for &v in group {
@@ -53,19 +46,14 @@ fn fp8_group_scale(group: &[f32]) -> Result<u8> {
             amax = a;
         }
     }
-    ensure!(
-        amax.is_finite(),
-        Numerical,
-        "non-finite value in FP8 quantization group"
-    );
+    ensure!(amax.is_finite(), Numerical, "non-finite value in FP8 quantization group");
     if amax == 0.0 {
         return Ok(0);
     }
     f32_to_e8m0(amax / 448.0, E8M0Round::Ceil)
 }
 
-/// E4M3 scale value for one FP4 group: `amax / 6` rounded to the E4M3
-/// lattice with RNE, floored to the smallest positive normal.
+/// E4M3 scale value for one FP4 group: `amax / 6` rounded to the E4M3 lattice with RNE, floored to the smallest positive normal.
 fn fp4_group_scale(group: &[f32]) -> Result<f32> {
     let mut amax = 0.0f32;
     for &v in group {
@@ -74,33 +62,19 @@ fn fp4_group_scale(group: &[f32]) -> Result<f32> {
             amax = a;
         }
     }
-    ensure!(
-        amax.is_finite(),
-        Numerical,
-        "non-finite value in FP4 quantization group"
-    );
+    ensure!(amax.is_finite(), Numerical, "non-finite value in FP4 quantization group");
     if amax == 0.0 {
         return Ok(E4M3_MIN_NORMAL);
     }
     let s = e4m3_to_f32(f32_to_e4m3_rne(amax / 6.0, true));
-    Ok(if s < E4M3_MIN_NORMAL {
-        E4M3_MIN_NORMAL
-    } else {
-        s
-    })
+    Ok(if s < E4M3_MIN_NORMAL { E4M3_MIN_NORMAL } else { s })
 }
 
 /// Quantizes one KV-cache token row (`dims`) into `out` per `format`.
 pub(crate) fn quantize_row(format: CacheFormat, dims: &[f32], out: &mut [u8]) -> Result<()> {
-    let expect = row_bytes(format, dims.len()).ok_or_else(|| {
-        Error::CapacityExceeded(format!("row byte size overflows for {} dims", dims.len()))
-    })?;
-    ensure!(
-        out.len() == expect,
-        DimensionMismatch,
-        "quantize buffer has {} bytes, expected {expect}",
-        out.len()
-    );
+    let expect = row_bytes(format, dims.len())
+        .ok_or_else(|| Error::CapacityExceeded(format!("row byte size overflows for {} dims", dims.len())))?;
+    ensure!(out.len() == expect, DimensionMismatch, "quantize buffer has {} bytes, expected {expect}", out.len());
     match format {
         CacheFormat::Bf16 => {
             for (i, &v) in dims.iter().enumerate() {
@@ -139,14 +113,9 @@ pub(crate) fn quantize_row(format: CacheFormat, dims: &[f32], out: &mut [u8]) ->
     Ok(())
 }
 
-/// Dequantizes one KV-cache token row from `bytes` into `out` (values are
-/// `dequant(v) * scale` per group). Sizes must match
-/// [`row_bytes`] — enforced by the caller.
+/// Dequantizes one KV-cache token row from `bytes` into `out` (values are `dequant(v) * scale` per group). Sizes must match [`row_bytes`] — enforced by the caller.
 pub(crate) fn dequantize_row(format: CacheFormat, bytes: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(
-        bytes.len(),
-        row_bytes(format, out.len()).unwrap_or(usize::MAX)
-    );
+    debug_assert_eq!(bytes.len(), row_bytes(format, out.len()).unwrap_or(usize::MAX));
     match format {
         CacheFormat::Bf16 => {
             for (i, v) in out.iter_mut().enumerate() {
@@ -176,10 +145,7 @@ pub(crate) fn dequantize_row(format: CacheFormat, bytes: &[u8], out: &mut [f32])
     }
 }
 
-/// Per-row E4M3 + UE8M0 cast with groups of `group` consecutive dims
-/// (DeepGEMM per-token recipe, granularity 1x`group`). `values` receives
-/// the E4M3 bytes and `scales` the UE8M0 bytes. Mirrors the fp8 crate's
-/// specified `per_token_cast_row`; used by the fused attention epilogue.
+/// Per-row E4M3 + UE8M0 cast with groups of `group` consecutive dims (DeepGEMM per-token recipe, granularity 1x`group`). `values` receives the E4M3 bytes and `scales` the UE8M0 bytes. Mirrors the fp8 crate's specified `per_token_cast_row`; used by the fused attention epilogue.
 pub(crate) fn quantize_e4m3_e8m0_groups(
     dims: &[f32],
     group: usize,
@@ -299,20 +265,14 @@ mod tests {
         for _ in 0..25 {
             let dims: Vec<f32> = (0..512).map(|_| rng.uniform_f32(-1.0, 1.0)).collect();
             let amax = dims.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-            for (format, tol) in [
-                (CacheFormat::Fp8Group32, 0.13 * 1.0 + 1e-6),
-                (CacheFormat::Fp4Group16, 3.0),
-            ] {
+            for (format, tol) in [(CacheFormat::Fp8Group32, 0.13 * 1.0 + 1e-6), (CacheFormat::Fp4Group16, 3.0)] {
                 let n = row_bytes(format, 512).unwrap();
                 let mut bytes = vec![0u8; n];
                 quantize_row(format, &dims, &mut bytes).unwrap();
                 let mut back = vec![0.0f32; 512];
                 dequantize_row(format, &bytes, &mut back);
                 for (a, b) in dims.iter().zip(back.iter()) {
-                    assert!(
-                        (a - b).abs() <= tol,
-                        "{format:?}: |{a} - {b}| > {tol} (amax {amax})"
-                    );
+                    assert!((a - b).abs() <= tol, "{format:?}: |{a} - {b}| > {tol} (amax {amax})");
                 }
             }
         }
@@ -321,11 +281,7 @@ mod tests {
     #[test]
     fn quantization_is_deterministic() {
         let dims: Vec<f32> = (0..64).map(|i| ((i % 13) as f32 - 6.0) * 0.37).collect();
-        for format in [
-            CacheFormat::Bf16,
-            CacheFormat::Fp8Group32,
-            CacheFormat::Fp4Group16,
-        ] {
+        for format in [CacheFormat::Bf16, CacheFormat::Fp8Group32, CacheFormat::Fp4Group16] {
             let n = row_bytes(format, 64).unwrap();
             let mut a = vec![0u8; n];
             let mut b = vec![1u8; n];

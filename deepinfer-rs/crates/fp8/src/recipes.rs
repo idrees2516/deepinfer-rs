@@ -1,5 +1,4 @@
-//! Quantization recipes: DeepGEMM activation/weight casting and the
-//! FlashMLA V4.1 KV-cache row formats.
+//! Quantization recipes: DeepGEMM activation/weight casting and the FlashMLA V4.1 KV-cache row formats.
 //!
 //! All recipes share two conventions:
 //!
@@ -33,9 +32,7 @@ const E2M1_MAX: f32 = 6.0;
 /// Smallest positive E4M3 magnitude (min subnormal, `2^-9`).
 const E4M3_MIN_SUBNORMAL: f32 = 0.001_953_125;
 
-/// Maximum absolute value of `seg`, with `NaN` mapped to `0.0` (a single
-/// NaN must not poison the group scale). May return `+inf` when the group
-/// contains an infinite entry; callers clamp before scale selection.
+/// Maximum absolute value of `seg`, with `NaN` mapped to `0.0` (a single NaN must not poison the group scale). May return `+inf` when the group contains an infinite entry; callers clamp before scale selection.
 fn group_amax(seg: &[f32]) -> f32 {
     let mut amax = 0.0f32;
     for &v in seg {
@@ -47,11 +44,7 @@ fn group_amax(seg: &[f32]) -> f32 {
     amax
 }
 
-/// UE8M0 scale byte for a group amax: `2^ceil(log2(amax/448))` clamped to
-/// `[2^-127, 2^127]`. `amax <= 0` (all-zero group) yields byte 0 (`2^-127`).
-/// A non-finite amax (group containing `±Inf`) is clamped to `f32::MAX`, so
-/// the scale stays finite and infinite entries saturate to `±448` after
-/// scaling instead of producing NaN encodings.
+/// UE8M0 scale byte for a group amax: `2^ceil(log2(amax/448))` clamped to `[2^-127, 2^127]`. `amax <= 0` (all-zero group) yields byte 0 (`2^-127`). A non-finite amax (group containing `±Inf`) is clamped to `f32::MAX`, so the scale stays finite and infinite entries saturate to `±448` after scaling instead of producing NaN encodings.
 fn ue8m0_scale_byte(amax: f32) -> u8 {
     let amax = if amax.is_finite() { amax } else { f32::MAX };
     if amax <= 0.0 {
@@ -62,8 +55,7 @@ fn ue8m0_scale_byte(amax: f32) -> u8 {
     f32_to_e8m0(amax / E4M3_MAX, E8M0Round::Ceil).unwrap_or_default()
 }
 
-/// Maps `NaN` to `+0` before value quantization (documented no-panic
-/// policy: quantized payloads never contain the E4M3 NaN encoding).
+/// Maps `NaN` to `+0` before value quantization (documented no-panic policy: quantized payloads never contain the E4M3 NaN encoding).
 #[inline]
 fn sanitize(v: f32) -> f32 {
     if v.is_nan() {
@@ -73,40 +65,22 @@ fn sanitize(v: f32) -> f32 {
     }
 }
 
-/// Per-token-group E4M3 quantization with UE8M0 scales (DeepGEMM activation
-/// recipe, granularity `1 x group` — `128` by default).
+/// Per-token-group E4M3 quantization with UE8M0 scales (DeepGEMM activation recipe, granularity `1 x group` — `128` by default).
 ///
-/// `x` is `rows x cols` row-major with `cols` = K. For every (row, group)
-/// pair the scale is `2^ceil(log2(amax/448))` as an e8m0 byte and each value
-/// is `f32_to_e4m3_rne(x / scale, /* saturate */ true)`.
+/// `x` is `rows x cols` row-major with `cols` = K. For every (row, group) pair the scale is `2^ceil(log2(amax/448))` as an e8m0 byte and each value is `f32_to_e4m3_rne(x / scale, /* saturate */ true)`.
 ///
-/// Returns `(values, scales)` where `values.len() == x.len()` and
-/// `scales.len() == rows * (cols / group)` laid out row-major as
-/// `[row][group]` (the scale of value `i` is `scales[i / group]`).
+/// Returns `(values, scales)` where `values.len() == x.len()` and `scales.len() == rows * (cols / group)` laid out row-major as `[row][group]` (the scale of value `i` is `scales[i / group]`).
 ///
 /// # Errors
 ///
 /// - `group == 0`, `cols == 0`, `x.len() % cols != 0`, or
 ///   `cols % group != 0` (DeepGEMM requires K aligned to the granularity).
 /// - The scale-buffer length overflows `usize` (DoS guard).
-pub fn quantize_per_token_group(
-    x: &[f32],
-    cols: usize,
-    group: usize,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+pub fn quantize_per_token_group(x: &[f32], cols: usize, group: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     ensure!(group > 0, InvalidArgument, "group must be > 0, got {group}");
     ensure!(cols > 0, InvalidArgument, "cols must be > 0, got {cols}");
-    ensure!(
-        x.len() % cols == 0,
-        DimensionMismatch,
-        "x has {} elements, not a multiple of cols = {cols}",
-        x.len()
-    );
-    ensure!(
-        cols % group == 0,
-        InvalidArgument,
-        "cols = {cols} must be a multiple of group = {group}"
-    );
+    ensure!(x.len() % cols == 0, DimensionMismatch, "x has {} elements, not a multiple of cols = {cols}", x.len());
+    ensure!(cols % group == 0, InvalidArgument, "cols = {cols} must be a multiple of group = {group}");
     let rows = x.len() / cols;
     let groups_per_row = cols / group;
     let n_scales = row_checked_mul(rows, groups_per_row, "scale count")?;
@@ -127,32 +101,17 @@ pub fn quantize_per_token_group(
     Ok((values, scales))
 }
 
-/// Dequantizes [`quantize_per_token_group`] output:
-/// `out[i] = e4m3_to_f32(v[i]) * e8m0_to_f32(sf[i / group])`.
+/// Dequantizes [`quantize_per_token_group`] output: `out[i] = e4m3_to_f32(v[i]) * e8m0_to_f32(sf[i / group])`.
 ///
 /// # Errors
 ///
 /// - `group == 0`, `cols == 0`, `v.len() % cols != 0`, `cols % group != 0`,
 ///   or `sf.len() != (v.len() / cols) * (cols / group)`.
-pub fn dequantize_per_token_group(
-    v: &[u8],
-    sf: &[u8],
-    cols: usize,
-    group: usize,
-) -> Result<Vec<f32>> {
+pub fn dequantize_per_token_group(v: &[u8], sf: &[u8], cols: usize, group: usize) -> Result<Vec<f32>> {
     ensure!(group > 0, InvalidArgument, "group must be > 0, got {group}");
     ensure!(cols > 0, InvalidArgument, "cols must be > 0, got {cols}");
-    ensure!(
-        v.len() % cols == 0,
-        DimensionMismatch,
-        "v has {} elements, not a multiple of cols = {cols}",
-        v.len()
-    );
-    ensure!(
-        cols % group == 0,
-        InvalidArgument,
-        "cols = {cols} must be a multiple of group = {group}"
-    );
+    ensure!(v.len() % cols == 0, DimensionMismatch, "v has {} elements, not a multiple of cols = {cols}", v.len());
+    ensure!(cols % group == 0, InvalidArgument, "cols = {cols} must be a multiple of group = {group}");
     let rows = v.len() / cols;
     let groups_per_row = cols / group;
     let n_scales = row_checked_mul(rows, groups_per_row, "scale count")?;
@@ -170,18 +129,11 @@ pub fn dequantize_per_token_group(
     Ok(out)
 }
 
-/// Per-block weight quantization (DeepGEMM weight recipe, granularity
-/// `block_n x block_k` — `128 x 128` by default).
+/// Per-block weight quantization (DeepGEMM weight recipe, granularity `block_n x block_k` — `128 x 128` by default).
 ///
-/// `b` is `[n, k]` row-major. For every `block_n x block_k` tile the scale
-/// is `2^ceil(log2(amax/448))` as an e8m0 byte and each value is
-/// `f32_to_e4m3_rne(b / scale, true)`. Edge tiles are partial (ceil
-/// semantics): the scale grid is `[ceil(n/block_n)][ceil(k/block_k)]`
-/// row-major, so the scale of value `(r, c)` is
-/// `sf[(r / block_n) * ceil(k/block_k) + c / block_k]`.
+/// `b` is `[n, k]` row-major. For every `block_n x block_k` tile the scale is `2^ceil(log2(amax/448))` as an e8m0 byte and each value is `f32_to_e4m3_rne(b / scale, true)`. Edge tiles are partial (ceil semantics): the scale grid is `[ceil(n/block_n)][ceil(k/block_k)]` row-major, so the scale of value `(r, c)` is `sf[(r / block_n) * ceil(k/block_k) + c / block_k]`.
 ///
-/// Returns `(values, scales)` with `values.len() == n * k` (same `[n, k]`
-/// layout as the input).
+/// Returns `(values, scales)` with `values.len() == n * k` (same `[n, k]` layout as the input).
 ///
 /// # Errors
 ///
@@ -194,23 +146,10 @@ pub fn quantize_weight_per_block(
     block_n: usize,
     block_k: usize,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    ensure!(
-        block_n > 0,
-        InvalidArgument,
-        "block_n must be > 0, got {block_n}"
-    );
-    ensure!(
-        block_k > 0,
-        InvalidArgument,
-        "block_k must be > 0, got {block_k}"
-    );
+    ensure!(block_n > 0, InvalidArgument, "block_n must be > 0, got {block_n}");
+    ensure!(block_k > 0, InvalidArgument, "block_k must be > 0, got {block_k}");
     let nk = row_checked_mul(n, k, "n*k")?;
-    ensure!(
-        b.len() == nk,
-        DimensionMismatch,
-        "b has {} elements, expected n*k = {nk}",
-        b.len()
-    );
+    ensure!(b.len() == nk, DimensionMismatch, "b has {} elements, expected n*k = {nk}", b.len());
     let blocks_n = n.div_ceil(block_n);
     let blocks_k = k.div_ceil(block_k);
     let n_scales = row_checked_mul(blocks_n, blocks_k, "weight scale count")?;
@@ -244,9 +183,7 @@ pub fn quantize_weight_per_block(
     Ok((values, scales))
 }
 
-/// Dequantizes [`quantize_weight_per_block`] output:
-/// `out[r][c] = e4m3_to_f32(v[r][c]) *
-/// e8m0_to_f32(sf[(r/block_n) * ceil(k/block_k) + c/block_k])`.
+/// Dequantizes [`quantize_weight_per_block`] output: `out[r][c] = e4m3_to_f32(v[r][c]) * e8m0_to_f32(sf[(r/block_n) * ceil(k/block_k) + c/block_k])`.
 ///
 /// # Errors
 ///
@@ -260,23 +197,10 @@ pub fn dequantize_weight_per_block(
     block_n: usize,
     block_k: usize,
 ) -> Result<Vec<f32>> {
-    ensure!(
-        block_n > 0,
-        InvalidArgument,
-        "block_n must be > 0, got {block_n}"
-    );
-    ensure!(
-        block_k > 0,
-        InvalidArgument,
-        "block_k must be > 0, got {block_k}"
-    );
+    ensure!(block_n > 0, InvalidArgument, "block_n must be > 0, got {block_n}");
+    ensure!(block_k > 0, InvalidArgument, "block_k must be > 0, got {block_k}");
     let nk = row_checked_mul(n, k, "n*k")?;
-    ensure!(
-        v.len() == nk,
-        DimensionMismatch,
-        "v has {} elements, expected n*k = {nk}",
-        v.len()
-    );
+    ensure!(v.len() == nk, DimensionMismatch, "v has {} elements, expected n*k = {nk}", v.len());
     let blocks_k = k.div_ceil(block_k);
     let n_scales = row_checked_mul(n.div_ceil(block_n), blocks_k, "weight scale count")?;
     ensure!(
@@ -298,12 +222,7 @@ pub fn dequantize_weight_per_block(
 /// NVFP4 weight-block size (elements per e2m1 group / e4m3 scale).
 pub const NVFP4_BLOCK: usize = 16;
 
-/// Quantizes a `[n, k]` row-major weight matrix to the **NVFP4
-/// weight-only** layout (P0-4): 16-element groups along `k`, each
-/// encoded as e2m1 nibbles with one E4M3 scale per group — the NVIDIA
-/// NVFP4 weight recipe (2 bits/element + a per-16 scale, versus MXFP4's
-/// per-32 UE8M0). The A side of the GEMM stays f32, so only `b` is
-/// quantized.
+/// Quantizes a `[n, k]` row-major weight matrix to the **NVFP4 weight-only** layout (P0-4): 16-element groups along `k`, each encoded as e2m1 nibbles with one E4M3 scale per group — the NVIDIA NVFP4 weight recipe (2 bits/element + a per-16 scale, versus MXFP4's per-32 UE8M0). The A side of the GEMM stays f32, so only `b` is quantized.
 ///
 /// Layout:
 /// * `values` — `[n, ceil(k / 2)]` u8, two nibbles per byte: the **low**
@@ -311,11 +230,7 @@ pub const NVFP4_BLOCK: usize = 16;
 ///   (little-endian nibble order, matching the FP4 KV-cache rows).
 /// * `scales` — `[n, ceil(k / 16)]` u8 E4M3.
 ///
-/// Scale selection: `scale = clamp(amax / 6, E4M3_MIN_SUBNORMAL, 448)`
-/// rounded to E4M3, so `amax / scale <= 6` (the E2M1 maximum). `amax ==
-/// 0` selects the minimum subnormal (an all-zero group stays zero);
-/// non-finite entries follow the module conventions (`NaN -> 0`,
-/// `±Inf -> ±6` after scaling).
+/// Scale selection: `scale = clamp(amax / 6, E4M3_MIN_SUBNORMAL, 448)` rounded to E4M3, so `amax / scale <= 6` (the E2M1 maximum). `amax == 0` selects the minimum subnormal (an all-zero group stays zero); non-finite entries follow the module conventions (`NaN -> 0`, `±Inf -> ±6` after scaling).
 ///
 /// # Errors
 ///
@@ -323,12 +238,7 @@ pub const NVFP4_BLOCK: usize = 16;
 pub fn quantize_weight_nvfp4(b: &[f32], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     ensure!(k > 0, InvalidArgument, "k must be > 0, got {k}");
     let nk = row_checked_mul(n, k, "n*k")?;
-    ensure!(
-        b.len() == nk,
-        DimensionMismatch,
-        "b has {} elements, expected n*k = {nk}",
-        b.len()
-    );
+    ensure!(b.len() == nk, DimensionMismatch, "b has {} elements, expected n*k = {nk}", b.len());
     let stride_q = k.div_ceil(2);
     let stride_s = k.div_ceil(NVFP4_BLOCK);
     let mut values = vec![0u8; n * stride_q];
@@ -339,11 +249,8 @@ pub fn quantize_weight_nvfp4(b: &[f32], n: usize, k: usize) -> Result<(Vec<u8>, 
             let c0 = g * NVFP4_BLOCK;
             let c1 = (c0 + NVFP4_BLOCK).min(k);
             let amax = group_amax(&row[c0..c1]);
-            let scale = if amax == 0.0 {
-                E4M3_MIN_SUBNORMAL
-            } else {
-                (amax / E2M1_MAX).clamp(E4M3_MIN_SUBNORMAL, E4M3_MAX)
-            };
+            let scale =
+                if amax == 0.0 { E4M3_MIN_SUBNORMAL } else { (amax / E2M1_MAX).clamp(E4M3_MIN_SUBNORMAL, E4M3_MAX) };
             let scale_byte = f32_to_e4m3_rne(scale, true);
             scales[r * stride_s + g] = scale_byte;
             let scale = e4m3_to_f32(scale_byte);
@@ -361,19 +268,12 @@ pub fn quantize_weight_nvfp4(b: &[f32], n: usize, k: usize) -> Result<(Vec<u8>, 
     Ok((values, scales))
 }
 
-/// Dequantizes [`quantize_weight_nvfp4`]:
-/// `out[r][c] = e2m1_to_f32(nibble) * e4m3_to_f32(sf[r][c / 16])`.
+/// Dequantizes [`quantize_weight_nvfp4`]: `out[r][c] = e2m1_to_f32(nibble) * e4m3_to_f32(sf[r][c / 16])`.
 ///
 /// # Errors
 ///
-/// `k == 0`, `values.len() != n * ceil(k / 2)` or
-/// `scales.len() != n * ceil(k / 16)`.
-pub fn dequantize_weight_nvfp4(
-    values: &[u8],
-    scales: &[u8],
-    n: usize,
-    k: usize,
-) -> Result<Vec<f32>> {
+/// `k == 0`, `values.len() != n * ceil(k / 2)` or `scales.len() != n * ceil(k / 16)`.
+pub fn dequantize_weight_nvfp4(values: &[u8], scales: &[u8], n: usize, k: usize) -> Result<Vec<f32>> {
     ensure!(k > 0, InvalidArgument, "k must be > 0, got {k}");
     let stride_q = k.div_ceil(2);
     let stride_s = k.div_ceil(NVFP4_BLOCK);
@@ -402,28 +302,17 @@ pub fn dequantize_weight_nvfp4(
     Ok(out)
 }
 
-/// Packs 4 UE8M0 scale bytes into one `u32` (DeepGEMM SM100 packed-sf
-/// layout): the first byte goes into the low 8 bits (little-endian order),
-/// i.e. `packed[i] = s[4i] | s[4i+1] << 8 | s[4i+2] << 16 | s[4i+3] << 24`.
+/// Packs 4 UE8M0 scale bytes into one `u32` (DeepGEMM SM100 packed-sf layout): the first byte goes into the low 8 bits (little-endian order), i.e. `packed[i] = s[4i] | s[4i+1] << 8 | s[4i+2] << 16 | s[4i+3] << 24`.
 ///
 /// # Errors
 ///
 /// `scales.len() % 4 != 0`.
 pub fn pack_ue8m0_x4(scales: &[u8]) -> Result<Vec<u32>> {
-    ensure!(
-        scales.len() % 4 == 0,
-        InvalidArgument,
-        "scale count {} is not a multiple of 4",
-        scales.len()
-    );
-    Ok(scales
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+    ensure!(scales.len() % 4 == 0, InvalidArgument, "scale count {} is not a multiple of 4", scales.len());
+    Ok(scales.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// Reverses [`pack_ue8m0_x4`]: each `u32` expands to its four bytes in
-/// little-endian order. Infallible by construction.
+/// Reverses [`pack_ue8m0_x4`]: each `u32` expands to its four bytes in little-endian order. Infallible by construction.
 pub fn unpack_ue8m0_x4(packed: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(packed.len() * 4);
     for &p in packed {
@@ -434,21 +323,13 @@ pub fn unpack_ue8m0_x4(packed: &[u32]) -> Vec<u8> {
 
 /// FlashMLA V4.1 FP8 KV-cache row: 512 f32 dims in, 528 bytes out.
 ///
-/// Layout (exact, FlashMLA README "V4.1 FP8 = 512B e4m3 + 16B e8m0 scales
-/// per 32"): `bytes[0..512]` are the e4m3-quantized dims (per-32-group
-/// scaling, scale = `2^ceil(log2(amax/448))` e8m0, min `2^-127`) and
-/// `bytes[512..528]` are the 16 e8m0 scale bytes in group order.
+/// Layout (exact, FlashMLA README "V4.1 FP8 = 512B e4m3 + 16B e8m0 scales per 32"): `bytes[0..512]` are the e4m3-quantized dims (per-32-group scaling, scale = `2^ceil(log2(amax/448))` e8m0, min `2^-127`) and `bytes[512..528]` are the 16 e8m0 scale bytes in group order.
 ///
 /// # Errors
 ///
 /// `dims.len() != 512`.
 pub fn quantize_kv_cache_v41_fp8(dims: &[f32]) -> Result<[u8; KV_FP8_BYTES]> {
-    ensure!(
-        dims.len() == KV_DIMS,
-        DimensionMismatch,
-        "FP8 KV row expects {KV_DIMS} dims, got {}",
-        dims.len()
-    );
+    ensure!(dims.len() == KV_DIMS, DimensionMismatch, "FP8 KV row expects {KV_DIMS} dims, got {}", dims.len());
     let mut out = [0u8; KV_FP8_BYTES];
     for g in 0..KV_DIMS / KV_FP8_GROUP {
         let seg = &dims[g * KV_FP8_GROUP..(g + 1) * KV_FP8_GROUP];
@@ -462,8 +343,7 @@ pub fn quantize_kv_cache_v41_fp8(dims: &[f32]) -> Result<[u8; KV_FP8_BYTES]> {
     Ok(out)
 }
 
-/// Reverses [`quantize_kv_cache_v41_fp8`] exactly:
-/// `out[i] = e4m3_to_f32(bytes[i]) * e8m0_to_f32(bytes[512 + i/32])`.
+/// Reverses [`quantize_kv_cache_v41_fp8`] exactly: `out[i] = e4m3_to_f32(bytes[i]) * e8m0_to_f32(bytes[512 + i/32])`.
 pub fn dequantize_kv_cache_v41_fp8(bytes: &[u8; KV_FP8_BYTES]) -> [f32; KV_DIMS] {
     let mut out = [0.0f32; KV_DIMS];
     for i in 0..KV_DIMS {
@@ -474,25 +354,13 @@ pub fn dequantize_kv_cache_v41_fp8(bytes: &[u8; KV_FP8_BYTES]) -> [f32; KV_DIMS]
 
 /// FlashMLA V4.1 FP4 KV-cache row: 512 f32 dims in, 288 bytes out.
 ///
-/// Layout (exact, FlashMLA README "V4.1 FP4 = 256B e2m1 (2/byte, even low
-/// nibble) + 32B e4m3 scales per 16"): the first 256 bytes hold the 512
-/// e2m1 nibbles with the even-indexed dim (0, 2, 4, ...) in the LOW nibble
-/// and the odd-indexed dim in the HIGH nibble of each byte. Quantization is
-/// per 16 dims: `scale = e4m3_rne(amax / 6)` clamped to `[2^-9, 448]`
-/// (`2^-9` is the smallest positive E4M3, `6` the largest E2M1 magnitude),
-/// and the nibble is `f32_to_e2m1_rne(x / e4m3_to_f32(scale))`.
-/// `bytes[256..288]` are the 32 e4m3 scale bytes in group order.
+/// Layout (exact, FlashMLA README "V4.1 FP4 = 256B e2m1 (2/byte, even low nibble) + 32B e4m3 scales per 16"): the first 256 bytes hold the 512 e2m1 nibbles with the even-indexed dim (0, 2, 4, ...) in the LOW nibble and the odd-indexed dim in the HIGH nibble of each byte. Quantization is per 16 dims: `scale = e4m3_rne(amax / 6)` clamped to `[2^-9, 448]` (`2^-9` is the smallest positive E4M3, `6` the largest E2M1 magnitude), and the nibble is `f32_to_e2m1_rne(x / e4m3_to_f32(scale))`. `bytes[256..288]` are the 32 e4m3 scale bytes in group order.
 ///
 /// # Errors
 ///
 /// `dims.len() != 512`.
 pub fn quantize_kv_cache_v41_fp4(dims: &[f32]) -> Result<[u8; KV_FP4_BYTES]> {
-    ensure!(
-        dims.len() == KV_DIMS,
-        DimensionMismatch,
-        "FP4 KV row expects {KV_DIMS} dims, got {}",
-        dims.len()
-    );
+    ensure!(dims.len() == KV_DIMS, DimensionMismatch, "FP4 KV row expects {KV_DIMS} dims, got {}", dims.len());
     let mut out = [0u8; KV_FP4_BYTES];
     for g in 0..KV_DIMS / KV_FP4_GROUP {
         let seg = &dims[g * KV_FP4_GROUP..(g + 1) * KV_FP4_GROUP];
@@ -516,44 +384,29 @@ pub fn quantize_kv_cache_v41_fp4(dims: &[f32]) -> Result<[u8; KV_FP4_BYTES]> {
     Ok(out)
 }
 
-/// Reverses [`quantize_kv_cache_v41_fp4`] exactly:
-/// `out[i] = e2m1_to_f32(nibble(i)) * e4m3_to_f32(bytes[256 + i/16])` with
-/// the even-indexed dim read from the low nibble of `bytes[i/2]`.
+/// Reverses [`quantize_kv_cache_v41_fp4`] exactly: `out[i] = e2m1_to_f32(nibble(i)) * e4m3_to_f32(bytes[256 + i/16])` with the even-indexed dim read from the low nibble of `bytes[i/2]`.
 pub fn dequantize_kv_cache_v41_fp4(bytes: &[u8; KV_FP4_BYTES]) -> [f32; KV_DIMS] {
     let mut out = [0.0f32; KV_DIMS];
     for i in 0..KV_DIMS {
-        let nib = if i % 2 == 0 {
-            bytes[i / 2] & 0x0F
-        } else {
-            bytes[i / 2] >> 4
-        };
+        let nib = if i % 2 == 0 { bytes[i / 2] & 0x0F } else { bytes[i / 2] >> 4 };
         out[i] = e2m1_to_f32(nib) * e4m3_to_f32(bytes[256 + i / KV_FP4_GROUP]);
     }
     out
 }
 
-/// Per-token cast used by the fused attention epilogue
-/// (tile-kernels `quant.per_token_cast` semantics): single-row convenience
-/// wrapper over [`quantize_per_token_group`] with `cols = x.len()` and the
-/// requested granularity, returning `(e4m3 values, e8m0 scales)`.
+/// Per-token cast used by the fused attention epilogue (tile-kernels `quant.per_token_cast` semantics): single-row convenience wrapper over [`quantize_per_token_group`] with `cols = x.len()` and the requested granularity, returning `(e4m3 values, e8m0 scales)`.
 ///
 /// # Errors
 ///
-/// `x` is empty (a token must have at least one dim) or `group == 0` or
-/// `x.len() % group != 0`.
+/// `x` is empty (a token must have at least one dim) or `group == 0` or `x.len() % group != 0`.
 pub fn per_token_cast_row(x: &[f32], group: usize) -> Result<(Vec<u8>, Vec<u8>)> {
-    ensure!(
-        !x.is_empty(),
-        InvalidArgument,
-        "per-token cast needs a non-empty row"
-    );
+    ensure!(!x.is_empty(), InvalidArgument, "per-token cast needs a non-empty row");
     quantize_per_token_group(x, x.len(), group)
 }
 
 /// Checked `usize` multiplication with a capacity error (DoS guard).
 fn row_checked_mul(a: usize, b: usize, what: &str) -> Result<usize> {
-    a.checked_mul(b)
-        .ok_or_else(|| Error::CapacityExceeded(format!("{what} overflows: {a} * {b}")))
+    a.checked_mul(b).ok_or_else(|| Error::CapacityExceeded(format!("{what} overflows: {a} * {b}")))
 }
 
 #[cfg(test)]
@@ -581,10 +434,7 @@ mod tests {
         for (i, (a, b)) in w.iter().zip(back.iter()).enumerate() {
             let denom = s[i / 16];
             let _ = denom;
-            assert!(
-                (a - b).abs() <= 1e-2 * a.abs().max(1e-3),
-                "element {i}: {a} -> {b}"
-            );
+            assert!((a - b).abs() <= 1e-2 * a.abs().max(1e-3), "element {i}: {a} -> {b}");
         }
     }
 
@@ -737,11 +587,7 @@ mod tests {
                 // Normal-region relative error <= 2^-4; the subnormal region
                 // adds an absolute floor of one subnormal step.
                 let bound = (0.13 * orig.abs()).max(s * 0.001_953_125);
-                ensure!(
-                    (d - orig).abs() <= bound,
-                    Internal,
-                    "elem {j}: |{d} - {orig}| > {bound} (scale {s})"
-                );
+                ensure!((d - orig).abs() <= bound, Internal, "elem {j}: |{d} - {orig}| > {bound} (scale {s})");
             }
             Ok(())
         });
@@ -798,11 +644,7 @@ mod tests {
                 let c = j % k;
                 let s = e8m0_to_f32(sf[(r / 128) * kb + c / 128]);
                 let bound = (0.13 * orig.abs()).max(s * 0.001_953_125);
-                ensure!(
-                    (d - orig).abs() <= bound,
-                    Internal,
-                    "elem ({r},{c}): |{d} - {orig}| > {bound} (scale {s})"
-                );
+                ensure!((d - orig).abs() <= bound, Internal, "elem ({r},{c}): |{d} - {orig}| > {bound} (scale {s})");
             }
             Ok(())
         });
@@ -814,14 +656,8 @@ mod tests {
 
     #[test]
     fn pack_unpack_layout_and_round_trip() {
-        assert_eq!(
-            pack_ue8m0_x4(&[0x01, 0x02, 0x03, 0x04]).unwrap(),
-            vec![0x0403_0201u32]
-        );
-        assert_eq!(
-            unpack_ue8m0_x4(&[0x0403_0201]),
-            vec![0x01, 0x02, 0x03, 0x04]
-        );
+        assert_eq!(pack_ue8m0_x4(&[0x01, 0x02, 0x03, 0x04]).unwrap(), vec![0x0403_0201u32]);
+        assert_eq!(unpack_ue8m0_x4(&[0x0403_0201]), vec![0x01, 0x02, 0x03, 0x04]);
         assert_eq!(pack_ue8m0_x4(&[]).unwrap(), Vec::<u32>::new());
         assert_eq!(unpack_ue8m0_x4(&[]), Vec::<u8>::new());
         assert!(pack_ue8m0_x4(&[1, 2, 3]).is_err());
@@ -897,11 +733,7 @@ mod tests {
         assert_eq!(bytes.len(), 288);
         // Even-indexed dim in the LOW nibble, odd-indexed in the HIGH nibble.
         assert_eq!(bytes[0], 0x7, "dims0=6 (low) | dims1=0 (high)");
-        assert_eq!(
-            bytes[1],
-            0x5 | (0xB << 4),
-            "dims2=3 (low) | dims3=-1.5 (high)"
-        );
+        assert_eq!(bytes[1], 0x5 | (0xB << 4), "dims2=3 (low) | dims3=-1.5 (high)");
         assert_eq!(bytes[2], 0xF, "dims4=-6 (low) | dims5->0 (high)");
         // Scale bytes: group 0 -> 0x38; zero groups -> clamped to 2^-9 = 0x01.
         assert_eq!(bytes[256], 0x38);
@@ -946,11 +778,7 @@ mod tests {
         big[7] = 1e6;
         let bb = quantize_kv_cache_v41_fp4(&big).unwrap();
         assert_eq!(bb[256], 0x7E);
-        assert_eq!(
-            bb[3] >> 4,
-            0x7,
-            "odd dim 7 saturates to 6 in the high nibble"
-        );
+        assert_eq!(bb[3] >> 4, 0x7, "odd dim 7 saturates to 6 in the high nibble");
         assert_eq!(bb[3] & 0x0F, 0x0, "even dim 6 stays 0 in the low nibble");
     }
 
@@ -958,9 +786,7 @@ mod tests {
     fn kv_fp8_all_zeros() {
         let bytes = quantize_kv_cache_v41_fp8(&[0.0; 512]).unwrap();
         assert!(bytes.iter().all(|&b| b == 0));
-        assert!(dequantize_kv_cache_v41_fp8(&bytes)
-            .iter()
-            .all(|&v| v == 0.0));
+        assert!(dequantize_kv_cache_v41_fp8(&bytes).iter().all(|&v| v == 0.0));
     }
 
     #[test]
@@ -982,10 +808,7 @@ mod tests {
         assert_eq!(deq[0], 0.0);
         assert_eq!(deq[1], f32::INFINITY);
         assert_eq!(deq[2], f32::NEG_INFINITY);
-        assert!(
-            v.iter().all(|&b| b != 0x7F && b != 0xFF),
-            "no NaN encodings"
-        );
+        assert!(v.iter().all(|&b| b != 0x7F && b != 0xFF), "no NaN encodings");
 
         let mut w = vec![0.0f32; 256];
         w[0] = f32::NAN;
@@ -994,14 +817,8 @@ mod tests {
         assert_eq!(wsf[0], 247);
         assert_eq!(wv[0], 0x00);
         assert_eq!(wv[255], 0x7E);
-        assert!(
-            wv.iter().all(|&b| b != 0x7F && b != 0xFF),
-            "no NaN encodings"
-        );
-        assert!(dequantize_weight_per_block(&wv, &wsf, 2, 128, 128, 128)
-            .unwrap()
-            .iter()
-            .all(|z| !z.is_nan()));
+        assert!(wv.iter().all(|&b| b != 0x7F && b != 0xFF), "no NaN encodings");
+        assert!(dequantize_weight_per_block(&wv, &wsf, 2, 128, 128, 128).unwrap().iter().all(|z| !z.is_nan()));
 
         let mut dims = [0.0f32; 512];
         dims[0] = f32::INFINITY;

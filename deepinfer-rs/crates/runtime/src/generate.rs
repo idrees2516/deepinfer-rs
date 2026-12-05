@@ -1,46 +1,19 @@
-//! The `generate()` API: deterministic sequential generation with
-//! DSpark/DSpark speculative decoding and structured outputs.
+//! The `generate()` API: deterministic sequential generation with DSpark/DSpark speculative decoding and structured outputs.
 //!
-//! Mirrors the offline-inference entry point of DeepSeek's DeepInfer
-//! release (upstream `examples/offline_inference.py`; README: "DSpark MTP
-//! + confidence-scheduled verification", "deterministic sampling",
+//! Mirrors the offline-inference entry point of DeepSeek's DeepInfer release (upstream `examples/offline_inference.py`; README: "DSpark MTP + confidence-scheduled verification", "deterministic sampling",
 //!   "batch-invariant inference", "structured outputs").
 //!
-//! Layering note: this path is deliberately **simple and sequential** —
-//! one request at a time, each on a freshly reset cache, in arrival
-//! order. That trivially guarantees batch invariance on the CPU
-//! reference: a request's result depends only on `(model, prompt,
-//! params, eos_id)`. The `deepinfer-scheduler` crate provides the
-//! continuous-batching / chunked-prefill / preemption engine for service
-//! deployments; it sits *on top of* an engine abstraction, not under
-//! this function.
+//! Layering note: this path is deliberately **simple and sequential** — one request at a time, each on a freshly reset cache, in arrival order. That trivially guarantees batch invariance on the CPU reference: a request's result depends only on `(model, prompt, params, eos_id)`. The `deepinfer-scheduler` crate provides the continuous-batching / chunked-prefill / preemption engine for service deployments; it sits *on top of* an engine abstraction, not under this function.
 //!
-//! MTP/DSpark (enabled when `env.use_nextn_decode > 1` and the model has
-//! MTP weights): draft up to N tokens with the MTP head from the last
-//! accepted `(token, hidden)` anchor, verify against the target's
-//! `decode_step` logits (greedy prefix acceptance at temperature 0,
-//! seeded resampling otherwise), accept the prefix, and roll the
-//! rejected tail back out of the caches. Because every accepted token
-//! was produced by the same `decode_step` call the plain path would have
-//! made — and rollback restores the caches bit-exactly — **greedy
-//! generation with MTP on is token-identical to greedy generation with
-//! MTP off** (the property pinned by the tests).
+//! MTP/DSpark (enabled when `env.use_nextn_decode > 1` and the model has MTP weights): draft up to N tokens with the MTP head from the last accepted `(token, hidden)` anchor, verify against the target's `decode_step` logits (greedy prefix acceptance at temperature 0, seeded resampling otherwise), accept the prefix, and roll the rejected tail back out of the caches. Because every accepted token was produced by the same `decode_step` call the plain path would have made — and rollback restores the caches bit-exactly — **greedy generation with MTP on is token-identical to greedy generation with MTP off** (the property pinned by the tests).
 //!
-//! Structured outputs: `params.so_args` compiles a
-//! [`deepinfer_grammar::Grammar`] and computes per-step token masks over
-//! the vocabulary bytes; the sampler respects the mask, and EOS is only
-//! allowed from accepting states. When a grammar is active the
-//! speculative path is disabled (the draft head is grammar-unaware —
-//! combining the two requires draft-time masking, which the upstream
-//! DSpark contract does not define).
+//! Structured outputs: `params.so_args` compiles a [`deepinfer_grammar::Grammar`] and computes per-step token masks over the vocabulary bytes; the sampler respects the mask, and EOS is only allowed from accepting states. When a grammar is active the speculative path is disabled (the draft head is grammar-unaware — combining the two requires draft-time masking, which the upstream DSpark contract does not define).
 
 use deepinfer_core::env::Env;
 use deepinfer_core::math::{argmax, softmax_inplace};
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_grammar::{Grammar, TokenMaskComputer};
-use deepinfer_mtp::{
-    backtrack_steps, verify_greedy, verify_stochastic, Decision, DraftToken, DsparkScheduler,
-};
+use deepinfer_mtp::{backtrack_steps, verify_greedy, verify_stochastic, Decision, DraftToken, DsparkScheduler};
 use deepinfer_sampler::SchemaType;
 use deepinfer_sampler::{PenaltyTracker, Sampler, SamplingParams, GREEDY_TEMPERATURE_EPS};
 
@@ -60,25 +33,14 @@ pub struct GenerateRequest {
 pub struct GenerateOutput {
     /// Generated token ids (the prompt is not included).
     pub tokens: Vec<u32>,
-    /// Finish reason: `"stop"` (EOS sampled), `"length"` (max_tokens
-    /// reached), or `"dead"` (the structured-output grammar mask
-    /// admitted no continuation).
+    /// Finish reason: `"stop"` (EOS sampled), `"length"` (max_tokens reached), or `"dead"` (the structured-output grammar mask admitted no continuation).
     pub finish: String,
 }
 
-/// Generates completions for `requests` on `model`, sequentially in
-/// arrival order (batch-invariant by construction on the CPU path — see
-/// the module docs). Each request runs on a freshly reset cache with its
-/// own sequence id (`0..n`) and its own Philox stream derived via
-/// [`Sampler::seq_rng`], so `params.seq_seed` makes results
-/// reproducible.
+/// Generates completions for `requests` on `model`, sequentially in arrival order (batch-invariant by construction on the CPU path — see the module docs). Each request runs on a freshly reset cache with its own sequence id (`0..n`) and its own Philox stream derived via [`Sampler::seq_rng`], so `params.seq_seed` makes results reproducible.
 ///
 /// # Errors
-/// [`Error::OutOfRange`] when `eos_id` or a prompt token is outside the
-/// vocabulary; parameter-validation errors from
-/// [`SamplingParams::validate`]; [`Error::Grammar`] when a structured
-/// output schema does not compile; forward-pass errors (cache capacity,
-/// non-finite states) bubble up unchanged.
+/// [`Error::OutOfRange`] when `eos_id` or a prompt token is outside the vocabulary; parameter-validation errors from [`SamplingParams::validate`]; [`Error::Grammar`] when a structured output schema does not compile; forward-pass errors (cache capacity, non-finite states) bubble up unchanged.
 pub fn generate(
     model: &mut DeepSeekModel,
     requests: Vec<GenerateRequest>,
@@ -86,20 +48,10 @@ pub fn generate(
     env: &Env,
 ) -> Result<Vec<GenerateOutput>> {
     let vocab = model.config().vocab_size;
-    ensure!(
-        (eos_id as usize) < vocab,
-        OutOfRange,
-        "eos_id {eos_id} is outside the vocabulary ({vocab})"
-    );
+    ensure!((eos_id as usize) < vocab, OutOfRange, "eos_id {eos_id} is outside the vocabulary ({vocab})");
     for (i, req) in requests.iter().enumerate() {
-        req.params
-            .validate(vocab)
-            .map_err(|e| Error::invalid(format!("request {i}: invalid sampling params: {e}")))?;
-        ensure!(
-            !req.prompt.is_empty(),
-            InvalidArgument,
-            "request {i}: prompt must contain at least one token"
-        );
+        req.params.validate(vocab).map_err(|e| Error::invalid(format!("request {i}: invalid sampling params: {e}")))?;
+        ensure!(!req.prompt.is_empty(), InvalidArgument, "request {i}: prompt must contain at least one token");
         for &t in &req.prompt {
             ensure!(
                 (t as usize) < vocab,
@@ -119,14 +71,7 @@ pub fn generate(
     for (i, req) in requests.into_iter().enumerate() {
         // Fresh, isolated caches per request (sequential CPU path).
         model.reset();
-        outputs.push(generate_one(
-            model,
-            i as u32,
-            req,
-            eos_id,
-            env,
-            vocab_bytes.as_deref(),
-        )?);
+        outputs.push(generate_one(model, i as u32, req, eos_id, env, vocab_bytes.as_deref())?);
     }
     Ok(outputs)
 }
@@ -143,8 +88,7 @@ fn generate_one(
     let GenerateRequest { prompt, params } = req;
     let max_tokens = params.max_tokens;
     let (mut logits, mut hidden) = {
-        let _prof_prefill =
-            deepinfer_prof::span(deepinfer_prof::Category::UserAnnotation, "prefill");
+        let _prof_prefill = deepinfer_prof::span(deepinfer_prof::Category::UserAnnotation, "prefill");
         model.forward_tokens(seq, &prompt)?
     };
     let sampler = Sampler::new(params.clone());
@@ -166,8 +110,7 @@ fn generate_one(
             SchemaType::Ebnf => "ebnf",
         };
         let g = Grammar::from_so_args(type_str, &so.schema)?;
-        let vb = vocab_bytes
-            .ok_or_else(|| Error::invalid("structured output requires vocabulary bytes"))?;
+        let vb = vocab_bytes.ok_or_else(|| Error::invalid("structured output requires vocabulary bytes"))?;
         gstate = g.initial_state();
         masker = Some(TokenMaskComputer::new(vb.to_vec()));
         grammar = Some(g);
@@ -180,10 +123,8 @@ fn generate_one(
     // acceptance walk interleaves penalty application with categorical
     // draws), so those requests keep the plain sampled path — the same
     // rule the serving engine applies.
-    let use_mtp = env.use_nextn_decode > 1
-        && model.has_mtp()
-        && grammar.is_none()
-        && !(params.penalties_active() && !greedy);
+    let use_mtp =
+        env.use_nextn_decode > 1 && model.has_mtp() && grammar.is_none() && !(params.penalties_active() && !greedy);
     let mut tokens: Vec<u32> = Vec::new();
     let mut finish = String::from("length");
 
@@ -276,9 +217,7 @@ fn generate_one(
     Ok(GenerateOutput { tokens, finish })
 }
 
-/// Result of one speculative round: `Some(finish_reason)` stops the
-/// request, `None` continues with `(logits, hidden)` advanced past the
-/// round's accepted tokens.
+/// Result of one speculative round: `Some(finish_reason)` stops the request, `None` continues with `(logits, hidden)` advanced past the round's accepted tokens.
 #[allow(clippy::too_many_arguments)]
 fn speculative_round(
     model: &mut DeepSeekModel,
@@ -296,9 +235,7 @@ fn speculative_round(
     tracker: &PenaltyTracker,
 ) -> Result<Option<String>> {
     let max_tokens = params.max_tokens;
-    let mtp = model
-        .mtp()
-        .ok_or_else(|| Error::internal("speculative_round without MTP weights"))?;
+    let mtp = model.mtp().ok_or_else(|| Error::internal("speculative_round without MTP weights"))?;
     let vocab = model.config().vocab_size;
     let hidden_len = model.config().hidden_size;
     let sched = DsparkScheduler::new(env.use_nextn_decode);
@@ -309,19 +246,10 @@ fn speculative_round(
     let mut last_tok = if let Some(&t) = tokens.last() {
         t
     } else {
-        *prompt
-            .last()
-            .ok_or_else(|| Error::internal("prompt cannot be empty here"))?
+        *prompt.last().ok_or_else(|| Error::internal("prompt cannot be empty here"))?
     };
     while drafts.len() < max_draft && sched.should_verify(&drafts) == Decision::ContinueDraft {
-        let d = draft_token(
-            mtp,
-            &model.weights.embed,
-            vocab,
-            hidden_len,
-            last_tok,
-            hidden,
-        )?;
+        let d = draft_token(mtp, &model.weights.embed, vocab, hidden_len, last_tok, hidden)?;
         last_tok = d.token;
         drafts.push(d);
     }
@@ -393,13 +321,7 @@ fn speculative_round(
     Ok(None)
 }
 
-/// One MTP draft step — the exact semantics of
-/// `deepinfer_mtp::NextNetDraft::draft_step` (the concrete draft network
-/// cannot be assembled from checkpoint weights because its constructor
-/// only offers random init, so the runtime replicates the 10-line
-/// greedy-argmax + softmax-confidence step over
-/// [`deepinfer_mtp::MtpWeights::forward_logits`] and the model's shared
-/// embedding).
+/// One MTP draft step — the exact semantics of `deepinfer_mtp::NextNetDraft::draft_step` (the concrete draft network cannot be assembled from checkpoint weights because its constructor only offers random init, so the runtime replicates the 10-line greedy-argmax + softmax-confidence step over [`deepinfer_mtp::MtpWeights::forward_logits`] and the model's shared embedding).
 pub(crate) fn draft_token(
     mtp: &deepinfer_mtp::MtpWeights,
     embed: &[f32],
@@ -418,11 +340,7 @@ pub(crate) fn draft_token(
     let idx = argmax(&logits).ok_or_else(|| Error::internal("empty MTP logits"))?;
     let mut probs = logits.clone();
     softmax_inplace(&mut probs);
-    Ok(DraftToken {
-        token: idx as u32,
-        confidence: probs[idx],
-        logits,
-    })
+    Ok(DraftToken { token: idx as u32, confidence: probs[idx], logits })
 }
 
 #[cfg(test)]
@@ -434,20 +352,11 @@ mod tests {
     use deepinfer_sampler::StructuredOutputArgs;
 
     fn env_nextn(n: usize) -> Env {
-        Env {
-            use_nextn_decode: n,
-            ..Env::default()
-        }
+        Env { use_nextn_decode: n, ..Env::default() }
     }
 
     fn seeded_params(max_tokens: usize) -> SamplingParams {
-        SamplingParams {
-            temperature: 0.7,
-            top_p: 0.95,
-            seq_seed: Some(42),
-            max_tokens,
-            ..Default::default()
-        }
+        SamplingParams { temperature: 0.7, top_p: 0.95, seq_seed: Some(42), max_tokens, ..Default::default() }
     }
 
     #[test]
@@ -458,14 +367,8 @@ mod tests {
         ];
         let run = || {
             let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 42).unwrap();
-            let reqs: Vec<GenerateRequest> = prompts
-                .iter()
-                .cloned()
-                .map(|p| GenerateRequest {
-                    prompt: p,
-                    params: seeded_params(8),
-                })
-                .collect();
+            let reqs: Vec<GenerateRequest> =
+                prompts.iter().cloned().map(|p| GenerateRequest { prompt: p, params: seeded_params(8) }).collect();
             generate(&mut model, reqs, 0, &env_nextn(1)).unwrap()
         };
         let a = run();
@@ -487,24 +390,13 @@ mod tests {
         // THE speculative-decoding correctness property: greedy (temp 0)
         // generation with MTP enabled produces the exact same tokens as
         // the plain autoregressive path.
-        let prompts: Vec<Vec<u32>> =
-            vec![vec![9, 8, 7, 6], vec![1, 2, 3, 4, 5], vec![200, 150, 100]];
-        let greedy_params = |n| SamplingParams {
-            temperature: 0.0,
-            max_tokens: n,
-            ..Default::default()
-        };
+        let prompts: Vec<Vec<u32>> = vec![vec![9, 8, 7, 6], vec![1, 2, 3, 4, 5], vec![200, 150, 100]];
+        let greedy_params = |n| SamplingParams { temperature: 0.0, max_tokens: n, ..Default::default() };
         for nextn in [1usize, 2, 3, 5] {
             let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 2024).unwrap();
             assert!(model.has_mtp());
-            let reqs: Vec<GenerateRequest> = prompts
-                .iter()
-                .cloned()
-                .map(|p| GenerateRequest {
-                    prompt: p,
-                    params: greedy_params(12),
-                })
-                .collect();
+            let reqs: Vec<GenerateRequest> =
+                prompts.iter().cloned().map(|p| GenerateRequest { prompt: p, params: greedy_params(12) }).collect();
             let outs = generate(&mut model, reqs, 0, &env_nextn(nextn)).unwrap();
             for (i, out) in outs.iter().enumerate() {
                 assert_eq!(out.tokens.len(), 12, "nextn={nextn} prompt {i}: {out:?}");
@@ -517,14 +409,8 @@ mod tests {
                 }
                 // Compare against a second plain run to pin the tokens.
                 let mut again = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 2024).unwrap();
-                let reqs: Vec<GenerateRequest> = prompts
-                    .iter()
-                    .cloned()
-                    .map(|p| GenerateRequest {
-                        prompt: p,
-                        params: greedy_params(12),
-                    })
-                    .collect();
+                let reqs: Vec<GenerateRequest> =
+                    prompts.iter().cloned().map(|p| GenerateRequest { prompt: p, params: greedy_params(12) }).collect();
                 let plain = generate(&mut again, reqs, 0, &env_nextn(1)).unwrap();
                 assert_eq!(outs, plain);
                 // Stash for the MTP comparisons below.
@@ -591,24 +477,15 @@ mod tests {
         let mut reference: Option<Vec<GenerateOutput>> = None;
         for nextn in [1usize, 2, 4] {
             let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 5150).unwrap();
-            let reqs: Vec<GenerateRequest> = prompts
-                .iter()
-                .cloned()
-                .map(|p| GenerateRequest {
-                    prompt: p,
-                    params: penalized(10),
-                })
-                .collect();
+            let reqs: Vec<GenerateRequest> =
+                prompts.iter().cloned().map(|p| GenerateRequest { prompt: p, params: penalized(10) }).collect();
             let outs = generate(&mut model, reqs, 0, &env_nextn(nextn)).unwrap();
             for out in &outs {
                 assert_eq!(out.tokens.len(), 10, "nextn={nextn}: {out:?}");
             }
             match &reference {
                 None => reference = Some(outs),
-                Some(r) => assert_eq!(
-                    &outs, r,
-                    "penalized greedy tokens diverged with MTP nextn={nextn}"
-                ),
+                Some(r) => assert_eq!(&outs, r, "penalized greedy tokens diverged with MTP nextn={nextn}"),
             }
         }
     }
@@ -624,10 +501,7 @@ mod tests {
             let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 7).unwrap();
             generate(
                 &mut model,
-                vec![GenerateRequest {
-                    prompt: vec![5, 6, 7],
-                    params: seeded_params(10),
-                }],
+                vec![GenerateRequest { prompt: vec![5, 6, 7], params: seeded_params(10) }],
                 0,
                 &env_nextn(3),
             )
@@ -645,11 +519,7 @@ mod tests {
             &mut model,
             vec![GenerateRequest {
                 prompt: vec![11, 22, 33],
-                params: SamplingParams {
-                    temperature: 0.0,
-                    max_tokens: 20,
-                    ..Default::default()
-                },
+                params: SamplingParams { temperature: 0.0, max_tokens: 20, ..Default::default() },
             }],
             0,
             &Env::default(), // use_nextn_decode = 5 -> MTP on
@@ -695,9 +565,7 @@ mod tests {
         let g = Grammar::compile_regex("[0-9]{3}").unwrap();
         let mut state = g.initial_state();
         for &t in digits {
-            state = g
-                .advance(state, t as u8)
-                .expect("generated token must stay on a live state");
+            state = g.advance(state, t as u8).expect("generated token must stay on a live state");
         }
         assert!(g.is_accepting(state));
     }
@@ -708,9 +576,7 @@ mod tests {
         // dead state and never emits a masked token.
         prop("runtime_grammar_prefix", 0xC0FFEE, 12, |_i, rng| {
             let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 77).unwrap();
-            let prompt: Vec<u32> = (0..rng.uniform_usize(1, 5))
-                .map(|_| rng.uniform_usize(0, 256) as u32)
-                .collect();
+            let prompt: Vec<u32> = (0..rng.uniform_usize(1, 5)).map(|_| rng.uniform_usize(0, 256) as u32).collect();
             let out = generate(
                 &mut model,
                 vec![GenerateRequest {
@@ -735,18 +601,12 @@ mod tests {
             for &t in &out.tokens {
                 if t == 0 {
                     // EOS: allowed exactly at accepting states.
-                    ensure!(
-                        g.is_accepting(state),
-                        Internal,
-                        "EOS emitted at a non-accepting grammar state"
-                    );
+                    ensure!(g.is_accepting(state), Internal, "EOS emitted at a non-accepting grammar state");
                     break;
                 }
                 let b = t as u8;
                 ensure!(b.is_ascii_digit(), Internal, "non-digit token {t}");
-                state = g
-                    .advance(state, b)
-                    .ok_or_else(|| Error::internal("dead grammar state"))?;
+                state = g.advance(state, b).ok_or_else(|| Error::internal("dead grammar state"))?;
             }
             ensure!(
                 out.finish == "stop" || out.finish == "length" || out.finish == "dead",
@@ -765,9 +625,7 @@ mod tests {
         // within max_tokens with in-vocab tokens.
         let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 123).unwrap();
         prop("runtime_terminates", 0x7E2A, 20, |i, rng| {
-            let prompt: Vec<u32> = (0..rng.uniform_usize(1, 8))
-                .map(|_| rng.uniform_usize(0, 256) as u32)
-                .collect();
+            let prompt: Vec<u32> = (0..rng.uniform_usize(1, 8)).map(|_| rng.uniform_usize(0, 256) as u32).collect();
             let max_tokens = rng.uniform_usize(1, 7);
             let temp = if i % 2 == 0 { 0.0 } else { 0.9 };
             let out = generate(
@@ -793,17 +651,8 @@ mod tests {
                 "generated {} > max_tokens {max_tokens}",
                 out.tokens.len()
             );
-            ensure!(
-                out.tokens.iter().all(|&t| (t as usize) < 256),
-                Internal,
-                "out-of-vocab token"
-            );
-            ensure!(
-                matches!(out.finish.as_str(), "stop" | "length" | "dead"),
-                Internal,
-                "bad finish {:?}",
-                out.finish
-            );
+            ensure!(out.tokens.iter().all(|&t| (t as usize) < 256), Internal, "out-of-vocab token");
+            ensure!(matches!(out.finish.as_str(), "stop" | "length" | "dead"), Internal, "bad finish {:?}", out.finish);
             Ok(())
         });
     }
@@ -813,11 +662,7 @@ mod tests {
         let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 1).unwrap();
         let mk = |prompt: Vec<u32>, temp: f32| GenerateRequest {
             prompt,
-            params: SamplingParams {
-                temperature: temp,
-                max_tokens: 2,
-                ..Default::default()
-            },
+            params: SamplingParams { temperature: temp, max_tokens: 2, ..Default::default() },
         };
         // eos out of vocab.
         assert!(generate(&mut model, vec![mk(vec![1], 0.0)], 256, &Env::default()).is_err());
@@ -830,21 +675,14 @@ mod tests {
             &mut model,
             vec![GenerateRequest {
                 prompt: vec![1],
-                params: SamplingParams {
-                    top_p: 0.0,
-                    max_tokens: 2,
-                    ..Default::default()
-                },
+                params: SamplingParams { top_p: 0.0, max_tokens: 2, ..Default::default() },
             }],
             0,
             &Env::default()
         )
         .is_err());
         // Empty request list is fine.
-        assert_eq!(
-            generate(&mut model, vec![], 0, &Env::default()).unwrap(),
-            Vec::<GenerateOutput>::new()
-        );
+        assert_eq!(generate(&mut model, vec![], 0, &Env::default()).unwrap(), Vec::<GenerateOutput>::new());
     }
 
     #[test]
@@ -854,20 +692,10 @@ mod tests {
         let prompts: Vec<Vec<u32>> = vec![vec![4, 5, 6], vec![7, 8]];
         let run = |inv: bool| {
             let mut model = DeepSeekModel::random_init(&ModelConfig::v41_tiny(), 64).unwrap();
-            let env = Env {
-                batch_invariant: inv,
-                ..Env::default()
-            };
+            let env = Env { batch_invariant: inv, ..Env::default() };
             generate(
                 &mut model,
-                prompts
-                    .iter()
-                    .cloned()
-                    .map(|p| GenerateRequest {
-                        prompt: p,
-                        params: seeded_params(6),
-                    })
-                    .collect(),
+                prompts.iter().cloned().map(|p| GenerateRequest { prompt: p, params: seeded_params(6) }).collect(),
                 0,
                 &env,
             )
@@ -885,11 +713,7 @@ mod tests {
             &mut model,
             vec![GenerateRequest {
                 prompt: vec![3, 1, 4],
-                params: SamplingParams {
-                    temperature: 0.0,
-                    max_tokens: 6,
-                    ..Default::default()
-                },
+                params: SamplingParams { temperature: 0.0, max_tokens: 6, ..Default::default() },
             }],
             0,
             &Env::default(),
@@ -915,11 +739,7 @@ mod tests {
             &mut model,
             vec![GenerateRequest {
                 prompt: vec![1, 2],
-                params: SamplingParams {
-                    temperature: 0.0,
-                    max_tokens: 5,
-                    ..Default::default()
-                },
+                params: SamplingParams { temperature: 0.0, max_tokens: 5, ..Default::default() },
             }],
             0,
             &env_nextn(1),

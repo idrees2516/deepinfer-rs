@@ -1,7 +1,4 @@
-//! Sidecar lifecycle goldens, run against the mock tessera-serve
-//! binary (built automatically for this test target): spawn with an
-//! auto-picked loopback port, wait for `/health`, drive both request
-//! modes of the OpenAI surface, and verify teardown. This pins the
+//! Sidecar lifecycle goldens, run against the mock tessera-serve binary (built automatically for this test target): spawn with an auto-picked loopback port, wait for `/health`, drive both request modes of the OpenAI surface, and verify teardown. This pins the
 //! *process contract* the real `tessera-serve` must satisfy.
 
 use deepinfer_tessera::sidecar::{TesseraServe, TesseraServeOptions};
@@ -21,10 +18,7 @@ fn spawns_becomes_healthy_and_answers() {
     assert!(!serve.has_exited());
     let body = r#"{"model":"qwen3-0.6b","messages":[{"role":"user","content":"hi"}]}"#;
     let answer = serve.chat(body).unwrap();
-    assert!(
-        answer.contains("mock completion from qwen3-0.6b"),
-        "{answer}"
-    );
+    assert!(answer.contains("mock completion from qwen3-0.6b"), "{answer}");
     // The configured model round-trips.
     assert_eq!(serve.model(), "qwen3-0.6b");
 }
@@ -32,12 +26,9 @@ fn spawns_becomes_healthy_and_answers() {
 #[test]
 fn streams_sse_events() {
     let serve = TesseraServe::spawn(&options()).unwrap();
-    let body =
-        r#"{"model":"qwen3-0.6b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let body = r#"{"model":"qwen3-0.6b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
     let mut events = Vec::new();
-    serve
-        .chat_stream(body, |payload| events.push(payload.to_string()))
-        .unwrap();
+    serve.chat_stream(body, |payload| events.push(payload.to_string())).unwrap();
     // The mocked delta stream spells "mock stream from" one chunk at a
     // time, then the OpenAI `[DONE]` sentinel.
     let joined = events.join("\n");
@@ -86,10 +77,7 @@ fn dropping_the_sidecar_kills_it() {
         child = serve.child_pid();
     }
     // The kill on drop reaps the child: it must be gone.
-    let status = std::process::Command::new("kill")
-        .arg("-0")
-        .arg(child.to_string())
-        .status();
+    let status = std::process::Command::new("kill").arg("-0").arg(child.to_string()).status();
     // `kill -0` fails once the process is reaped (our child, not a
     // zombie: Drop waits for it).
     assert!(status.map(|s| !s.success()).unwrap_or(true));

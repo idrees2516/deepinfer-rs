@@ -1,33 +1,16 @@
 //! Determinization, liveness pruning and DFA intersection.
 //!
-//! Subset construction (Rabin–Scott / Hopcroft–Ullman) converts the
-//! Thompson epsilon-NFA into a deterministic byte-level automaton; the
-//! state count is capped by `GrammarLimits::max_dfa_states` so that
-//! grammars whose DFA explodes (e.g. `(a|aa){40}`) fail fast with
-//! `Error::CapacityExceeded` instead of exhausting memory — the same DoS
-//! posture XGrammar takes with its compiled-grammar size limits.
+//! Subset construction (Rabin–Scott / Hopcroft–Ullman) converts the Thompson epsilon-NFA into a deterministic byte-level automaton; the state count is capped by `GrammarLimits::max_dfa_states` so that grammars whose DFA explodes (e.g. `(a|aa){40}`) fail fast with `Error::CapacityExceeded` instead of exhausting memory — the same DoS posture XGrammar takes with its compiled-grammar size limits.
 //!
-//! After determinization, states that cannot reach an accepting state
-//! ("dead" states) are pruned via reverse reachability: every transition
-//! into a dead state becomes `None`. This is what makes token masking
-//! correct: `advance() == None` unambiguously means "no valid completion
-//! exists through this byte".
+//! After determinization, states that cannot reach an accepting state ("dead" states) are pruned via reverse reachability: every transition into a dead state becomes `None`. This is what makes token masking correct: `advance() == None` unambiguously means "no valid completion exists through this byte".
 //!
-//! `intersect` is the synchronous product construction used to implement
-//! JSON Schema `allOf` (and `$ref` siblings); `embed_dfa` splices a
-//! finished DFA back into a larger NFA under construction by routing
-//! epsilon edges from a fresh start to the DFA initial state and from
-//! every DFA accepting state to a fresh fragment end. This is exact: the
-//! embedded fragment accepts exactly the DFA's language.
+//! `intersect` is the synchronous product construction used to implement JSON Schema `allOf` (and `$ref` siblings); `embed_dfa` splices a finished DFA back into a larger NFA under construction by routing epsilon edges from a fresh start to the DFA initial state and from every DFA accepting state to a fresh fragment end. This is exact: the embedded fragment accepts exactly the DFA's language.
 
 use crate::nfa::{Fragment, Nfa, NfaBuilder};
 use deepinfer_core::{ensure, Error, Result};
 use std::collections::HashMap;
 
-/// A deterministic byte-level automaton. `trans[s][b] == None` means the
-/// transition dies (no accepting continuation). State `0` is always the
-/// start state, and every state is both reachable and co-reachable
-/// ("live"): non-live states are pruned away.
+/// A deterministic byte-level automaton. `trans[s][b] == None` means the transition dies (no accepting continuation). State `0` is always the start state, and every state is both reachable and co-reachable ("live"): non-live states are pruned away.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Dfa {
     /// `trans[s][b]`: target state on byte `b`, or `None` if dead.
@@ -37,8 +20,7 @@ pub struct Dfa {
 }
 
 impl Dfa {
-    /// Number of states.
-    /// Whether the DFA has no states.
+    /// Number of states. Whether the DFA has no states.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -48,18 +30,14 @@ impl Dfa {
         self.trans.len()
     }
 
-    /// `true` when the automaton accepts the empty language (the canonical
-    /// one-state dead form produced by pruning).
+    /// `true` when the automaton accepts the empty language (the canonical one-state dead form produced by pruning).
     pub fn is_dead(&self) -> bool {
         self.trans.len() == 1 && !self.accepting[0]
     }
 
     /// The single-state representation of the empty language.
     pub fn dead() -> Dfa {
-        Dfa {
-            trans: vec![[None; 256]],
-            accepting: vec![false],
-        }
+        Dfa { trans: vec![[None; 256]], accepting: vec![false] }
     }
 }
 
@@ -72,11 +50,7 @@ struct Closure {
 
 impl Closure {
     fn new(n: usize) -> Closure {
-        Closure {
-            in_set: vec![false; n],
-            touched: Vec::new(),
-            stack: Vec::new(),
-        }
+        Closure { in_set: vec![false; n], touched: Vec::new(), stack: Vec::new() }
     }
 
     /// Epsilon closure of `seeds`, returned as a sorted, deduplicated set.
@@ -109,10 +83,7 @@ impl Closure {
     }
 }
 
-/// Subset construction + liveness pruning. The result only contains states
-/// that are both reachable from the start and co-reachable to an accepting
-/// state (dead states are pruned); the empty language is represented by
-/// [`Dfa::dead`].
+/// Subset construction + liveness pruning. The result only contains states that are both reachable from the start and co-reachable to an accepting state (dead states are pruned); the empty language is represented by [`Dfa::dead`].
 pub fn determinize(nfa: &Nfa, max_states: usize) -> Result<Dfa> {
     // Guard on total subset size to bound memory (DoS): each DFA state is
     // an NFA-node set; cap the sum of set sizes at 64 nodes per DFA state.
@@ -166,9 +137,9 @@ pub fn determinize(nfa: &Nfa, max_states: usize) -> Result<Dfa> {
                         "grammar DFA exceeds the state cap of {} states (exponential subset blowup); increase GrammarLimits::max_dfa_states if you trust the grammar",
                         max_states
                     );
-                    total_elems = total_elems.checked_add(closed.len()).ok_or_else(|| {
-                        Error::CapacityExceeded("grammar DFA size overflow".into())
-                    })?;
+                    total_elems = total_elems
+                        .checked_add(closed.len())
+                        .ok_or_else(|| Error::CapacityExceeded("grammar DFA size overflow".into()))?;
                     ensure!(
                         total_elems <= max_total_elems,
                         CapacityExceeded,
@@ -189,19 +160,14 @@ pub fn determinize(nfa: &Nfa, max_states: usize) -> Result<Dfa> {
         i += 1;
     }
 
-    Ok(prune_live(Dfa {
-        trans,
-        accepting: acc,
-    }))
+    Ok(prune_live(Dfa { trans, accepting: acc }))
 }
 
 fn max_steps_guard(max_states: usize) -> usize {
     max_states.saturating_mul(64)
 }
 
-/// Removes states that cannot reach an accepting state; renumbers the
-/// survivors in their original order (state 0 stays 0 whenever the
-/// language is non-empty). Transitions into dead states become `None`.
+/// Removes states that cannot reach an accepting state; renumbers the survivors in their original order (state 0 stays 0 whenever the language is non-empty). Transitions into dead states become `None`.
 pub fn prune_live(dfa: Dfa) -> Dfa {
     let n = dfa.trans.len();
     if n == 0 {
@@ -266,8 +232,7 @@ pub fn prune_live(dfa: Dfa) -> Dfa {
     Dfa { trans, accepting }
 }
 
-/// Synchronous product of two DFAs (language intersection), followed by
-/// liveness pruning. Used for `allOf` and `$ref`-sibling merging.
+/// Synchronous product of two DFAs (language intersection), followed by liveness pruning. Used for `allOf` and `$ref`-sibling merging.
 pub fn intersect(a: &Dfa, b: &Dfa, max_states: usize) -> Result<Dfa> {
     // Fast path: empty language on either side.
     if !a.accepting.iter().any(|&x| x) || !b.accepting.iter().any(|&x| x) {
@@ -313,10 +278,7 @@ pub fn intersect(a: &Dfa, b: &Dfa, max_states: usize) -> Result<Dfa> {
         acc.push(a.accepting[sa as usize] && b.accepting[sb as usize]);
         i += 1;
     }
-    Ok(prune_live(Dfa {
-        trans,
-        accepting: acc,
-    }))
+    Ok(prune_live(Dfa { trans, accepting: acc }))
 }
 
 /// Folds a list of DFAs down to their intersection (identity for one).
@@ -331,8 +293,7 @@ pub fn intersect_all(dfas: Vec<Dfa>, max_states: usize) -> Result<Dfa> {
     Ok(acc)
 }
 
-/// Splices a finished DFA into an NFA under construction as an exact
-/// fragment for its language.
+/// Splices a finished DFA into an NFA under construction as an exact fragment for its language.
 pub fn embed_dfa(builder: &mut NfaBuilder, dfa: &Dfa) -> Result<Fragment> {
     let s = builder.node()?;
     let e = builder.node()?;
@@ -412,13 +373,8 @@ mod tests {
     fn state_cap_enforced() {
         // "an 'a' 20-from-last" requires 2^20 DFA states (classic subset
         // blowup); the small NFA determinizes past any modest cap.
-        let nfa =
-            crate::regex::compile_regex_nfa("[ab]*a[ab]{20}", &crate::GrammarLimits::default())
-                .unwrap();
-        assert!(matches!(
-            determinize(&nfa, 1000),
-            Err(Error::CapacityExceeded(_))
-        ));
+        let nfa = crate::regex::compile_regex_nfa("[ab]*a[ab]{20}", &crate::GrammarLimits::default()).unwrap();
+        assert!(matches!(determinize(&nfa, 1000), Err(Error::CapacityExceeded(_))));
     }
 
     #[test]
@@ -442,10 +398,7 @@ mod tests {
         let c1 = builder2.frag_class(&cls).unwrap().unwrap();
         let c2 = builder2.frag_class(&cls).unwrap().unwrap();
         let c3 = builder2.frag_class(&cls).unwrap().unwrap();
-        let f2 = builder2
-            .seq(vec![Some(c1), Some(c2), Some(c3)])
-            .unwrap()
-            .unwrap();
+        let f2 = builder2.seq(vec![Some(c1), Some(c2), Some(c3)]).unwrap().unwrap();
         let nfa2 = builder2.finish(Some(f2)).unwrap();
         let d2 = determinize(&nfa2, 1000).unwrap();
 
