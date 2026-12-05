@@ -74,6 +74,21 @@ impl ChatSidecar for deepinfer_tessera::sidecar::TesseraServe {
     }
 }
 
+impl ChatSidecar for deepinfer_strata::sidecar::StrataSidecar {
+    fn label(&self) -> &'static str {
+        "strata"
+    }
+    fn model(&self) -> &str {
+        self.model()
+    }
+    fn chat(&self, body: &str) -> Result<String> {
+        self.chat(body)
+    }
+    fn chat_stream(&self, body: &str, on_data: &mut dyn FnMut(&str)) -> Result<()> {
+        self.chat_stream(body, on_data)
+    }
+}
+
 impl ChatSidecar for deepinfer_tessera::ninfer::NinferServe {
     fn label(&self) -> &'static str {
         "ninfer"

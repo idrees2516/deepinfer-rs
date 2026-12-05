@@ -474,11 +474,19 @@ dependencies = [
  "deepinfer-runtime",
  "deepinfer-sampler",
  "deepinfer-scheduler",
+ "deepinfer-strata",
  "deepinfer-tessera",
 ]
 
 [[package]]
 name = "deepinfer-shm"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+]
+
+[[package]]
+name = "deepinfer-strata"
 version = "0.1.0"
 dependencies = [
  "deepinfer-core",

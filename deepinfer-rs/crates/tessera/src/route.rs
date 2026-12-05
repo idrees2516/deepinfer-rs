@@ -13,6 +13,7 @@
 //! | native | NVIDIA + non-NVIDIA P/D peer | [`Route::HybridPd`]: prefill native, decode on the peer's tessera backend |
 //! | any `hf:` / `tessera:` recipe | any | [`Route::Tessera`] with the recipe, on the best backend |
 //! | `ninfer:<artifact>` | any | [`Route::Ninfer`] — the managed NInfer sidecar (hardware-independent) |
+//! | `strata:<family>[:<model>]` | any | [`Route::Strata`] — the managed `strata launch` sidecar (hardware-independent; see `deepinfer-strata`) |
 //! | `openai:<host>:<port>/<model>` | any | [`Route::OpenAiCompat`] — attach a running engine (hardware-independent) |
 //!
 //! Native routing keeps every feature our engine owns (DSA selection,
@@ -144,6 +145,16 @@ pub enum ModelSpec {
         /// The artifact path (or name under NInfer's model dir).
         artifact: String,
     },
+    /// A Strata family, served by the managed `strata launch`
+    /// sidecar (`strata:<family>` or `strata:<family>:<model>`; see
+    /// `deepinfer-strata` — any family the installed Terminal
+    /// knows).
+    Strata {
+        /// The family selector.
+        family: String,
+        /// The model / pack selector (when the spec carried one).
+        model: Option<String>,
+    },
     /// An already-running OpenAI-compatible engine, attached by
     /// address (see [`crate::ninfer::OpenAiCompat`]).
     OpenAiCompat {
@@ -199,6 +210,18 @@ impl ModelSpec {
                 artifact: rest.to_string(),
             });
         }
+        if let Some(rest) = text.strip_prefix("strata:") {
+            let (family, model) = match rest.split_once(':') {
+                Some((family, model)) => (family.to_string(), Some(model.to_string())),
+                None => (rest.to_string(), None),
+            };
+            ensure!(
+                !family.is_empty(),
+                InvalidArgument,
+                "model spec {text:?}: strata: wants a family"
+            );
+            return Ok(ModelSpec::Strata { family, model });
+        }
         if let Some(rest) = text.strip_prefix("openai:") {
             let (endpoint, model) = rest.rsplit_once('/').ok_or_else(|| {
                 Error::invalid(format!(
@@ -241,6 +264,10 @@ impl ModelSpec {
             ModelSpec::Tessera { recipe } => format!("tessera:{recipe}"),
             ModelSpec::Local { path } => path.display().to_string(),
             ModelSpec::Ninfer { artifact } => format!("ninfer:{artifact}"),
+            ModelSpec::Strata { family, model } => match model {
+                Some(model) => format!("strata:{family}:{model}"),
+                None => format!("strata:{family}"),
+            },
             ModelSpec::OpenAiCompat { host, port, model } => {
                 format!("openai:{host}:{port}/{model}")
             }
@@ -345,6 +372,15 @@ pub enum Route {
         /// The v3 `.ninfer` artifact path.
         artifact: String,
     },
+    /// The managed `strata launch` sidecar serves the family
+    /// (hardware-independent — it is the Terminal that picks the
+    /// engine and the memory plan; see `deepinfer-strata`).
+    Strata {
+        /// The family selector.
+        family: String,
+        /// The model / pack selector.
+        model: Option<String>,
+    },
     /// An already-running OpenAI-compatible engine serves the model
     /// (hardware-independent attach; see
     /// [`crate::ninfer::OpenAiCompat`]).
@@ -417,6 +453,12 @@ pub fn route(spec: &ModelSpec, hardware: Hardware, opts: &RouteOptions) -> Resul
                 model: model.clone(),
             })
         }
+        ModelSpec::Strata { family, model } => {
+            return Ok(Route::Strata {
+                family: family.clone(),
+                model: model.clone(),
+            })
+        }
     };
     // Foreign models always go to tessera, on whatever the host has.
     if !spec.is_native() {
@@ -475,10 +517,51 @@ mod tests {
         assert!(ModelSpec::parse("hf:/x").is_err());
         assert!(ModelSpec::parse("tessera:").is_err());
         assert!(ModelSpec::parse("ninfer:").is_err());
+        assert!(ModelSpec::parse("strata:").is_err());
         assert!(ModelSpec::parse("openai:127.0.0.1:8000").is_err());
         assert!(ModelSpec::parse("openai:127.0.0.1:8000/").is_err());
         assert!(ModelSpec::parse("openai:127.0.0.1:abc/m").is_err());
         assert!(ModelSpec::parse("openai::8000/m").is_err());
+    }
+
+    #[test]
+    fn strata_specs_roundtrip_and_route() {
+        for (spec, want_model) in [
+            ("strata:qwen", None),
+            ("strata:hy4-flash:sq-96", Some("sq-96")),
+        ] {
+            let parsed = ModelSpec::parse(spec).unwrap();
+            assert_eq!(parsed.as_string(), spec);
+            let ModelSpec::Strata { family, model } = &parsed else {
+                panic!("expected a Strata spec for {spec:?}");
+            };
+            assert!(!family.is_empty());
+            assert_eq!(model.as_deref(), want_model);
+            for hw in [
+                Hardware::NvidiaGpu,
+                Hardware::AmdGpu,
+                Hardware::AppleMetal,
+                Hardware::Cpu,
+            ] {
+                let Route::Strata { family, model } =
+                    route(&parsed, hw, &RouteOptions::default()).expect("routes")
+                else {
+                    panic!("expected a Strata route for {spec:?}");
+                };
+                assert!(!family.is_empty());
+                assert_eq!(model.as_deref(), want_model);
+            }
+        }
+        // A bare strata: family with a model: family only.
+        let ModelSpec::Strata { family, model } =
+            ModelSpec::parse("strata:qwen36:ud-q4_k_xl").unwrap()
+        else {
+            panic!("expected a Strata spec");
+        };
+        assert_eq!(
+            (family.as_str(), model.as_deref()),
+            ("qwen36", Some("ud-q4_k_xl"))
+        );
     }
 
     #[test]

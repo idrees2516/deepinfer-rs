@@ -222,6 +222,148 @@ impl NinferConfig {
     }
 }
 
+/// The managed `strata launch` sidecar configuration (the Strata
+/// lane — see `deepinfer_strata::sidecar` and `docs/STRATA.md`):
+/// when set, the server spawns the Strata Terminal's launcher
+/// (`strata launch --family <f> --model <m> --yes --no-tui --port
+/// <p> --output json`), waits for its OpenAI-shaped server, and
+/// proxies model-matched (or `route_all`) generation requests to it —
+/// every family the installed Strata knows (Qwen3.8-Flash-Next,
+/// Qwen3.6-35B-A3B, Qwen4-35B-A3B, Hy4-Flash, Inkling 2 Mini,
+/// Ling-3.2-Air, and whatever it adds next) becomes servable behind
+/// our API, the launcher downloading and tuning the model itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrataConfig {
+    /// The `strata` binary (PATH is used when bare).
+    pub binary: String,
+    /// The family selector (`qwen`, `qwen36`, `qwen4`, `hy4-flash`,
+    /// `inkling-2-mini`, … — whatever the installed Terminal knows).
+    pub family: String,
+    /// The model / pack selector (`q2_0`, `iq2_xs`, `ud-q4_k_xl`,
+    /// `sq-96`, …); `None` leaves Strata's default.
+    pub model: Option<String>,
+    /// `--model-path`: serve files the user already has.
+    pub model_path: Option<String>,
+    /// Route **every** generation request to the sidecar;
+    /// `false` routes by the request's `model` field only.
+    pub route_all: bool,
+    /// Fixed sidecar port; `None` probes a free loopback port.
+    pub port: Option<u16>,
+    /// `--context 32k|64k|128k`.
+    pub context: Option<String>,
+    /// The API key the Strata server requires (`--api-key-env`, the
+    /// key riding in that env var — the launch reply never carries
+    /// it).
+    pub api_key: Option<String>,
+    /// Extra CLI arguments (`--parallel`, `--vision`, `--drafting`,
+    /// `--access`, …).
+    pub extra_args: Vec<String>,
+    /// How long to wait for the server's `/health` after spawn.
+    pub ready_timeout_secs: u64,
+}
+
+impl Default for StrataConfig {
+    fn default() -> Self {
+        StrataConfig {
+            binary: "strata".to_string(),
+            family: String::new(),
+            model: None,
+            model_path: None,
+            route_all: false,
+            port: None,
+            context: None,
+            api_key: None,
+            extra_args: Vec::new(),
+            ready_timeout_secs: 900,
+        }
+    }
+}
+
+impl StrataConfig {
+    /// Parses the `strata` config object.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on malformed values or unknown
+    /// keys.
+    pub fn from_json(json: &deepinfer_core::json::Json) -> Result<StrataConfig> {
+        use deepinfer_core::json::Json;
+        let Json::Obj(pairs) = json else {
+            return Err(Error::invalid("strata config must be an object"));
+        };
+        let mut cfg = StrataConfig::default();
+        for (key, val) in pairs {
+            match key.as_str() {
+                "binary" => cfg.binary = str_val(val, "strata.binary")?.to_string(),
+                "family" => cfg.family = str_val(val, "strata.family")?.to_string(),
+                "model" => cfg.model = Some(str_val(val, "strata.model")?.to_string()),
+                "model_path" => {
+                    cfg.model_path = Some(str_val(val, "strata.model_path")?.to_string())
+                }
+                "route_all" => cfg.route_all = bool_val(val, "strata.route_all")?,
+                "port" => {
+                    cfg.port = Some(u16::try_from(u64_val(val, "strata.port")?).map_err(bad)?)
+                }
+                "context" => cfg.context = Some(str_val(val, "strata.context")?.to_string()),
+                "api_key" => cfg.api_key = Some(str_val(val, "strata.api_key")?.to_string()),
+                "extra_args" => {
+                    let Json::Arr(list) = val else {
+                        return Err(Error::invalid("strata.extra_args must be an array"));
+                    };
+                    for a in list {
+                        match a {
+                            Json::Str(s) => cfg.extra_args.push(s.clone()),
+                            other => {
+                                return Err(Error::invalid(format!(
+                                    "strata.extra_args holds a non-string ({other:?})"
+                                )))
+                            }
+                        }
+                    }
+                }
+                "ready_timeout_secs" => {
+                    cfg.ready_timeout_secs = u64_val(val, "strata.ready_timeout_secs")?
+                }
+                other => {
+                    return Err(Error::invalid(format!(
+                        "unknown strata config key {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Validates (startup-time failure).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] listing the first violated bound.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.family.is_empty(),
+            InvalidArgument,
+            "strata config needs a family"
+        );
+        ensure!(
+            !self.binary.is_empty(),
+            InvalidArgument,
+            "strata config needs a binary"
+        );
+        ensure!(
+            self.ready_timeout_secs >= 1,
+            InvalidArgument,
+            "strata.ready_timeout_secs must be >= 1"
+        );
+        if let Some(context) = &self.context {
+            ensure!(
+                matches!(context.as_str(), "32k" | "64k" | "128k"),
+                InvalidArgument,
+                "strata.context must be 32k|64k|128k (got {context:?})"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Remote OpenAI-compatible endpoint attach configuration (the
 /// "any running engine" route — see `deepinfer_tessera::ninfer::OpenAiCompat`
 /// and `docs/ENGINES-2026.md`): when set, the server proxies
@@ -426,6 +568,9 @@ pub struct ServerConfig {
     /// Remote OpenAI-compatible endpoint attach; `None` disables the
     /// route (see [`CompatConfig`]).
     pub compat: Option<CompatConfig>,
+    /// The managed `strata launch` sidecar configuration (`None`
+    /// serves no Strata lane).
+    pub strata: Option<StrataConfig>,
 }
 
 impl Default for ServerConfig {
@@ -466,6 +611,7 @@ impl Default for ServerConfig {
             tessera: None,
             ninfer: None,
             compat: None,
+            strata: None,
         }
     }
 }
@@ -541,6 +687,7 @@ impl ServerConfig {
                 "tessera" => cfg.tessera = Some(TesseraConfig::from_json(val)?),
                 "ninfer" => cfg.ninfer = Some(NinferConfig::from_json(val)?),
                 "compat" => cfg.compat = Some(CompatConfig::from_json(val)?),
+                "strata" => cfg.strata = Some(StrataConfig::from_json(val)?),
                 "scheduler" => {
                     let Json::Obj(spairs) = val else {
                         return Err(Error::invalid("scheduler must be an object"));
@@ -781,6 +928,49 @@ impl ServerConfig {
         // Compat attach overrides: `COMPAT_HOST`/`COMPAT_PORT`/
         // `COMPAT_MODEL` enable the route (each one fills its field;
         // validation still requires all three at startup).
+        // The Strata sidecar (the managed `strata launch` lane).
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_FAMILY") {
+            let mut strata = self.strata.take().unwrap_or_default();
+            strata.family = v;
+            self.strata = Some(strata);
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_BINARY") {
+            if let Some(strata) = self.strata.as_mut() {
+                strata.binary = v;
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_MODEL") {
+            if let Some(strata) = self.strata.as_mut() {
+                strata.model = Some(v);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_MODEL_PATH") {
+            if let Some(strata) = self.strata.as_mut() {
+                strata.model_path = Some(v);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_CONTEXT") {
+            if let Some(strata) = self.strata.as_mut() {
+                strata.context = Some(v);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_API_KEY") {
+            if let Some(strata) = self.strata.as_mut() {
+                strata.api_key = Some(v);
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_PORT") {
+            if let Ok(p) = v.parse::<u16>() {
+                if let Some(strata) = self.strata.as_mut() {
+                    strata.port = Some(p);
+                }
+            }
+        }
+        if let Some(v) = get("DEEPINFER_SERVER_STRATA_ROUTE_ALL") {
+            if let Some(strata) = self.strata.as_mut() {
+                strata.route_all = deepinfer_core::env::parse_bool(&v).unwrap_or(false);
+            }
+        }
         if let Some(v) = get("DEEPINFER_SERVER_COMPAT_HOST") {
             let mut compat = self.compat.take().unwrap_or_default();
             compat.host = v;
@@ -885,6 +1075,9 @@ impl ServerConfig {
                 InvalidArgument,
                 "tessera.ready_timeout_secs must be >= 1"
             );
+        }
+        if let Some(strata) = &self.strata {
+            strata.validate()?;
         }
         if let Some(ninfer) = &self.ninfer {
             ninfer.validate()?;

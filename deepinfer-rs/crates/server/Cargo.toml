@@ -23,6 +23,7 @@ deepinfer-kernels = { path = "../kernels" }
 deepinfer-pd = { workspace = true }
 deepinfer-prof = { workspace = true }
 deepinfer-tessera = { path = "../tessera" }
+deepinfer-strata = { workspace = true }
 
 [[bin]]
 name = "deepinfer-server"

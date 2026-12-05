@@ -17,9 +17,10 @@
 //! Routing mirrors the tessera leg ([`crate::tessera`]): generation
 //! routes only, `route_all` or the request's `model` field naming the
 //! engine's model, verbatim passthrough, incremental SSE relay, `502`
-//! failures. NInfer is tried first, then the compat endpoint, so a
-//! deployment can attach both; native-model requests never match
-//! either (their `model` field names the native model).
+//! failures. Strata is tried first (the any-family lane), then
+//! NInfer, then the compat endpoint, so a deployment can attach all
+//! three; native-model requests never match any (their `model` field
+//! names the native model).
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -32,6 +33,26 @@ use crate::proxy::{try_route_sidecar, ChatSidecar, ProxyOutcome};
 /// OpenAI-compatible endpoint; `ProxyOutcome::Native` when neither
 /// takes it.
 pub fn try_route(ctx: &Arc<ApiCtx>, stream: &mut TcpStream, req: &HttpRequest) -> ProxyOutcome {
+    // The Strata lane first: it is the any-family lane (every model
+    // the installed Strata knows, present and future).
+    if let Some(serve) = ctx.strata.clone() {
+        let route_all = ctx
+            .cfg
+            .strata
+            .as_ref()
+            .map(|c| c.route_all)
+            .unwrap_or(false);
+        let outcome = try_route_sidecar(
+            ctx,
+            stream,
+            req,
+            serve.as_ref() as &dyn ChatSidecar,
+            route_all,
+        );
+        if !matches!(outcome, ProxyOutcome::Native) {
+            return outcome;
+        }
+    }
     if let Some(serve) = ctx.ninfer.clone() {
         let route_all = ctx
             .cfg

@@ -56,6 +56,10 @@ pub struct ApiCtx {
     /// The attached remote OpenAI-compatible endpoint, when set
     /// (see [`crate::foreign`] and `docs/ENGINES-2026.md`).
     pub compat: Option<Arc<deepinfer_tessera::ninfer::OpenAiCompat>>,
+    /// The managed Strata sidecar, when the server routes to one
+    /// (see [`crate::foreign`], `deepinfer_strata::sidecar` and
+    /// `docs/STRATA.md`).
+    pub strata: Option<Arc<deepinfer_strata::sidecar::StrataSidecar>>,
     /// Metrics.
     pub metrics: SharedMetrics,
     /// Engine kind label (`cpu` / `gpu`).
@@ -86,6 +90,7 @@ impl ApiCtx {
             tessera: None,
             ninfer: None,
             compat: None,
+            strata: None,
             metrics,
             engine_kind: engine_kind.to_string(),
             tokenizer,
@@ -112,9 +117,11 @@ impl ApiCtx {
         mut self,
         ninfer: Option<Arc<deepinfer_tessera::ninfer::NinferServe>>,
         compat: Option<Arc<deepinfer_tessera::ninfer::OpenAiCompat>>,
+        strata: Option<Arc<deepinfer_strata::sidecar::StrataSidecar>>,
     ) -> ApiCtx {
         self.ninfer = ninfer;
         self.compat = compat;
+        self.strata = strata;
         self
     }
 

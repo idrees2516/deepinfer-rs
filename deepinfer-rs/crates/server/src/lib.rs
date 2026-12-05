@@ -196,6 +196,27 @@ impl Server {
             )?)),
             None => None,
         };
+        // The Strata sidecar: spawn from the `strata` config section
+        // (the any-family lane — `deepinfer_strata::sidecar`).
+        let strata = match &cfg.strata {
+            Some(strata) => {
+                let mut options = deepinfer_strata::sidecar::StrataSidecarOptions::new(
+                    &strata.binary,
+                    &strata.family,
+                );
+                options.model = strata.model.clone();
+                options.model_path = strata.model_path.clone();
+                options.port = strata.port;
+                options.context = strata.context.clone();
+                options.api_key = strata.api_key.clone();
+                options.extra_args = strata.extra_args.clone();
+                options.ready_timeout = std::time::Duration::from_secs(strata.ready_timeout_secs);
+                Some(Arc::new(deepinfer_strata::sidecar::StrataSidecar::spawn(
+                    &options,
+                )?))
+            }
+            None => None,
+        };
         let ctx = Arc::new(
             ApiCtx::new(
                 cfg.clone(),
@@ -207,7 +228,7 @@ impl Server {
                 vocab_bytes,
             )
             .with_tessera(tessera)
-            .with_foreign(ninfer, compat),
+            .with_foreign(ninfer, compat, strata),
         );
         let draining = Arc::new(AtomicBool::new(false));
         let conns = Arc::new(AtomicUsize::new(0));

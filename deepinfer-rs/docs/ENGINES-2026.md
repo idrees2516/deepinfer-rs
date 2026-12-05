@@ -29,6 +29,19 @@ surface (`deepinfer-server`):
 | **Tessera** | `hf:*`, `tessera:*`, path | kindlingai/tessera sidecar — any HF `config.json` architecture, Metal/ROCm/CUDA/CPU | shipped (Legs A/B/C, `TESSERA.md`) |
 | **NInfer** | `ninfer:<artifact>` | Neroued/ninfer sidecar — RTX 5090 / DGX Spark tuned, DFlash2 speculation | **shipped this batch** |
 | **OpenAI-compat attach** | `openai:host:port/model` | any running engine: `vllm serve`, `sglang launch_server`, llama.cpp `llama-server`, ollama, remote tessera | **shipped this batch** |
+| **Strata** | `strata:<family>[:<model>]` | Niko1221/Strata `strata launch` sidecar — the consumer-hardware model system (Qwen3.8-Flash-Next, Qwen3.6/4, Hy4-Flash, Inkling 2 Mini, Ling-3.2-Air, and whatever it adds), with the catalog + GGUF/`.strata` artifact readers and every quant codec the engine defines | **shipped this batch** (`docs/STRATA.md`) |
+
+The Strata lane is the newest leg and the broadest by catalog:
+because Strata's own model list is data (fingerprints, sources,
+release switches — `terminal/data/`), our catalog connector parses
+it generically, so **a family Strata ships tomorrow parses without
+a code change here**; the artifact readers (GGUF v3 with Strata's
+PrismML ternary and NVFP4/MXFP4 types, the `.strata` v1.x container
+with its expert directory) and the quant codec layer (every block
+format the engine defines, reference dequantizers ported from its
+scalar source) are the native-execution on-ramp for those families.
+See `docs/STRATA.md` for the full design, contracts and validation
+matrix.
 
 A new model enters through exactly one of: our native lineage (a
 config + weights release), tessera's auto-detect (`hf:` + `config.json`),
