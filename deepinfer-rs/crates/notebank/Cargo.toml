@@ -1,0 +1,13 @@
+[package]
+name = "deepinfer-notebank"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "NoteBank training-free episodic memory for linear-attention backbones (arXiv:2610.15715): question-independent top-W span writing by native-key distinctiveness, compact native-query addressing with per-channel cosine voting, and top-R native replay through a copied recurrent state (see docs/NOTEBANK.md)"
+
+[lints]
+workspace = true
+
+[dependencies]
+deepinfer-core = { workspace = true }

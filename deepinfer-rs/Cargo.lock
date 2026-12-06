@@ -422,6 +422,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepinfer-notebank"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+]
+
+[[package]]
 name = "deepinfer-pd"
 version = "0.1.0"
 dependencies = [

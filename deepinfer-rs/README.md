@@ -33,6 +33,8 @@ cargo run -p deepinfer-runtime --example offline_inference -- --tiny
 | Compute-graph optimizer | `deepinfer-graph` | The layer-program op graph with order-preserving peephole passes (transitive dead-op elimination, `Add`+`RmsNorm` / `Add`+`Add` elementwise fusion, constant folding — bit-identical by construction), a liveness-driven buffer planner (disjoint live ranges share scratch slots), and the breakable-prefill-graph bucket planner (512–8192 capture buckets) wired into the serve chunk ladder when graph capture is on (see `docs/OPTIMIZATION-2026-12.md`) |
 | DFly2/DFlash2 drafter | `deepinfer-mtp` | Block-parallel speculative drafting that shares the target's sparsity (arXiv:2611.34776): draft layers borrow the target's cached KV (`TargetKv`) and read the one-step-early indexer selection (`Selection`, ~2K-key cap) — no drafter KV of its own; block-parallel proposals with intra-block causal correction, the grouped dynamic causal convolution, the bilinear candidate-path selector (SVD-rank option), the tiered Act-PCA vocab shortlist head, rejection-sampling verification (pinned RNG draws, exact-sampling identity property-tested) — the DFlash block port's "not ported" extras now landed |
 
+| NoteBank episodic memory | `deepinfer-notebank` | Training-free sparse episodic memory for linear-attention backbones (arXiv:2610.15715, KAUST): question-independent top-W span writing per C-token chunk by native-key distinctiveness (`1 − ⟨k̂, µ̂⟩`, Eq. 3), sentence expansion under the B-token budget with the rolling 32-token chunk tail, compact native-query addressing (dρ=16 fixed Philox coordinate map, BF16) at each channel's argmax-distinctiveness position, per-channel max-cosine voting (ColBERT-style late interaction) with top-R earlier-inserted tie preference, and native replay of the retrieved token IDs through a copied recurrent state before the question (Eq. 6) — the GDN reference backbone (`S_t = a_t S_{t−1} + β_t v_t k_tᵀ`) ships as the plug-in seam and end-to-end test vehicle; the paper's 1M-token GDN point: 1.7% → 70.3% six-task RULER mean at ≤0.025% added FLOPs, ~1/2600 of a matched MHA KV cache (see `docs/NOTEBANK.md`) |
+
 ## Workspace layout
 
 ```
@@ -64,6 +66,11 @@ crates/
 │              routing, the `tessera-serve` sidecar proxy, the NInfer
 │              sidecar + OpenAI-compat attach, portable KV
 │              hand-off (any model / any hardware — docs/TESSERA.md)
+├── notebank   the episodic-memory lane: training-free NoteBank for linear-
+│              attention backbones (arXiv:2610.15715) — top-W span writing
+│              by native-key distinctiveness, compact native-query
+│              addressing with per-channel cosine voting, top-R replay
+│              through a copied recurrent state (docs/NOTEBANK.md)
 ├── runtime    the DeepSeek-V4.1-Flash model + generate + checkpoint + example
 │              (+ DeviceModel: the GPU forward path, decode graphs, paged serve)
 ├── gpu        dlopen CUDA/HIP driver + NVRTC/hipRTC JIT layer
@@ -249,7 +256,7 @@ rollbacks.
 
 ## Tests
 
-1,019 tests across 24 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
+1,066 tests across 25 crates: unit + property-based (deterministic seeded harness), including golden-numerics checks against paper formulas, exact-semantics checks against the FlashMLA README pseudocode, brute-force grammar/mask validation, regex-vs-naive-backtracker properties, dispatch/combine round-trips, MTP greedy-consistency (speculative ON == speculative OFF under temperature 0, offline **and** on the batched serve path, plain **and** penalized), penalized serving-vs-offline parity, logprob-shape checks, and end-to-end generation determinism. Device-bound goldens (tcgen05, MFMA, graphs, the serve engine) auto-skip without a GPU and run on the first hardware contact via `golden_run --record/--verify` (see `docs/GPU.md`).
 
 ## Scope notes
 
