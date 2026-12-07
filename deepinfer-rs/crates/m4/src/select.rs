@@ -177,6 +177,206 @@ pub fn select_blocks(
     Ok(out)
 }
 
+/// Telemetry of the sampling-based threshold filter (§4.2.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilterStats {
+    /// Candidate keys the threshold estimation sampled.
+    pub samples: u64,
+    /// Candidate keys the filter let through to the exact selection (survivors).
+    pub survivors: u64,
+    /// Candidate keys scanned across the verification passes.
+    pub scanned: u64,
+    /// Threshold refinement rounds (each doubles the sample budget; the last round is the full scan).
+    pub passes: u64,
+}
+
+impl FilterStats {
+    /// The filter's survivor ratio (0..=1): the fraction of scanned candidates the exact selection had to consider.
+    pub fn survivor_ratio(&self) -> f64 {
+        if self.scanned == 0 {
+            0.0
+        } else {
+            self.survivors as f64 / self.scanned as f64
+        }
+    }
+}
+
+/// The sampling-based threshold-filtered TopK (§4.2.2): "We estimate filtering thresholds through sampling, verify them over the full candidate set, and refine them when necessary. This leaves fewer candidates for subsequent exact selection while retaining exact Top-k results with respect to the input scores."
+///
+/// The pipeline per query, over the non-forced, finite candidates (packed-u32 keys — a total order):
+///
+/// 1. **Estimate** — a deterministic stratified sample (`stride = ceil(candidates / budget)`) estimates the threshold `τ̂` as the `fill`-th smallest sample key;
+/// 2. **Verify** — one full-set pass counts the survivors `key ≤ τ̂`: `count ≥ fill` guarantees the survivor set contains the true top-`fill` (every true top-fill key is `≤` the `fill`-th smallest survivor key `≤ τ̂`);
+/// 3. **Refine** — on `count < fill` the sample budget quadruples and the estimate repeats (the terminal round samples every candidate — the plain exact path);
+/// 4. **Exact selection** — the bounded heap runs over the survivors only.
+///
+/// The selection is **bit-identical to [`select_blocks`]**: the packed keys are unique per block (the block-ID tie-break), so the `fill` smallest keys of the full candidate set — a subset of the survivors whenever verification passed — sort to the same ascending form and descending traversal order regardless of the filter path taken. The short-context path (`n_blocks ≤ k` total) takes the identity fill ([`select_blocks`]'s all-blocks path).
+///
+/// `sample_budget` is the initial sample size (the paper's kernel samples a small fixed window; the reference pins the initial budget and grows it `4×` per refinement).
+///
+/// # Errors
+/// See [`select_blocks`] (the shared validation set).
+pub fn select_blocks_filtered(
+    scores: &[f32],
+    s_q: usize,
+    n_blocks: usize,
+    cfg: &Msa2Config,
+    query_positions: &[u32],
+    sample_budget: usize,
+) -> Result<(Vec<BlockSelection>, FilterStats)> {
+    // Share the validation front with the exact path (shapes, capacity,
+    // positions, NaN/inf sentinels) by running the reference's checks
+    // via a zero-work probe of its contract: replicate them directly.
+    ensure!(
+        query_positions.len() == s_q,
+        DimensionMismatch,
+        "query_positions has {} entries, expected s_q = {s_q}",
+        query_positions.len()
+    );
+    ensure!(
+        n_blocks <= cfg.max_blocks(),
+        CapacityExceeded,
+        "n_blocks ({n_blocks}) exceeds the 16-bit block-ID capacity {} ({} tokens at B_k = {})",
+        cfg.max_blocks(),
+        cfg.max_blocks() * cfg.block_size,
+        cfg.block_size
+    );
+    let total = checked_dim(s_q, n_blocks, "scores length")?;
+    ensure!(
+        scores.len() == total,
+        DimensionMismatch,
+        "scores has {} elements, expected s_q*n_blocks = {total}",
+        scores.len()
+    );
+    let total_tokens = checked_dim(n_blocks, cfg.block_size, "block tokens")?;
+    for (i, &p) in query_positions.iter().enumerate() {
+        ensure!(
+            (p as usize) < total_tokens,
+            OutOfRange,
+            "query {i} position {p} is outside the block space [0, {total_tokens})"
+        );
+    }
+    ensure_scores_valid(scores, "scores")?;
+
+    let k_total = cfg.topk_blocks.min(n_blocks);
+    let mut out = Vec::with_capacity(s_q);
+    let mut stats = FilterStats::default();
+    for i in 0..s_q {
+        let p = query_positions[i] as usize;
+        let own_block = p / cfg.block_size;
+        // Forced blocks — the same set as select_blocks.
+        let mut forced: Vec<u32> = Vec::new();
+        for b in 0..(cfg.sink_blocks as u32).min(n_blocks as u32) {
+            forced.push(b);
+        }
+        let local_lo = own_block.saturating_sub(cfg.local_blocks - 1);
+        for b in local_lo..=own_block {
+            if !forced.contains(&(b as u32)) {
+                forced.push(b as u32);
+            }
+        }
+        let fill = k_total.saturating_sub(forced.len());
+        if fill == 0 {
+            // Every slot forced: the identity fill.
+            let mut blocks: Vec<i32> = forced.iter().map(|&b| b as i32).collect();
+            blocks.sort_unstable();
+            while blocks.len() < k_total {
+                blocks.push(-1);
+            }
+            let order_desc = blocks.clone();
+            out.push(BlockSelection { blocks, order_desc });
+            continue;
+        }
+
+        // The candidate keys (non-forced, finite), packed once.
+        let mut keys: Vec<u32> = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            let bu = b as u32;
+            if forced.contains(&bu) {
+                continue;
+            }
+            let s = scores[i * n_blocks + b];
+            if s == f32::NEG_INFINITY {
+                continue; // causally masked
+            }
+            keys.push(pack_desc(score_to_u16(s), bu));
+        }
+        stats.scanned += keys.len() as u64;
+
+        // Identity fill: n_blocks ≤ k_total selects everything.
+        if n_blocks <= k_total {
+            let mut blocks: Vec<i32> = forced.iter().map(|&b| b as i32).collect();
+            blocks.extend(keys.iter().map(|&k| unpack_block(k) as i32));
+            blocks.sort_unstable();
+            let mut order_desc: Vec<i32> = forced.iter().map(|&b| b as i32).collect();
+            order_desc.extend(keys.iter().map(|&k| unpack_block(k) as i32));
+            stats.survivors += keys.len() as u64;
+            out.push(BlockSelection { blocks, order_desc });
+            continue;
+        }
+
+        // The sample-verify-refine loop.
+        let mut budget = sample_budget.max(1);
+        let mut survivors: Vec<u32> = Vec::new();
+        loop {
+            stats.passes += 1;
+            let stride = keys.len().div_ceil(budget).max(1);
+            // Estimate τ̂ = the fill-th smallest sample key (or the
+            // max sample when the sample is shorter than fill).
+            let mut sample: Vec<u32> = Vec::with_capacity(keys.len() / stride + 1);
+            let mut si = 0usize;
+            while si < keys.len() {
+                sample.push(keys[si]);
+                si += stride;
+            }
+            stats.samples += sample.len() as u64;
+            let threshold = if sample.len() >= fill {
+                sample.select_nth_unstable(fill - 1);
+                sample[fill - 1]
+            } else {
+                sample.iter().copied().fold(u32::MIN, u32::max)
+            };
+            // Verify over the full candidate set: survivors = key ≤ τ̂.
+            survivors.clear();
+            survivors.extend(keys.iter().copied().filter(|&k| k <= threshold));
+            if survivors.len() >= fill || stride == 1 {
+                break; // verified, or the terminal full-scan round
+            }
+            budget = budget.saturating_mul(4).max(budget + 1);
+        }
+        stats.survivors += survivors.len() as u64;
+
+        // Exact selection over the survivors (the same bounded heap as
+        // select_blocks — the survivor set contains the true top-fill
+        // whenever verification passed, and IS the candidate set on the
+        // terminal round, so the result is bit-identical either way).
+        let mut heap = std::collections::BinaryHeap::with_capacity(fill.min(64));
+        for &k in &survivors {
+            if heap.len() < fill {
+                heap.push(k);
+            } else if let Some(&top) = heap.peek() {
+                if k < top {
+                    heap.pop();
+                    heap.push(k);
+                }
+            }
+        }
+        let mut sel: Vec<u32> = heap.into_vec();
+        sel.sort_unstable();
+        let mut blocks: Vec<i32> = forced.iter().map(|&b| b as i32).collect();
+        blocks.extend(sel.iter().map(|&k| unpack_block(k) as i32));
+        blocks.sort_unstable();
+        while blocks.len() < k_total {
+            blocks.push(-1);
+        }
+        let mut order_desc: Vec<i32> = forced.iter().map(|&b| b as i32).collect();
+        order_desc.extend(sel.iter().map(|&k| unpack_block(k) as i32));
+        debug_assert_eq!(blocks.len(), k_total);
+        out.push(BlockSelection { blocks, order_desc });
+    }
+    Ok((out, stats))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +559,108 @@ mod tests {
     }
 
     #[test]
+    fn filtered_selection_matches_exact_bit_for_bit() {
+        // Random score fields at several geometries and budgets: the
+        // filtered path must be BIT-identical to the exact path.
+        let c = cfg();
+        for &(n_blocks, budget) in &[(11usize, 2usize), (64, 1), (64, 5), (97, 3), (23, 64)] {
+            let s_q = 2usize;
+            let mut rng = Philox::new(0x5EED + n_blocks as u64, 5);
+            let mut scores = Vec::with_capacity(s_q * n_blocks);
+            for _ in 0..s_q * n_blocks {
+                let s = rng.next_f32() * 20.0 - 10.0;
+                scores.push(if rng.next_f32() < 0.15 { f32::NEG_INFINITY } else { s });
+            }
+            let positions: Vec<u32> = [n_blocks as u32 * 4 - 3, n_blocks as u32 * 4 - 1].to_vec();
+            let exact = select_blocks(&scores, s_q, n_blocks, &c, &positions).unwrap();
+            let (filtered, stats) = select_blocks_filtered(&scores, s_q, n_blocks, &c, &positions, budget).unwrap();
+            for i in 0..s_q {
+                assert_eq!(exact[i].blocks, filtered[i].blocks, "n_blocks={n_blocks} budget={budget} query {i} blocks");
+                assert_eq!(
+                    exact[i].order_desc, filtered[i].order_desc,
+                    "n_blocks={n_blocks} budget={budget} query {i} order_desc"
+                );
+            }
+            assert!(stats.survivors <= stats.scanned, "survivors {} > scanned {}", stats.survivors, stats.scanned);
+            assert!(stats.samples <= stats.scanned);
+        }
+    }
+
+    #[test]
+    fn filtered_selection_survives_adversarial_ties() {
+        // All-equal scores: every candidate ties; the threshold
+        // survives the whole set but the selection stays exact (ties
+        // broken by ascending block ID).
+        let c = cfg();
+        let n_blocks = 40usize;
+        let scores = vec![1.5f32; n_blocks];
+        let positions = [n_blocks as u32 * 4 - 1];
+        let exact = select_blocks(&scores, 1, n_blocks, &c, &positions).unwrap();
+        let (filtered, stats) = select_blocks_filtered(&scores, 1, n_blocks, &c, &positions, 1).unwrap();
+        assert_eq!(exact[0].blocks, filtered[0].blocks);
+        assert_eq!(exact[0].order_desc, filtered[0].order_desc);
+        assert_eq!(stats.passes, 1, "a single pass resolves the all-ties field");
+    }
+
+    #[test]
+    fn filtered_selection_handles_all_masked_and_forced_only() {
+        let c = cfg();
+        let n_blocks = 6usize;
+        // All masked: only the forced blocks survive; -1 padding.
+        let scores = vec![f32::NEG_INFINITY; n_blocks];
+        let positions = [20u32];
+        let exact = select_blocks(&scores, 1, n_blocks, &c, &positions).unwrap();
+        let (filtered, _) = select_blocks_filtered(&scores, 1, n_blocks, &c, &positions, 2).unwrap();
+        assert_eq!(exact[0].blocks, filtered[0].blocks);
+        assert_eq!(filtered[0].blocks, vec![0, 5, -1]);
+    }
+
+    #[test]
+    fn filtered_selection_takes_the_identity_fill_shortcut() {
+        // n_blocks <= k_total: everything selectable is selected, no
+        // refinement — q0 (own block 0, forced {0}) exercises the
+        // all-blocks identity fill, q1 (own block 1, forced {0,1}) the
+        // forced-only identity branch.
+        let c = cfg();
+        let n_blocks = 2usize;
+        let scores = vec![1.0f32, 2.0, 0.5, 3.0];
+        let positions = [1u32, 7u32];
+        let exact = select_blocks(&scores, 2, n_blocks, &c, &positions).unwrap();
+        let (filtered, stats) = select_blocks_filtered(&scores, 2, n_blocks, &c, &positions, 1).unwrap();
+        assert_eq!(exact[0].blocks, filtered[0].blocks);
+        assert_eq!(exact[1].blocks, filtered[1].blocks);
+        assert_eq!(stats.passes, 0, "the identity fill skips the sample-verify-refine loop");
+    }
+
+    #[test]
+    fn filtered_selection_property_matches_naive() {
+        prop("m4 filtered topk", 0x7F1, 40, |it, rng| {
+            let n_blocks = 12 + it as usize % 53;
+            let s_q = 1 + it as usize % 3;
+            let budget = 1 + it as usize % 6;
+            let mut scores = Vec::with_capacity(s_q * n_blocks);
+            for _ in 0..s_q * n_blocks {
+                let s = rng.next_f32() * 30.0 - 15.0;
+                scores.push(if rng.next_f32() < 0.1 { f32::NEG_INFINITY } else { s });
+            }
+            let positions: Vec<u32> = (0..s_q)
+                .map(|i| {
+                    let span = n_blocks * 4;
+                    (span as f32 * (i as f32 + 0.5) / s_q as f32) as u32
+                })
+                .collect();
+            let exact = select_blocks(&scores, s_q, n_blocks, &cfg(), &positions)?;
+            let (filtered, stats) = select_blocks_filtered(&scores, s_q, n_blocks, &cfg(), &positions, budget)?;
+            for i in 0..s_q {
+                assert_eq!(exact[i].blocks, filtered[i].blocks, "it {it} query {i}");
+                assert_eq!(exact[i].order_desc, filtered[i].order_desc, "it {it} query {i}");
+            }
+            assert!(stats.survivors <= stats.scanned);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn rejects_oversized_and_malformed_inputs() {
         let c = cfg();
         // Block-ID capacity: 65,537 blocks exceeds the u16 space.
@@ -367,10 +669,14 @@ mod tests {
         let mut bad = vec![0.0f32; 4];
         bad[1] = f32::NAN;
         assert!(select_blocks(&bad, 1, 4, &c, &[0]).is_err());
+        assert!(select_blocks_filtered(&bad, 1, 4, &c, &[0], 2).is_err());
         // Position beyond the block space.
         assert!(select_blocks(&[0.0f32; 4], 1, 4, &c, &[999]).is_err());
+        assert!(select_blocks_filtered(&[0.0f32; 4], 1, 4, &c, &[999], 2).is_err());
         // Length mismatch.
         assert!(select_blocks(&[0.0f32; 5], 1, 4, &c, &[0]).is_err());
         assert!(select_blocks(&[0.0f32; 4], 2, 2, &c, &[0]).is_err());
+        assert!(select_blocks_filtered(&[0.0f32; 5], 1, 4, &c, &[0], 2).is_err());
+        assert!(select_blocks_filtered(&[0.0f32; 4], 2, 2, &c, &[0], 2).is_err());
     }
 }

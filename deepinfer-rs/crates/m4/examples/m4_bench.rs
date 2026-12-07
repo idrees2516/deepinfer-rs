@@ -1,4 +1,4 @@
-//! M4 MSA2 + MFlashKV CPU benchmark — stage-level timing of the serving hot path, the speculative-online-softmax kernel vs the canonical reference (§3.3.1), the paged serving decode loop, and the MFlashKV capacity/latency sweeps (§3.3.2).
+//! M4 MSA2 + MFlashKV CPU benchmark — stage-level timing of the serving hot path, the speculative-online-softmax kernel vs the canonical reference (§3.3.1), the packed vs sampling-filtered TopK (§4.2.2), the Index-Branch KL training step (§3.2.2/§3.4.2/§4.2.3), the paged serving decode loop, and the MFlashKV capacity/latency sweeps + IoLink/IoBatch wave telemetry (§3.3.2).
 //!
 //! ```text
 //! cargo run -p deepinfer-m4 --release --example m4_bench
@@ -46,9 +46,10 @@ use deepinfer_core::prop::random_vec;
 use deepinfer_core::rng::Philox;
 use deepinfer_core::rope::Rope;
 use deepinfer_m4::{
-    index_key_rows, index_query_rows, project_c_rows, project_main_queries, project_output, scores_over_pooled,
-    select_blocks, selected_attention_reference, selected_attention_speculative, IndexKeyState, Msa2Config,
-    Msa2Serving, Msa2Weights, SharedKvCache, SpeculativeStats,
+    group_average, index_key_rows, index_query_rows, indexer_kl_window_loss, project_c_rows, project_main_queries,
+    project_output, projection_backward, scores_over_pooled, select_blocks, select_blocks_filtered,
+    selected_attention_probs, selected_attention_reference, selected_attention_speculative, BatchIoEngine,
+    IndexKeyState, IoBatch, Msa2Config, Msa2Serving, Msa2Weights, SharedKvCache, SlotCache, SpeculativeStats, SsdTier,
 };
 use std::hint::black_box;
 use std::time::Instant;
@@ -367,6 +368,216 @@ fn mflashkv_sweep(cfg: &Msa2Config, n_layers: usize, n_tokens: usize, steps: usi
     }
 }
 
+/// The §4.2.2 lane: the sampling-threshold-filtered TopK against the exact packed-u32 scan — the candidate scan-reduction (the survivors the exact heap touches) and the wall time of both.
+fn topk_filter_lane(cfg: &Msa2Config, s_kv: usize, iters: usize) {
+    let mut rng = Philox::new(0x70F1, 3);
+    let (hidden, hq, dh) = (cfg.hidden_size, cfg.q_heads, cfg.head_dim);
+    let n_blocks = s_kv.div_ceil(cfg.block_size);
+    let w = Msa2Weights::from_config(cfg, &mut rng);
+    let rope = Rope::new(cfg.rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
+    let rope_i = Rope::new(cfg.index_rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
+    let xk: Vec<f32> = random_vec(&mut rng, s_kv * hidden, 1.0);
+    let xq: Vec<f32> = random_vec(&mut rng, hidden, 1.0);
+    let pos: Vec<u32> = [s_kv as u32 - 1].to_vec();
+    let k_pos: Vec<u32> = (0..s_kv as u32).collect();
+    let mut cache = SharedKvCache::new(dh, cfg.rotary_dim, cfg.block_size).unwrap();
+    let crows = project_c_rows(&w, cfg, &xk, s_kv).unwrap();
+    for (j, &p) in k_pos.iter().enumerate() {
+        cache.append_c_row(&crows[j * dh..(j + 1) * dh], p, &rope).unwrap();
+    }
+    let ik = index_key_rows(&w, cfg, &rope_i, &xk, s_kv, &k_pos).unwrap();
+    let docs = vec![0u64; s_kv];
+    let st = IndexKeyState::from_rows(&ik, &docs, cfg.index_dim, cfg.compress_window, &w.qhat).unwrap();
+    let iq = index_query_rows(&w, cfg, &rope_i, &xq, 1, &pos).unwrap();
+    let scores = scores_over_pooled(cfg, &st, &iq, 1, &pos).unwrap();
+    let sel = select_blocks(&scores, 1, n_blocks, cfg, &pos).unwrap();
+
+    println!(
+        "== topk: exact scan vs sampling threshold filter (§4.2.2), {n_blocks} candidates, k = {}",
+        cfg.topk_blocks.min(n_blocks)
+    );
+    let exact_ms = bench_ms(|| select_blocks(&scores, 1, n_blocks, cfg, &pos).unwrap(), iters);
+    let budget = 4 * cfg.topk_blocks;
+    let (filtered_ms, stats) = {
+        let ms = bench_ms(|| select_blocks_filtered(&scores, 1, n_blocks, cfg, &pos, budget).unwrap(), iters);
+        let (_, s) = select_blocks_filtered(&scores, 1, n_blocks, cfg, &pos, budget).unwrap();
+        (ms, s)
+    };
+    let (filtered_sel, _) = select_blocks_filtered(&scores, 1, n_blocks, cfg, &pos, budget).unwrap();
+    assert_eq!(filtered_sel[0].blocks, sel[0].blocks, "bit-identical selection");
+    println!(
+        "  exact {:>7.3} ms | filtered {:>7.3} ms | survivors {}/{} ({:.1}%), samples {}, passes {}",
+        exact_ms,
+        filtered_ms,
+        stats.survivors,
+        stats.scanned,
+        100.0 * stats.survivor_ratio(),
+        stats.samples,
+        stats.passes
+    );
+    let _ = hq;
+}
+
+/// The §3.2.2/§3.4.2/§4.2.3 lane: one Index-Branch KL training step — the teacher (group-averaged Main-Branch attention from [`selected_attention_probs`]), the fused window-level loss with the Softmax-Pool backward, and the projection backward (RoPE-conjugate → RMSNorm backward → weight outer products), plus an SGD update on the indexer weights and the loss trajectory over a few steps.
+fn kl_training_lane(cfg: &Msa2Config, s_kv: usize, steps: usize) {
+    let mut rng = Philox::new(0x70C1, 3);
+    let (hidden, hq, hi, di, dh) = (cfg.hidden_size, cfg.q_heads, cfg.index_heads, cfg.index_dim, cfg.head_dim);
+    let n_blocks = s_kv.div_ceil(cfg.block_size);
+    let mut w = Msa2Weights::from_config(cfg, &mut rng);
+    let rope = Rope::new(cfg.rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
+    let rope_i = Rope::new(cfg.index_rotary_dim, cfg.rope_style, cfg.rope_base, None, cfg.max_position).unwrap();
+    let xk: Vec<f32> = random_vec(&mut rng, s_kv * hidden, 1.0);
+    let xq: Vec<f32> = random_vec(&mut rng, hidden, 1.0);
+    let pos: Vec<u32> = [s_kv as u32 - 1].to_vec();
+    let k_pos: Vec<u32> = (0..s_kv as u32).collect();
+    let mut cache = SharedKvCache::new(dh, cfg.rotary_dim, cfg.block_size).unwrap();
+    let crows = project_c_rows(&w, cfg, &xk, s_kv).unwrap();
+    for (j, &p) in k_pos.iter().enumerate() {
+        cache.append_c_row(&crows[j * dh..(j + 1) * dh], p, &rope).unwrap();
+    }
+    let mut state = IndexKeyState::new(di, cfg.compress_window, &w.qhat).unwrap();
+    let ik = index_key_rows(&w, cfg, &rope_i, &xk, s_kv, &k_pos).unwrap();
+    for r in 0..s_kv {
+        state.append(&ik[r * di..(r + 1) * di], 0).unwrap();
+    }
+    println!(
+        "== index-branch KL training step (§3.2.2/§3.4.2/§4.2.3), {n_blocks} blocks, H_I = {hi} heads of d_I = {di}"
+    );
+    // The selected blocks' causal-range table — the selected_attention_probs
+    // walk the fused loss requires.
+    let span_table = |sel_blocks: &[i32]| -> Vec<(u32, std::ops::Range<usize>)> {
+        let mut blocks: Vec<u32> = sel_blocks.iter().filter(|b| **b >= 0).map(|b| *b as u32).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut table = Vec::with_capacity(blocks.len());
+        let mut cursor = 0usize;
+        for b in blocks {
+            let start = b as usize * cfg.block_size;
+            let end = ((b as usize + 1) * cfg.block_size).min(pos[0] as usize + 1);
+            if end > start {
+                table.push((b, cursor..cursor + (end - start)));
+                cursor += end - start;
+            }
+        }
+        table
+    };
+    let step_ms = bench_ms(
+        || {
+            let iq = index_query_rows(&w, cfg, &rope_i, &xq, 1, &pos).unwrap();
+            let scores = scores_over_pooled(cfg, &state, &iq, 1, &pos).unwrap();
+            let sel = select_blocks(&scores, 1, n_blocks, cfg, &pos).unwrap();
+            let mq = project_main_queries(&w, cfg, &rope, &xq, 1, &pos).unwrap();
+            let probs = selected_attention_probs(cfg, &mq, &cache, &[sel[0].blocks.clone()], &pos).unwrap();
+            let span = probs[0].len() / hq;
+            let teacher = group_average(&probs[0], hq, hi, span).unwrap();
+            let span_of_block = span_table(&sel[0].blocks);
+            let out =
+                indexer_kl_window_loss(cfg, &iq, &state, &sel[0].blocks, pos[0], &span_of_block, &teacher).unwrap();
+            projection_backward(
+                cfg,
+                &rope_i,
+                &w.w_iq,
+                &w.w_ik,
+                &out.d_query_rows,
+                &pos,
+                &xq,
+                &out.pool.dk,
+                &xk,
+                &k_pos,
+                &out.pool.dqhat,
+            )
+            .unwrap()
+        },
+        5,
+    );
+    println!("  fused loss + pool + projection backward: {step_ms:.3} ms/step");
+    // A few SGD steps: the loss trajectory the objective drives.
+    let lr = 0.05f32;
+    let mut losses = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        let iq = index_query_rows(&w, cfg, &rope_i, &xq, 1, &pos).unwrap();
+        let scores = scores_over_pooled(cfg, &state, &iq, 1, &pos).unwrap();
+        let sel = select_blocks(&scores, 1, n_blocks, cfg, &pos).unwrap();
+        let mq = project_main_queries(&w, cfg, &rope, &xq, 1, &pos).unwrap();
+        let probs = selected_attention_probs(cfg, &mq, &cache, &[sel[0].blocks.clone()], &pos).unwrap();
+        let span = probs[0].len() / hq;
+        let teacher = group_average(&probs[0], hq, hi, span).unwrap();
+        let span_of_block = span_table(&sel[0].blocks);
+        let out = indexer_kl_window_loss(cfg, &iq, &state, &sel[0].blocks, pos[0], &span_of_block, &teacher).unwrap();
+        losses.push(out.term.loss);
+        let grads = projection_backward(
+            cfg,
+            &rope_i,
+            &w.w_iq,
+            &w.w_ik,
+            &out.d_query_rows,
+            &pos,
+            &xq,
+            &out.pool.dk,
+            &xk,
+            &k_pos,
+            &out.pool.dqhat,
+        )
+        .unwrap();
+        for (p, g) in w.w_iq.iter_mut().zip(grads.dw_iq.iter()) {
+            *p -= lr * g;
+        }
+        for (p, g) in w.w_ik.iter_mut().zip(grads.dw_ik.iter()) {
+            *p -= lr * g;
+        }
+        for (p, g) in w.qhat.iter_mut().zip(grads.dqhat.iter()) {
+            *p -= lr * g;
+        }
+    }
+    let first = losses.first().copied().unwrap_or(0.0);
+    let last = losses.last().copied().unwrap_or(0.0);
+    println!("  sgd(lr {lr}) x {steps}: loss {first:.6} -> {last:.6} ({})", {
+        if last < first {
+            "descending"
+        } else {
+            "flat/rising"
+        }
+    });
+}
+
+/// The IoLink/IoBatch wave telemetry: the drain of a large miss batch under bounded queue depths (§3.3.2 + the repository's batch.hpp contract).
+fn iobatch_wave_lane(cfg: &Msa2Config, s_kv: usize, n_read: usize) {
+    let dh = cfg.kv_heads * cfg.head_dim;
+    let n_blocks = s_kv.div_ceil(cfg.block_size);
+    let n_read = n_read.min(n_blocks);
+    let mut rng = Philox::new(0x7010, 3);
+    println!("== iolink/iobatch waves: {n_read} misses, latency 4 ticks");
+    println!(
+        "  {:>6} {:>10} | {:>7} {:>7} {:>7} {:>10} {:>10}",
+        "depth", "wave cap", "waves", "maxfly", "waits", "submitted", "completed"
+    );
+    for depth in [2usize, 4, 8, 16, 256] {
+        let mut slots = SlotCache::new(n_read + 4);
+        let mut ssd = SsdTier::default();
+        let blocks: Vec<u32> = (0..n_read as u32).collect();
+        for &b in &blocks {
+            let r: Vec<f32> = random_vec(&mut rng, cfg.block_size * dh, 1.0);
+            ssd.write_block(0, b, &r, dh).unwrap();
+            slots.reserve((0, b)).unwrap();
+        }
+        let mut io = BatchIoEngine::new(4);
+        io.open_link(0, depth, 0, 0).unwrap();
+        let mut batch = IoBatch::new(0, &blocks);
+        io.submit_batch(&mut batch).unwrap();
+        io.finish_link(0, &mut slots, &mut ssd, dh).unwrap();
+        println!(
+            "  {:>6} {:>10} | {:>7} {:>7} {:>7} {:>10} {:>10}",
+            depth,
+            depth.saturating_sub(1).max(1),
+            io.waves,
+            io.max_inflight,
+            io.wait_ticks,
+            io.submitted,
+            io.completed
+        );
+    }
+}
+
 fn main() {
     let np = near_paper();
     let lite = lite();
@@ -386,6 +597,14 @@ fn main() {
     stage_bench(&lite, 4096, 7, "decode stages @ lite (s_q 1, s_kv 4096)");
     println!();
 
+    // The §4.2.2 sampling-threshold-filtered TopK vs the exact scan.
+    topk_filter_lane(&np, 4096, 5);
+    println!();
+
+    // The §3.2.2/§3.4.2/§4.2.3 Index-Branch KL training step.
+    kl_training_lane(&np, 2048, 5);
+    println!();
+
     // The §3.3.1 kernel lane: prefill shapes.
     kernel_lane(&np, 64, 4096, 3);
     kernel_lane(&np, 256, 4096, 3);
@@ -399,4 +618,7 @@ fn main() {
 
     // MFlashKV capacity x latency sweeps.
     mflashkv_sweep(&lite, 4, 2048, 32);
+
+    // The IoLink/IoBatch wave telemetry under bounded queue depths.
+    iobatch_wave_lane(&lite, 2048, 16);
 }

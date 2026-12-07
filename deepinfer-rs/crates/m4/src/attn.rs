@@ -366,6 +366,93 @@ pub fn selected_attention_reference(
     Ok(out)
 }
 
+/// The per-head normalized attention **probabilities** over the causal selected set — the exact two-pass form of [`selected_attention_reference`] with `p_{h,j} = exp(s_{h,j} − m_h) / Σ_u exp(s_{h,u} − m_h)`, position-ascending.
+///
+/// This is the Main-Branch teacher source of the Index-Branch KL objective (§3.2.2 Eq. 9: the group-averaged teacher `p_h`,j` distills into the student — see [`crate::kl`]): the §4.2.3 fused KL kernel likewise "reconstructs teacher probabilities from the saved normalization statistics". The same causal walk as the reference kernel (one `block_rows` fetch per distinct block, head-innermost dots, each head's own max/accumulate sequence), returning `[s_q]` flat slices of `[H_q · span_i]` (head-major, position-ascending — the span differs per query).
+///
+/// # Errors
+/// See [`selected_attention_reference`] (the shared validation set); [`deepinfer_core::Error::Numerical`] on an empty causal set.
+pub fn selected_attention_probs(
+    cfg: &Msa2Config,
+    q: &[f32],
+    source: &dyn KvBlockSource,
+    selection: &[Vec<i32>],
+    positions: &[u32],
+) -> Result<Vec<Vec<f32>>> {
+    let (dh, hq) = (cfg.head_dim, cfg.q_heads);
+    let s_q = positions.len();
+    ensure!(
+        selection.len() == s_q,
+        DimensionMismatch,
+        "selection has {} entries, expected s_q = {s_q}",
+        selection.len()
+    );
+    ensure!(
+        q.len() == s_q * hq * dh,
+        DimensionMismatch,
+        "q has {} elements, expected s_q*H_q*d_h = {}",
+        q.len(),
+        s_q * hq * dh
+    );
+    let scale = 1.0 / (dh as f32).sqrt();
+    let mut m = vec![f32::NEG_INFINITY; hq];
+    let mut acc_p = vec![0.0f32; hq];
+    let mut logits: Vec<f32> = Vec::new();
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(s_q);
+    for i in 0..s_q {
+        let p = positions[i] as usize;
+        let slices = causal_slices(&selection[i], p, cfg);
+        ensure!(
+            slices.total > 0,
+            Numerical,
+            "query {i}: the causal selected set S_i is empty (no sink/local block covers the query)"
+        );
+        let (span, q_row) = (slices.total, &q[i * hq * dh..(i + 1) * hq * dh]);
+        if logits.len() < hq * span {
+            logits.resize(hq * span, 0.0);
+        }
+        m.iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
+        acc_p.iter_mut().for_each(|v| *v = 0.0);
+        // Pass 1: the logits (position-ascending) and per-head maxes.
+        let mut idx = 0usize;
+        for &(b, n) in slices.table.iter() {
+            let rows = source.block_rows(b).expect("resident block");
+            for r in 0..n {
+                let row = &rows[r * dh..(r + 1) * dh];
+                for h in 0..hq {
+                    let s = deepinfer_core::math::dot(&q_row[h * dh..(h + 1) * dh], row) * scale;
+                    logits[h * span + idx] = s;
+                    if s > m[h] {
+                        m[h] = s;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        // Pass 2: p = exp(s − m) / acc in the same position-ascending
+        // order (the exact reference arithmetic; the reference output
+        // kernel divides by acc once at the end — the probabilities
+        // share that single division). The logits are cached from
+        // pass 1, so no row fetches here.
+        let mut probs = vec![0.0f32; hq * span];
+        for idx in 0..span {
+            for h in 0..hq {
+                let p_w = (logits[h * span + idx] - m[h]).exp();
+                acc_p[h] += p_w;
+                probs[h * span + idx] = p_w;
+            }
+        }
+        for h in 0..hq {
+            let d = acc_p[h];
+            for p in probs[h * span..(h + 1) * span].iter_mut() {
+                *p /= d;
+            }
+        }
+        out.push(probs);
+    }
+    Ok(out)
+}
+
 /// Telemetry of the speculative kernel: how often the "the first block holds the running max" assumption held.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpeculativeStats {

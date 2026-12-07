@@ -87,6 +87,16 @@ impl IndexKeyState {
         self.docs.len()
     }
 
+    /// The index head dimension `d_I`.
+    pub fn d_index(&self) -> usize {
+        self.d_index
+    }
+
+    /// The compression window size `W`.
+    pub fn compress_window(&self) -> usize {
+        self.compress_window
+    }
+
     /// The compression windows (ascending).
     pub fn windows(&self) -> &[Window] {
         &self.windows

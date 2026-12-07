@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "MiniMax-M4 serving lane: MSA2 shared-KV MQA attention with the compressed multi-head indexer, FP16 packed-u32 TopK, 2-layer indexer lookahead and the speculative online-softmax kernel, plus MFlashKV — 4 KiB page-aligned SSD tiering with an HBM slot cache, read planner and overlapped async prefetch (see docs/M4.md)"
+description = "MiniMax-M4 lane: MSA2 (shared-KV MQA attention, the compressed multi-head indexer, FP16 packed-u32 TopK with sampling-based threshold filtering, 2-layer indexer lookahead, the speculative online-softmax kernel, and the full Index-Branch KL training objective — shared-LSE KL, window-level compressed form, Softmax-Pool backward, the calibration-mean initializer) plus MFlashKV — 4 KiB page-aligned SSD tiering with the HBM slot cache, the read planner, and the IoLink/IoBatch two-stage wave-scheduled batch I/O (see docs/M4.md)"
 
 [lints]
 workspace = true

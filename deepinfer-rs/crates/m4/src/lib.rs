@@ -41,6 +41,10 @@
 //!   (§3.3.1; the paper measures ~10% kernel speedup — this port
 //!   measures the fallback rate in [`SpeculativeStats`]).
 //!
+//! ## The Index-Branch training lane ([`kl`])
+//!
+//! The MSA2 paper's training objective, ported exactly: the group-averaged Main-Branch teacher distills into the multi-head indexer through a KL whose per-head normalizers are REGULARIZED to a shared LSE (so the exp-free Max-Max block selection the serving lane uses stays aligned with training), evaluated at the token level (Eq. 9–12) or the window level over the compressed index keys (Eq. 18 — the local block excluded), with the Softmax-Pool backward into the member keys and the probe `q̂`, the calibration-mean initializer `q̂ = 𝔼[q^I]`, and the full projection backward (RoPE-conjugate → RMSNorm backward → weight outer products). The analytic gradient `∂L/∂s = (p̃ − p)/H_I` is verified against finite differences; the shared-LSE form is verified against the two-term `L_distill + L_head` form.
+//!
 //! ## MFlashKV (§3.3.2)
 //!
 //! Long-context KV lives on the SSD tier as **4 KiB pages** — one 16-token block of the 8-bit shared KV (`16 × 256 = 4096` B) per page — while HBM holds the active session's **slot cache** with pinned sink/local blocks, reserved reads, and LRU historical blocks. The planner dedupes selections across query positions, resolves hits, and reserves+submits the missing page reads; the submission kernel returns immediately, virtual time advances with model computation, and the completion kernel validates before the consuming attention (Figure 11). See [`mflashkv`].
@@ -83,6 +87,8 @@
 pub mod attn;
 pub mod config;
 pub mod indexer;
+pub mod iobatch;
+pub mod kl;
 pub mod lookahead;
 pub mod mflashkv;
 pub mod select;
@@ -90,16 +96,22 @@ pub mod serve;
 pub mod weights;
 
 pub use attn::{
-    project_c_rows, project_main_queries, project_output, selected_attention_reference, selected_attention_speculative,
-    KvBlockSource, SharedKvCache, SpeculativeStats,
+    project_c_rows, project_main_queries, project_output, selected_attention_probs, selected_attention_reference,
+    selected_attention_speculative, KvBlockSource, SharedKvCache, SpeculativeStats,
 };
 pub use config::Msa2Config;
 pub use indexer::{index_key_rows, index_query_rows, index_scores, scores_over_pooled, IndexKeyState, Window};
-pub use lookahead::LookaheadFeeder;
-pub use mflashkv::{
-    dequantize_block_page, quantize_block_page, IoEngine, MFlashKV, PagedLayerView, SlotCache, SsdTier,
+pub use iobatch::{BatchIoEngine, IoBatch, IoCode, IoLink, IoRequest, IoStatus, DEFAULT_QUEUE_DEPTH};
+pub use kl::{
+    group_average, indexer_kl_window_loss, projection_backward, qhat_calibration_mean, shared_lse_kl,
+    softmax_pool_backward, window_level_kl, IndexerKl, KlTerm, LossWindow, PoolBackward, ProjectionGradients,
 };
-pub use select::{pack_desc, score_to_u16, select_blocks, unpack_block, unpack_score_u16, BlockSelection};
+pub use lookahead::LookaheadFeeder;
+pub use mflashkv::{dequantize_block_page, quantize_block_page, MFlashKV, PagedLayerView, SlotCache, SsdTier};
+pub use select::{
+    pack_desc, score_to_u16, select_blocks, select_blocks_filtered, unpack_block, unpack_score_u16, BlockSelection,
+    FilterStats,
+};
 pub use serve::Msa2Serving;
 pub use weights::Msa2Weights;
 

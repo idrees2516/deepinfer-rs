@@ -31,6 +31,7 @@
 
 use crate::attn::KvBlockSource;
 use crate::config::Msa2Config;
+use crate::iobatch::{BatchIoEngine, IoBatch, DEFAULT_QUEUE_DEPTH};
 use deepinfer_core::format::{e4m3_to_f32, f32_to_e4m3_rne};
 use deepinfer_core::{ensure, Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -243,7 +244,7 @@ impl SlotCache {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] when the block is already resident; [`Error::CapacityExceeded`] when at capacity with every entry pinned.
-    fn reserve(&mut self, key: (u32, u32)) -> Result<()> {
+    pub fn reserve(&mut self, key: (u32, u32)) -> Result<()> {
         ensure!(
             !self.slots.contains_key(&key),
             InvalidArgument,
@@ -304,7 +305,7 @@ impl SlotCache {
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] when the slot is absent, not reserved, or already filled.
-    fn fill_reserved(&mut self, layer: u32, block: u32, rows: Vec<f32>) -> Result<()> {
+    pub(crate) fn fill_reserved(&mut self, layer: u32, block: u32, rows: Vec<f32>) -> Result<()> {
         let Some(e) = self.slots.get_mut(&(layer, block)) else {
             return Err(Error::InvalidArgument(format!("no reserved slot for ({layer}, {block})")));
         };
@@ -319,125 +320,44 @@ impl SlotCache {
     }
 }
 
-/// One in-flight page read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InflightRead {
-    layer: u32,
-    block: u32,
-    deadline: u64,
-}
-
-/// The async I/O engine: a submission kernel, virtual time, and a completion kernel (§3.3.2 — no resident polling; reads overlap computation, completions validate before attention).
-#[derive(Debug, Clone, Default)]
-pub struct IoEngine {
-    latency_ticks: u64,
-    now: u64,
-    inflight: Vec<InflightRead>,
-    /// Reads submitted.
-    pub submitted: u64,
-    /// Reads completed.
-    pub completed: u64,
-    /// Virtual ticks spent waiting for deadlines (the profile's stall counter).
-    pub wait_ticks: u64,
-}
-
-impl IoEngine {
-    /// An engine whose page reads complete `latency_ticks` virtual ticks after submission.
-    pub fn new(latency_ticks: u64) -> Self {
-        IoEngine { latency_ticks, ..Default::default() }
-    }
-
-    /// The current virtual time.
-    pub fn now(&self) -> u64 {
-        self.now
-    }
-
-    /// The submission kernel: issues the planned reads and returns.
-    pub fn submit(&mut self, keys: &[(u32, u32)]) -> u64 {
-        let deadline = self.now + self.latency_ticks;
-        for &(layer, block) in keys {
-            self.inflight.push(InflightRead { layer, block, deadline });
-            self.submitted += 1;
-        }
-        keys.len() as u64
-    }
-
-    /// Advances virtual time by one tick (the runtime calls this as computation proceeds).
-    pub fn tick(&mut self) {
-        self.now += 1;
-    }
-
-    /// Whether every inflight read for `keys` has met its deadline (a key with no inflight read needs nothing).
-    fn all_ready(&self, keys: &[(u32, u32)]) -> bool {
-        keys.iter().all(|&k| {
-            self.inflight.iter().find(|r| (r.layer, r.block) == k).map(|r| r.deadline <= self.now).unwrap_or(true)
-        })
-    }
-
-    /// The completion kernel: fills every reserved slot whose read deadline has passed. Returns the number completed.
-    ///
-    /// # Errors
-    /// Propagates [`SlotCache::fill_reserved`] / [`SsdTier::read_block`].
-    pub fn poll(&mut self, slots: &mut SlotCache, ssd: &mut SsdTier, head_dim: usize) -> Result<u64> {
-        let mut done = 0u64;
-        let mut i = 0;
-        while i < self.inflight.len() {
-            let r = self.inflight[i];
-            if r.deadline <= self.now {
-                let rows = ssd.read_block(r.layer, r.block, head_dim)?;
-                slots.fill_reserved(r.layer, r.block, rows)?;
-                self.inflight.remove(i);
-                self.completed += 1;
-                done += 1;
-            } else {
-                i += 1;
-            }
-        }
-        Ok(done)
-    }
-
-    /// Blocks virtual time until every read for `keys` has completed, then polls once more (attention starts only after all selected blocks are ready — late reads cause waiting, §3.3.2).
-    ///
-    /// # Errors
-    /// Propagates [`IoEngine::poll`].
-    pub fn wait_ready(
-        &mut self,
-        keys: &[(u32, u32)],
-        slots: &mut SlotCache,
-        ssd: &mut SsdTier,
-        head_dim: usize,
-    ) -> Result<()> {
-        while !self.all_ready(keys) {
-            self.tick();
-            self.wait_ticks += 1;
-        }
-        self.poll(slots, ssd, head_dim)?;
-        Ok(())
-    }
-}
-
-/// The MFlashKV manager: the SSD tier, the HBM slot cache, the read planner and the I/O engine, over the paged shared-KV blocks of all layers.
+/// The MFlashKV manager: the SSD tier, the HBM slot cache, the read planner and the two-stage batch I/O engine ([`BatchIoEngine`] — the IoLink/IoBatch lane with wave scheduling under the queue depth), over the paged shared-KV blocks of all layers.
 #[derive(Debug, Clone)]
 pub struct MFlashKV {
     ssd: SsdTier,
     slots: SlotCache,
-    io: IoEngine,
+    io: BatchIoEngine,
+    queue_depth: usize,
     head_dim: usize,
     block_size: usize,
 }
 
 impl MFlashKV {
-    /// Builds the manager for an MSA2 geometry.
+    /// Builds the manager for an MSA2 geometry with the default queue depth (the repository's minimum build depth, `DEPTH = 256`).
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] on a non-positive `slot_capacity`; propagates [`Msa2Config::validate`].
     pub fn new(cfg: &Msa2Config, slot_capacity: usize, io_latency_ticks: u64) -> Result<Self> {
+        Self::with_queue_depth(cfg, slot_capacity, io_latency_ticks, DEFAULT_QUEUE_DEPTH)
+    }
+
+    /// Builds the manager with an explicit per-link queue depth (the wave capacity is `depth − 1`, one slot reserved for the doorbell).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on a non-positive `slot_capacity`/`queue_depth`; propagates [`Msa2Config::validate`].
+    pub fn with_queue_depth(
+        cfg: &Msa2Config,
+        slot_capacity: usize,
+        io_latency_ticks: u64,
+        queue_depth: usize,
+    ) -> Result<Self> {
         ensure!(slot_capacity >= 1, InvalidArgument, "slot_capacity must be >= 1 (HBM holds at least the sink)");
+        ensure!(queue_depth >= 1, InvalidArgument, "queue_depth must be >= 1");
         cfg.validate()?;
         Ok(MFlashKV {
             ssd: SsdTier::default(),
             slots: SlotCache::new(slot_capacity),
-            io: IoEngine::new(io_latency_ticks),
+            io: BatchIoEngine::new(io_latency_ticks),
+            queue_depth,
             head_dim: cfg.kv_heads * cfg.head_dim,
             block_size: cfg.block_size,
         })
@@ -453,8 +373,8 @@ impl MFlashKV {
         &self.ssd
     }
 
-    /// The I/O engine (telemetry access).
-    pub fn io(&self) -> &IoEngine {
+    /// The two-stage batch I/O engine (telemetry access).
+    pub fn io(&self) -> &BatchIoEngine {
         &self.io
     }
 
@@ -490,7 +410,7 @@ impl MFlashKV {
     /// `pin_persistent` lists blocks to pin for the session (the sink and local blocks — they must be resident).
     ///
     /// # Errors
-    /// [`Error::InvalidArgument`] when a missing block has no SSD page or a persistent pin is not resident; [`Error::CapacityExceeded`] when the slots needed cannot be reserved; propagates [`IoEngine::submit`]-adjacent errors.
+    /// [`Error::InvalidArgument`] when a missing block has no SSD page or a persistent pin is not resident; [`Error::CapacityExceeded`] when the slots needed cannot be reserved; propagates [`BatchIoEngine::submit_batch`]-adjacent errors.
     pub fn plan_and_submit(
         &mut self,
         layer: u32,
@@ -518,7 +438,17 @@ impl MFlashKV {
             misses += 1;
         }
         if !reserve.is_empty() {
-            self.io.submit(&reserve);
+            // The two-stage batch enqueue (§3.3.2's timeline, the
+            // repository's IoLink/IoBatch design): open the layer's
+            // link on first use, then submit the miss batch — the
+            // submission kernel issues wave 1 (up to `depth − 1`
+            // reads) and returns immediately.
+            if !self.io.link_open(layer) {
+                self.io.open_link(layer, self.queue_depth, 0, 0)?;
+            }
+            let blocks: Vec<u32> = reserve.iter().map(|&(_, b)| b).collect();
+            let mut batch = IoBatch::new(layer, &blocks);
+            self.io.submit_batch(&mut batch)?;
         }
         // Persistent pins (sink/local): must be resident by now (hit
         // or freshly reserved).
@@ -533,10 +463,10 @@ impl MFlashKV {
         Ok((set.into_iter().collect(), misses))
     }
 
-    /// The completion step before attention: waits for the planned blocks of `layer` (virtual time until the deadlines) and fills the reserved slots. Returns the deduped keys.
+    /// The completion step before attention: finishes the layer's link — waits each wave to its deadline, completes it (a page read fills its reserved slot), and issues the next wave from the FIFO until the queue drains (late reads cause waiting, §3.3.2). Returns the deduped keys.
     ///
     /// # Errors
-    /// Propagates [`IoEngine::wait_ready`].
+    /// Propagates [`BatchIoEngine::finish_link`].
     pub fn ensure_ready(&mut self, layer: u32, blocks: &[u32]) -> Result<Vec<(u32, u32)>> {
         let keys: Vec<(u32, u32)> = {
             let mut set = BTreeSet::new();
@@ -545,7 +475,9 @@ impl MFlashKV {
             }
             set.into_iter().collect()
         };
-        self.io.wait_ready(&keys, &mut self.slots, &mut self.ssd, self.head_dim)?;
+        if self.io.link_busy(layer) {
+            self.io.finish_link(layer, &mut self.slots, &mut self.ssd, self.head_dim)?;
+        }
         Ok(keys)
     }
 
