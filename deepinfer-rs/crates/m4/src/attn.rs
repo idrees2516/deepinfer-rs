@@ -643,6 +643,7 @@ mod tests {
             topk_blocks: 3,
             compress_window: 2,
             lookahead: 2,
+            hbm_layers: 2,
             rope_base: 10000.0,
             rope_style: deepinfer_core::rope::RopeStyle::HalfSplit,
             sink_blocks: 1,

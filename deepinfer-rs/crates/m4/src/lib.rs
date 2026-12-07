@@ -45,17 +45,25 @@
 //!
 //! The MSA2 paper's training objective, ported exactly: the group-averaged Main-Branch teacher distills into the multi-head indexer through a KL whose per-head normalizers are REGULARIZED to a shared LSE (so the exp-free Max-Max block selection the serving lane uses stays aligned with training), evaluated at the token level (Eq. 9–12) or the window level over the compressed index keys (Eq. 18 — the local block excluded), with the Softmax-Pool backward into the member keys and the probe `q̂`, the calibration-mean initializer `q̂ = 𝔼[q^I]`, and the full projection backward (RoPE-conjugate → RMSNorm backward → weight outer products). The analytic gradient `∂L/∂s = (p̃ − p)/H_I` is verified against finite differences; the shared-LSE form is verified against the two-term `L_distill + L_head` form.
 //!
-//! ## MFlashKV (§3.3.2)
+//! ## MFlashKV (§3.3.2 + the companion paper)
 //!
 //! Long-context KV lives on the SSD tier as **4 KiB pages** — one 16-token block of the 8-bit shared KV (`16 × 256 = 4096` B) per page — while HBM holds the active session's **slot cache** with pinned sink/local blocks, reserved reads, and LRU historical blocks. The planner dedupes selections across query positions, resolves hits, and reserves+submits the missing page reads; the submission kernel returns immediately, virtual time advances with model computation, and the completion kernel validates before the consuming attention (Figure 11). See [`mflashkv`].
 //!
-//! ## Storage accounting (§3.1/§3.3.2)
+//! The companion-paper mechanisms on top of that skeleton:
 //!
-//! `288 B/token/layer` at 8-bit precision (256 shared + 32 compressed index), one 4 KiB page per block, 65,536 block candidates at the 1M-token context — [`config::Msa2Config`] exposes the accounting and [`config::Msa2Config::m4_default`] pins the paper's operating point.
+//! * **HBM-resident layers** — the first `hbm_layers` layers (M4: 2) keep their KV in a resident store outside the LRU pool and never SSD-page (MFlashKV §5.2: layers with no lookahead source "index from their own inputs and keep their KV in HBM").
+//! * **The async write-back lane** ([`iobatch`]'s write links) — decode commits completed blocks by staging the page and submitting on the layer's low-priority write link: bounded outstanding (the write link's wave capacity), FUA completion (the page becomes visible in the tier only at the completion), write-pinned slots until then ("blocks awaiting writeback leave the LRU chain until released"), and a step-boundary drain whose waits never charge the read fetch window (§7.2).
+//! * **History generations** — a pause bumps the pool's generation and every slot invalidates in O(1), aging out at the cold end; probes reclaim stale entries on sight (§6.2).
+//! * **Best-effort tail warm-up** — the per-layer ledger records the last prompt token that selected each block (the atomicMax), and the prefill→decode handoff installs the tail-selected warm set (capped at the per-layer quota) at the hot end of the LRU (§6.3).
+//! * **The request lifecycle** (§4.1) — append prefill (a later turn continues the retained history; the planner loads the missing historical pages), pause (backing writes complete → the HBM state is reclaimed; the KV and the serialized compressed index live on the SSD tier), and resume on any node (the index pages reload bit-exactly, the history pages through the read lane).
+//!
+//! ## Storage accounting (§3.1/§3.3.2; MFlashKV §5.3)
+//!
+//! The deployed per-token per-layer footprint is `256 + 18 = 274` B: the shared 8-bit KV vector plus the **FP4 block-scaled pooled index** (72 B per pooled key — 64 packed E2M1 nibbles + 8 E4M3 scale bytes — one pooled key per `W = 4` tokens; 288 B per 16-token block, the 14.2× reduction). One 4 KiB page per block, 65,536 block candidates at the 1M-token context — [`config::Msa2Config`] exposes the accounting and [`config::Msa2Config::m4_default`] pins the paper's operating point. The 8-bit index form (`256 + 32 = 288` B/token/layer) stays exposed as the pre-FP4 reference point.
 //!
 //! ## The serving seam ([`serve`])
 //!
-//! [`serve::Msa2Serving`] ties the pieces into the per-token decode loop with the Figure-11 timeline: commit the token's shared-KV row (page at block completion, hot tail in HBM), consume the selection planned `m` layers ago (or the own-input selection for the first `m` layers), attend through the paged [`attn::KvBlockSource`] view with the speculative kernel, observe `x'_l`, and plan layer `l+m`'s selection + prefetch right then.
+//! [`serve::Msa2Serving`] ties the pieces into the per-token decode loop with the Figure-11 timeline: commit the token's shared-KV row through the async write-back lane (the hot tail stays in HBM), consume the selection planned `m` layers ago (or the own-input selection for the first `m` layers), attend through the paged [`attn::KvBlockSource`] view with the speculative kernel, observe `x'_l`, and plan layer `l+m`'s selection + prefetch right then. The seam runs the deployed FP4 index numerics end to end ([`indexer::IndexKeyState::new_fp4`]), serves multi-turn agents (`prefill_append` — bit-identical to a cold prefill of the concatenated tokens), and pauses/resumes sessions on the SSD tier.
 //!
 //! ## Determinism contract
 //!
@@ -79,13 +87,20 @@
 //!   (`x'_l = x_{l+1}`), so lookahead scheduling, page accounting
 //!   and prefetch overlap are exercised on the attention path alone.
 //! * The E4M3 page form is the deployed 8-bit KV; refetched blocks
-//!   carry its (deterministic) round trip.
+//!   carry its (deterministic) round trip. The FP4 block-scaled
+//!   pooled index is the deployed index form (M4 report §2.4.2);
+//!   the f32 pooled lane remains the bit-exact reference.
+//! * The pause snapshots the HBM-resident layers' KV to pages (the
+//!   resume form) — the modeling choice reconciling §5.2's
+//!   non-paged layers with §4.1's reclaim-on-pause ("resume on any
+//!   node" needs the resident history backed somewhere).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod attn;
 pub mod config;
+pub mod fp4index;
 pub mod indexer;
 pub mod iobatch;
 pub mod kl;
@@ -100,14 +115,21 @@ pub use attn::{
     selected_attention_speculative, KvBlockSource, SharedKvCache, SpeculativeStats,
 };
 pub use config::Msa2Config;
-pub use indexer::{index_key_rows, index_query_rows, index_scores, scores_over_pooled, IndexKeyState, Window};
-pub use iobatch::{BatchIoEngine, IoBatch, IoCode, IoLink, IoRequest, IoStatus, DEFAULT_QUEUE_DEPTH};
+pub use fp4index::{dequantize_pooled_key_fp4, fp4_group, fp4_key_bytes, quantize_pooled_key_fp4};
+pub use indexer::{
+    index_key_rows, index_query_rows, index_scores, scores_over_pooled, IndexKeyState, IndexPageSet, Window,
+};
+pub use iobatch::{
+    BatchIoEngine, IoBatch, IoCode, IoLink, IoRequest, IoStatus, IoWriteBatch, WriteStaging, DEFAULT_QUEUE_DEPTH,
+};
 pub use kl::{
     group_average, indexer_kl_window_loss, projection_backward, qhat_calibration_mean, shared_lse_kl,
     softmax_pool_backward, window_level_kl, IndexerKl, KlTerm, LossWindow, PoolBackward, ProjectionGradients,
 };
 pub use lookahead::LookaheadFeeder;
-pub use mflashkv::{dequantize_block_page, quantize_block_page, MFlashKV, PagedLayerView, SlotCache, SsdTier};
+pub use mflashkv::{
+    dequantize_block_page, quantize_block_page, MFlashKV, PagedLayerView, SlotCache, SsdTier, WarmupPolicy,
+};
 pub use select::{
     pack_desc, score_to_u16, select_blocks, select_blocks_filtered, unpack_block, unpack_score_u16, BlockSelection,
     FilterStats,

@@ -16,10 +16,17 @@
 //!   pooled per window; 4 compressed keys per 16-token block).
 //! * **indexer lookahead** — the block selection of layer `n` is
 //!   computed at layer `n - m` with `m = 2`.
+//! * **HBM-resident layers** — the first `hbm_layers` layers (M4: 2)
+//!   keep their KV in HBM, outside the LRU slot pool and never
+//!   SSD-paged: "Layers 0 and 1 have no source two layers earlier; they
+//!   index from their own inputs and keep their KV in HBM"
+//!   (MFlashKV §5.2; the pool is "all HBM left on a decode GPU after
+//!   weights, runtime buffers, the compressed index, and layers 0–1's
+//!   KV", §6.1).
 //!
-//! ## Storage accounting (§3.1 / §3.3.2)
+//! ## Storage accounting (§3.1 / §3.3.2; MFlashKV §5.3)
 //!
-//! At 8-bit precision the per-token per-layer KV footprint is the 256-dim shared vector plus the 4×-compressed 128-dim index key: `256 + 128/4 = 288` bytes. A 16-token block of the shared KV is `16 × 256 = 4096` bytes — exactly one 4 KiB SSD page, eliminating read amplification. The compressed index stays resident in HBM. At the 1M-token context, 16-token blocks yield 65,536 candidates whose block IDs fit in 16 bits — the packed-u32 TopK constraint ([`Msa2Config::max_blocks`]).
+//! At 8-bit precision the per-token per-layer KV footprint is the 256-dim shared vector plus the 4×-compressed 128-dim index key: `256 + 128/4 = 288` bytes. A 16-token block of the shared KV is `16 × 256 = 4096` bytes — exactly one 4 KiB SSD page, eliminating read amplification. The **deployed** index form is FP4 block-scaled (`M4` report §2.4.2: "Both indexer queries and keys undergo block-scaled FP4 quantization"): each pooled 128-dim key packs into `128/2 = 64` E2M1 bytes plus `128/16 = 8` E4M3 scale bytes — **72 B per pooled key**, `72/4 = 18` B per token per layer, and `4 × 72 = 288` B per 16-token block — "the index footprint [comes] down to 18 B per token and layer... 288 B [per block], a 14.2× overall reduction" (MFlashKV §5.3). The compressed index stays resident in HBM. At the 1M-token context, 16-token blocks yield 65,536 candidates whose block IDs fit in 16 bits — the packed-u32 TopK constraint ([`Msa2Config::max_blocks`]).
 
 use deepinfer_core::rope::RopeStyle;
 use deepinfer_core::{ensure, Result};
@@ -51,6 +58,8 @@ pub struct Msa2Config {
     pub compress_window: usize,
     /// Indexer lookahead distance `m` (M4: 2).
     pub lookahead: usize,
+    /// Layers whose KV stays HBM-resident — never in the LRU slot pool, never SSD-paged (M4: 2, the first `m` layers; MFlashKV §5.2: layers with no source two layers earlier "index from their own inputs and keep their KV in HBM").
+    pub hbm_layers: usize,
     /// RoPE base `theta`.
     pub rope_base: f64,
     /// Rotary pairing layout (modeling choice: rotate-half / "neox", the Llama/DeepSeek convention; the paper does not pin the pairing).
@@ -82,6 +91,7 @@ impl Msa2Config {
             topk_blocks: 128,
             compress_window: 4,
             lookahead: 2,
+            hbm_layers: 2,
             rope_base: 10000.0,
             rope_style: RopeStyle::HalfSplit,
             sink_blocks: 1,
@@ -148,6 +158,19 @@ impl Msa2Config {
         );
         ensure!(self.lookahead >= 1, InvalidArgument, "lookahead must be >= 1 (M4: 2)");
         ensure!(
+            self.hbm_layers >= self.lookahead,
+            InvalidArgument,
+            "hbm_layers ({}) must be >= lookahead ({}) — the first m layers index from their own inputs and keep their KV in HBM (MFlashKV §5.2)",
+            self.hbm_layers,
+            self.lookahead
+        );
+        ensure!(
+            self.index_dim % 2 == 0,
+            InvalidArgument,
+            "index_dim ({}) must be even — FP4 nibble packing pairs two dims per byte (the deployed index form, M4 report §2.4.2)",
+            self.index_dim
+        );
+        ensure!(
             self.sink_blocks <= self.topk_blocks,
             InvalidArgument,
             "sink_blocks ({}) exceeds the block budget topk_blocks ({})",
@@ -205,6 +228,47 @@ impl Msa2Config {
     pub fn blocks_for(&self, tokens: usize) -> usize {
         tokens.div_ceil(self.block_size)
     }
+
+    /// The FP4 block-scaled scale group for the pooled index keys: the largest of {16, 8, 4, 2} dividing `d_I` (the deployed M4 group is 16 — `72 B = 128/2 + 128/16` per pooled key; smaller test geometries keep a power-of-two group).
+    ///
+    /// # Errors
+    /// [`deepinfer_core::Error::InvalidArgument`] when no power-of-two group divides `d_I` (impossible after [`Msa2Config::validate`]).
+    pub fn index_fp4_group(&self) -> Result<usize> {
+        crate::fp4index::fp4_group(self.index_dim)
+    }
+
+    /// FP4 bytes per pooled index key: `d_I/2` packed E2M1 nibbles + `d_I/group` E4M3 scale bytes (M4: `64 + 8 = 72`, MFlashKV §5.3).
+    ///
+    /// # Errors
+    /// Propagates [`Msa2Config::index_fp4_group`].
+    pub fn index_fp4_bytes_per_pooled_key(&self) -> Result<usize> {
+        let group = self.index_fp4_group()?;
+        Ok(self.index_dim / 2 + self.index_dim / group)
+    }
+
+    /// Deployed index bytes per token per layer: one pooled key per `W` tokens (M4: `72/4 = 18`, MFlashKV §5.3).
+    ///
+    /// # Errors
+    /// Propagates [`Msa2Config::index_fp4_group`].
+    pub fn index_bytes_per_token_per_layer(&self) -> Result<usize> {
+        Ok(self.index_fp4_bytes_per_pooled_key()?.div_ceil(self.compress_window))
+    }
+
+    /// Bytes of one block's compressed-index page: `B_k/W` pooled keys per block (M4: `4 × 72 = 288` — the block-granular index page on the SSD tier).
+    ///
+    /// # Errors
+    /// Propagates [`Msa2Config::index_fp4_group`].
+    pub fn index_page_bytes(&self) -> Result<usize> {
+        Ok(self.compressed_per_block() * self.index_fp4_bytes_per_pooled_key()?)
+    }
+
+    /// Deployed per-token per-layer KV+index bytes: the shared 8-bit KV vector plus the FP4 compressed index (M4: `256 + 18 = 274`).
+    ///
+    /// # Errors
+    /// Propagates [`Msa2Config::index_fp4_group`].
+    pub fn kv_bytes_per_token_per_layer_deployed(&self) -> Result<usize> {
+        Ok(self.kv_heads * self.head_dim + self.index_bytes_per_token_per_layer()?)
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +290,7 @@ mod tests {
         assert_eq!(cfg.topk_blocks, 128);
         assert_eq!(cfg.compress_window, 4);
         assert_eq!(cfg.lookahead, 2);
+        assert_eq!(cfg.hbm_layers, 2);
         assert_eq!(cfg.sink_blocks, 1);
         assert_eq!(cfg.local_blocks, 1);
     }
@@ -247,6 +312,19 @@ mod tests {
         assert_eq!(cfg.max_blocks(), 65_536);
         assert_eq!(cfg.blocks_for(1_048_576), 65_536);
         assert_eq!(cfg.blocks_for(65_537), 4097);
+        // MFlashKV §5.3: the deployed FP4 index form — 72 B per pooled
+        // key (64 packed E2M1 + 8 E4M3 scales), 18 B/token/layer, 288 B
+        // per 16-token block, 274 B/token/layer with the shared KV.
+        assert_eq!(cfg.index_fp4_group().unwrap(), 16);
+        assert_eq!(cfg.index_fp4_bytes_per_pooled_key().unwrap(), 72);
+        assert_eq!(cfg.index_bytes_per_token_per_layer().unwrap(), 18);
+        assert_eq!(cfg.index_page_bytes().unwrap(), 288);
+        assert_eq!(cfg.kv_bytes_per_token_per_layer_deployed().unwrap(), 274);
+        // Smaller geometry: the group degrades to the largest divisor.
+        let small = Msa2Config { index_dim: 8, index_rotary_dim: 4, ..cfg.clone() };
+        small.validate().unwrap();
+        assert_eq!(small.index_fp4_group().unwrap(), 8);
+        assert_eq!(small.index_fp4_bytes_per_pooled_key().unwrap(), 4 + 1);
     }
 
     #[test]
@@ -267,5 +345,11 @@ mod tests {
         assert!(Msa2Config { sink_blocks: 200, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
         // Q/KV not integral.
         assert!(Msa2Config { q_heads: 96, kv_heads: 5, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
+        // Resident layers fewer than the lookahead distance (the first
+        // m layers index from their own inputs AND keep their KV in
+        // HBM — MFlashKV §5.2).
+        assert!(Msa2Config { hbm_layers: 1, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
+        // Odd index dim cannot pack FP4 nibbles.
+        assert!(Msa2Config { index_dim: 7, ..Msa2Config::m4_default(8, 8).unwrap() }.validate().is_err());
     }
 }

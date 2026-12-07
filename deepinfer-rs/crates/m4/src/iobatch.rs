@@ -25,6 +25,9 @@ use crate::mflashkv::{SlotCache, SsdTier};
 use deepinfer_core::{ensure, Error, Result};
 use std::collections::HashMap;
 
+/// The write payloads staged for in-flight FUA writes — `(layer, block) -> quantized page` (the SSD-side staging slots at the head of the submission chain, MFlashKV §7.2).
+pub type WriteStaging = HashMap<(u32, u32), Vec<u8>>;
+
 /// The per-request completion code — the repository's `mflashkv::IoCode` (`include/mflashkv/batch.hpp`), verbatim.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IoCode {
@@ -91,6 +94,31 @@ impl IoBatch {
     }
 }
 
+/// The write-batch descriptor — the same shape as [`IoBatch`] on the write lane (MFlashKV §7.2: "Writes reuse the protocol... through the same submit chain as a read, with the payload uploaded to the staging slot at the head of the chain").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IoWriteBatch {
+    /// The write link (the layer) the work runs on.
+    pub link_layer: u32,
+    /// The request list (capacity).
+    pub requests: Vec<IoRequest>,
+    /// The device-side count — work beyond it stays `NotCompleted`.
+    pub count: usize,
+    /// One status per request, filled by the engine.
+    pub results: Vec<IoStatus>,
+}
+
+impl IoWriteBatch {
+    /// A write batch for `link_layer` writing `blocks` (count = the full list; the payloads live in the staging map keyed `(layer, block)`).
+    pub fn new(link_layer: u32, blocks: &[u32]) -> Self {
+        IoWriteBatch {
+            link_layer,
+            requests: blocks.iter().map(|&b| IoRequest { block_id: b }).collect(),
+            count: blocks.len(),
+            results: vec![IoStatus { code: IoCode::NotCompleted, nvme_sct: 0, nvme_sc: 0 }; blocks.len()],
+        }
+    }
+}
+
 /// One IoLink: an NVMe I/O queue pair owned by one layer, with its queue depth and fault state (the repository's `IoLink` + `IoLinkDevice::state.fault`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoLink {
@@ -114,7 +142,7 @@ struct Inflight {
     deadline: u64,
 }
 
-/// The two-stage batch I/O engine: the submission kernel, virtual time, and the completion kernel over per-layer IoLinks.
+/// The two-stage batch I/O engine: the submission kernel, virtual time, and the completion kernel over per-layer IoLinks — plus the **write lane** (MFlashKV §7.2): separate low-priority write links with bounded outstanding writes and FUA completion semantics, never competing with the read fetch window.
 #[derive(Debug, Clone, Default)]
 pub struct BatchIoEngine {
     latency_ticks: u64,
@@ -125,11 +153,17 @@ pub struct BatchIoEngine {
     inflight: Vec<Inflight>,
     /// The last completion status per (layer, block) — the status source for batch replay.
     last_status: HashMap<(u32, u32), IoStatus>,
+    /// The write lane: per-layer write links (low priority, separate from the read links).
+    write_links: HashMap<u32, IoLink>,
+    /// Per-write-link FIFO of blocks awaiting a wave slot.
+    write_pending: HashMap<u32, Vec<u32>>,
+    /// In-flight writes (bounded outstanding: at most `wave_cap(depth)` per write link).
+    write_inflight: Vec<Inflight>,
     /// Reads submitted into waves.
     pub submitted: u64,
     /// Reads resolved (success or error).
     pub completed: u64,
-    /// Virtual ticks spent waiting for wave deadlines (the stall counter).
+    /// Virtual ticks spent waiting for READ wave deadlines (the fetch-window stall counter).
     pub wait_ticks: u64,
     /// Waves issued (wave 1 at submit + one per completion round).
     pub waves: u64,
@@ -141,6 +175,18 @@ pub struct BatchIoEngine {
     pub transport_errors: u64,
     /// Batches rejected for a count exceeding capacity.
     pub rejected: u64,
+    /// Writes submitted into waves (the write-back lane).
+    pub writes_submitted: u64,
+    /// Writes completed (FUA completions — the page becomes visible in the tier).
+    pub writes_completed: u64,
+    /// Virtual ticks spent waiting for WRITE wave deadlines (the pause/backing-write gate, never the fetch window).
+    pub write_wait_ticks: u64,
+    /// Write waves issued.
+    pub write_waves: u64,
+    /// The high-water mark of concurrently outstanding writes (bounded by the write link's wave capacity).
+    pub max_write_outstanding: u64,
+    /// Write batches rejected for a count exceeding capacity.
+    pub write_rejected: u64,
 }
 
 /// The default queue depth — the repository's minimum build depth (`DEPTH=256`, the Ascend backend's verified depth).
@@ -190,6 +236,190 @@ impl BatchIoEngine {
     /// Whether the layer's link is open.
     pub fn link_open(&self, layer: u32) -> bool {
         self.links.contains_key(&layer)
+    }
+
+    /// Opens the layer's WRITE link (low priority, separate from the read link — MFlashKV §7.2: "Writes use low-priority queues separate from critical-path reads, with bounded outstanding writes"). Idempotent.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] on a zero `depth`.
+    pub fn open_write_link(&mut self, layer: u32, depth: usize) -> Result<()> {
+        ensure!(depth >= 1, InvalidArgument, "write queue depth must be >= 1 (got {depth})");
+        self.write_links.insert(layer, IoLink { layer, depth, first_block: 0, block_count: 0, faulted: false });
+        self.write_pending.entry(layer).or_default();
+        Ok(())
+    }
+
+    /// Whether the layer's write link is open.
+    pub fn write_link_open(&self, layer: u32) -> bool {
+        self.write_links.contains_key(&layer)
+    }
+
+    /// The submission kernel on ONE write batch: issues wave 1 (up to `depth − 1` writes — the bounded outstanding window), marks them `Pending`, and returns; the rest queues on the write link FIFO (never competing with the read fetch window — its own links, waves and counters).
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the link is not open or the count exceeds the capacity (the write batch is rejected); the payloads must be staged under `(layer, block)` in the manager's [`WriteStaging`] before submission.
+    pub fn submit_write_batch(&mut self, batch: &mut IoWriteBatch) -> Result<()> {
+        let layer = batch.link_layer;
+        ensure!(
+            self.write_links.contains_key(&layer),
+            InvalidArgument,
+            "write link {layer} is not open (open_write_link first)"
+        );
+        batch.results.clear();
+        batch.results.resize(batch.requests.len(), IoStatus { code: IoCode::NotCompleted, nvme_sct: 0, nvme_sc: 0 });
+        if batch.count > batch.requests.len() {
+            self.write_rejected += 1;
+            return Err(Error::InvalidArgument(format!(
+                "count {} exceeds the write batch capacity {} — the write link's batch is rejected",
+                batch.count,
+                batch.requests.len()
+            )));
+        }
+        if batch.count == 0 {
+            return Ok(());
+        }
+        if self.write_links[&layer].faulted {
+            for st in batch.results.iter_mut().take(batch.count) {
+                *st = IoStatus { code: IoCode::TransportError, nvme_sct: 0, nvme_sc: 0 };
+            }
+            self.transport_errors += batch.count as u64;
+            return Ok(());
+        }
+        let queue = self.write_pending.entry(layer).or_default();
+        for req in batch.requests.iter().take(batch.count) {
+            queue.push(req.block_id);
+        }
+        let depth = self.write_links[&layer].depth;
+        self.issue_write_wave(layer, Self::wave_cap(depth));
+        Ok(())
+    }
+
+    /// Issues up to `cap` writes from the write link's FIFO into a new wave at the current time.
+    fn issue_write_wave(&mut self, layer: u32, cap: usize) {
+        let queue = {
+            let Some(q) = self.write_pending.get_mut(&layer) else { return };
+            let n = q.len().min(cap);
+            q.drain(..n).collect::<Vec<u32>>()
+        };
+        if queue.is_empty() {
+            return;
+        }
+        let deadline = self.now + self.latency_ticks;
+        for block in queue {
+            self.write_inflight.push(Inflight { layer, block, deadline });
+            self.writes_submitted += 1;
+        }
+        self.write_waves += 1;
+        let n = self.write_inflight.len() as u64;
+        if n > self.max_write_outstanding {
+            self.max_write_outstanding = n;
+        }
+    }
+
+    /// The completion kernel for one write link: waits each wave to its deadline and completes it — the staged page becomes visible in the SSD tier (FUA: "Each write is issued with FUA and completes only after a valid NVMe completion", §7.2) and the slot's write-back pin releases. Returns the completed write count.
+    ///
+    /// The write counters are separate from the read counters: write waits never charge the fetch window.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] when the link is not open, a staged payload is missing, or the link faulted mid-drain (returned AFTER the drain, statuses recorded).
+    pub fn finish_write_link(
+        &mut self,
+        layer: u32,
+        slots: &mut SlotCache,
+        ssd: &mut SsdTier,
+        staging: &WriteStaging,
+    ) -> Result<u64> {
+        ensure!(
+            self.write_links.contains_key(&layer),
+            InvalidArgument,
+            "write link {layer} is not open (open_write_link first)"
+        );
+        let mut done = 0u64;
+        let mut first_err: Option<Error> = None;
+        while let Some(earliest) = self.write_inflight.iter().filter(|r| r.layer == layer).map(|r| r.deadline).min() {
+            while self.now < earliest {
+                self.tick();
+                self.write_wait_ticks += 1;
+            }
+            let mut i = 0;
+            while i < self.write_inflight.len() {
+                let r = self.write_inflight[i];
+                if r.layer == layer && r.deadline <= self.now {
+                    let status = match staging.get(&(r.layer, r.block)) {
+                        Some(page) => {
+                            // FUA: the page becomes visible in the tier
+                            // only at the valid completion.
+                            ssd.write_page_bytes(r.layer, r.block, page.clone());
+                            slots.clear_write_pending(r.layer, r.block);
+                            IoStatus::SUCCESS
+                        }
+                        None => {
+                            if first_err.is_none() {
+                                first_err = Some(Error::InvalidArgument(format!(
+                                    "write of block ({}, {}) has no staged payload",
+                                    r.layer, r.block
+                                )));
+                            }
+                            IoStatus { code: IoCode::TransportError, nvme_sct: 0, nvme_sc: 0 }
+                        }
+                    };
+                    if status.code != IoCode::Success {
+                        self.transport_errors += 1;
+                    }
+                    self.write_inflight.remove(i);
+                    self.writes_completed += 1;
+                    done += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if self.write_links[&layer].faulted {
+                let mut i = 0;
+                while i < self.write_inflight.len() {
+                    let r = self.write_inflight[i];
+                    if r.layer == layer {
+                        self.transport_errors += 1;
+                        self.write_inflight.remove(i);
+                        self.writes_completed += 1;
+                        done += 1;
+                        if first_err.is_none() {
+                            first_err = Some(Error::InvalidArgument(format!(
+                                "write link {layer} faulted with block ({}, {}) in flight",
+                                r.layer, r.block
+                            )));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.write_pending.remove(&layer);
+                break;
+            }
+            let depth = self.write_links[&layer].depth;
+            self.issue_write_wave(layer, Self::wave_cap(depth));
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(done),
+        }
+    }
+
+    /// Whether any write of `layer` is still in flight or queued.
+    pub fn write_link_busy(&self, layer: u32) -> bool {
+        self.write_inflight.iter().any(|r| r.layer == layer)
+            || self.write_pending.get(&layer).is_some_and(|q| !q.is_empty())
+    }
+
+    /// Whether any write of ANY link is still in flight or queued (the pause gate's pending test).
+    pub fn any_write_busy(&self) -> bool {
+        !self.write_inflight.is_empty() || self.write_pending.values().any(|q| !q.is_empty())
+    }
+
+    /// The write links with work in flight or queued, ascending (the write-back drain order).
+    pub fn write_links_busy(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.write_links.keys().copied().filter(|&l| self.write_link_busy(l)).collect();
+        v.sort_unstable();
+        v
     }
 
     /// The submission kernel on ONE batch: issues wave 1 (up to `depth − 1` requests), marks them `Pending`, and returns — virtual time keeps advancing while the SSD processes the wave. The rest of the batch queues on the link FIFO.
@@ -549,5 +779,70 @@ mod tests {
         io.submit_and_finish(&mut again, &mut slots, &mut ssd, dh).unwrap();
         assert_eq!(again[0].results[0].code, IoCode::Success);
         assert!(slots.rows(0, 5).is_some());
+    }
+
+    #[test]
+    fn write_lane_fua_visibility_and_bounded_outstanding() {
+        // §7.2: the staged page becomes visible in the tier only at
+        // the FUA completion; the write link's wave capacity bounds
+        // the outstanding writes; the write counters never touch the
+        // read counters.
+        let c = cfg();
+        let dh = c.kv_heads * c.head_dim;
+        const L: u32 = 2; // an offloaded layer
+        let mut engine = BatchIoEngine::new(3);
+        engine.open_link(L, 256, 0, 0).unwrap();
+        engine.open_write_link(L, 3).unwrap(); // wave capacity 2
+        let mut slots = SlotCache::new(16);
+        let mut ssd = SsdTier::default();
+        let mut staging: WriteStaging = WriteStaging::new();
+        let rows: Vec<Vec<f32>> = (0..5).map(|b| vec![b as f32 * 0.1 + 0.05; c.block_size * dh]).collect();
+        for (b, r) in rows.iter().enumerate() {
+            staging.insert((L, b as u32), quantize_page(r, dh));
+            slots.insert_write_pending(L, b as u32, r.clone()).unwrap();
+        }
+        let mut batch = IoWriteBatch::new(L, &[0, 1, 2, 3, 4]);
+        engine.submit_write_batch(&mut batch).unwrap();
+        // Wave 1 only: 2 outstanding.
+        assert_eq!(engine.max_write_outstanding, 2, "the write link's wave capacity bounds the outstanding writes");
+        // FUA: no page is visible before the completion.
+        for b in 0..5u32 {
+            assert!(!ssd.contains(L, b), "page ({L}, {b}) must not be visible before its FUA completion");
+        }
+        assert!(engine.write_link_busy(L));
+        assert!(engine.any_write_busy());
+        // A count over capacity is rejected.
+        let mut bad = IoWriteBatch::new(L, &[9, 8, 7, 6, 5, 4, 3]);
+        bad.count = 8; // exceeds the 7-request capacity
+        assert!(engine.submit_write_batch(&mut bad).is_err());
+        assert_eq!(engine.write_rejected, 1);
+        // The drain completes all five writes; the pages become
+        // visible and the write pins release.
+        let done = engine.finish_write_link(L, &mut slots, &mut ssd, &staging).unwrap();
+        assert_eq!(done, 5);
+        assert_eq!(engine.writes_completed, 5);
+        for b in 0..5u32 {
+            assert!(ssd.contains(L, b), "page ({L}, {b}) becomes visible at its completion");
+            assert!(slots.rows(L, b).is_some());
+        }
+        assert!(!engine.write_link_busy(L));
+        assert!(!engine.any_write_busy());
+        // The write waits charged their own counter, not the fetch
+        // window.
+        assert!(engine.write_wait_ticks > 0);
+        assert_eq!(engine.wait_ticks, 0);
+        // A write without a staged payload fails the drain.
+        staging.clear();
+        staging.insert((L, 0u32), vec![0u8; 16]);
+        slots.insert_write_pending(L, 0, vec![0.25; c.block_size * dh]).unwrap();
+        let mut batch2 = IoWriteBatch::new(L, &[6]);
+        staging.insert((L, 6u32), quantize_page(&vec![0.5; c.block_size * dh], dh));
+        engine.submit_write_batch(&mut batch2).unwrap();
+        staging.remove(&(L, 6)).unwrap();
+        assert!(engine.finish_write_link(L, &mut slots, &mut ssd, &staging).is_err());
+    }
+
+    fn quantize_page(rows: &[f32], _dh: usize) -> Vec<u8> {
+        rows.iter().map(|&v| deepinfer_core::format::f32_to_e4m3_rne(v, true)).collect()
     }
 }
