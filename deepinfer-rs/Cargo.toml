@@ -30,6 +30,7 @@ deepinfer-mla = { path = "crates/mla" }
 deepinfer-dsa = { path = "crates/dsa" }
 deepinfer-swa = { path = "crates/swa" }
 deepinfer-moe = { path = "crates/moe" }
+deepinfer-qwen4 = { path = "crates/qwen4" }
 deepinfer-mtp = { path = "crates/mtp" }
 deepinfer-sampler = { path = "crates/sampler" }
 deepinfer-grammar = { path = "crates/grammar" }

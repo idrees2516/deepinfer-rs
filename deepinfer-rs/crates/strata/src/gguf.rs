@@ -57,6 +57,11 @@ mod value_type {
 
 /// Hard sanity caps (a bounded reader refuses absurd counts before it allocates; the preflight reader's rule).
 pub const MAX_KV_PAIRS: u64 = 65_536;
+
+/// The cap on one metadata **array** (llama.cpp embeds whole tokenizers as
+/// 250k-entry `tokenizer.ggml.tokens` / `scores` arrays — still bounded,
+/// just larger than the pair cap).
+pub const MAX_ARRAY_ITEMS: u64 = 1 << 20;
 /// Cap on the tensor directory.
 pub const MAX_TENSORS: u64 = 131_072;
 /// Cap on one metadata string.
@@ -534,7 +539,7 @@ fn read_value(r: &mut BoundedReader<'_>, depth: u32) -> Result<MetaValue> {
         value_type::ARRAY => {
             let elem_ty = r.u32()?;
             let n = r.u64()?;
-            ensure!(n <= MAX_KV_PAIRS, InvalidArgument, "a GGUF array of {n} elements (cap {MAX_KV_PAIRS})");
+            ensure!(n <= MAX_ARRAY_ITEMS, InvalidArgument, "a GGUF array of {n} elements (cap {MAX_ARRAY_ITEMS})");
             let mut items = Vec::new();
             for _ in 0..n {
                 items.push(read_typed(r, elem_ty, depth + 1)?);

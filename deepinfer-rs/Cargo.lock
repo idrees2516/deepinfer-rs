@@ -441,6 +441,14 @@ name = "deepinfer-prof"
 version = "0.1.0"
 
 [[package]]
+name = "deepinfer-qwen4"
+version = "0.1.0"
+dependencies = [
+ "deepinfer-core",
+ "deepinfer-strata",
+]
+
+[[package]]
 name = "deepinfer-runtime"
 version = "0.1.0"
 dependencies = [

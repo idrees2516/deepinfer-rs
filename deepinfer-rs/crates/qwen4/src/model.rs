@@ -1,0 +1,388 @@
+//! The Qwen4 model: the layer loop (PLE → hc mix → mixer → hc combine →
+//! hc mix → MoE → hc combine, per layer), the final hc head mixer that
+//! replaces the output norm, and the per-sequence state (GDN states, QSA
+//! caches, the PLE history, the token log).
+//!
+//! One forward processes a chunk of `T` tokens; `T == 1` is the decode
+//! path (every projection a quantized GEMV through the tier), larger
+//! chunks are prefill (dequant + parallel GEMM). The residual state is
+//! `hc` streams of `n_embd`; the embedding seeds every stream with the
+//! same row.
+
+use deepinfer_core::{ensure, Error, Result};
+
+use crate::config::{LayerKind, Qwen4Config};
+use crate::gdn::{forward_chunk as gdn_forward, GdnScratch, GdnState, GdnWeights};
+use crate::hc::{HcScratch, HcWeights};
+use crate::moe::{forward_chunk as moe_forward, MoeScratch, MoeWeights};
+use crate::ple::{forward_chunk as ple_forward, PleScratch, PleState, PleWeights};
+use crate::qsa::{forward_chunk as qsa_forward, QsaCache, QsaScratch, QsaWeights};
+use crate::rope::ImRope;
+use crate::tier::{Region, WeightTier};
+use crate::tensors::TensorMap;/// One layer's resolved weights.
+#[derive(Debug, Clone)]
+pub struct LayerWeights {
+    /// The pre-attention hc mixer.
+    pub hc_attn: HcWeights,
+    /// The pre-FFN hc mixer.
+    pub hc_ffn: HcWeights,
+    /// The GDN weights (recurrent layers).
+    pub gdn: Option<GdnWeights>,
+    /// The QSA weights (full-attention layers).
+    pub qsa: Option<QsaWeights>,
+    /// The MoE weights (every layer).
+    pub moe: MoeWeights,
+}
+
+/// The per-sequence state.
+pub struct SeqState {
+    /// The token log (all positions, current chunk included once a
+    /// forward has run over it).
+    pub tokens: Vec<u32>,
+    /// GDN states, indexed by the model's gdn slot table.
+    pub gdn: Vec<GdnState>,
+    /// QSA caches, indexed by the model's qsa slot table.
+    pub qsa: Vec<QsaCache>,
+    /// The PLE conv history.
+    pub ple: Option<PleState>,
+}
+
+impl SeqState {
+    /// The number of tokens processed (the next absolute position).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Whether no tokens have been processed yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+}
+
+/// Reusable forward scratch (one per engine).
+#[derive(Default)]
+pub struct ModelScratch {
+    hc: HcScratch,
+    gdn: GdnScratch,
+    qsa: QsaScratch,
+    moe: MoeScratch,
+    ple: PleScratch,
+    res: Vec<f32>,
+    mixed: Vec<f32>,
+    inject: Vec<f32>,
+    block: Vec<f32>,
+    head: Vec<f32>,
+}
+
+/// The model: config, tier, resolved weights, the rope and the layer/slot
+/// tables.
+pub struct Qwen4Model {
+    /// The configuration.
+    pub cfg: Qwen4Config,
+    /// The out-of-core weight tier.
+    pub tier: WeightTier,
+    /// Per-layer weights.
+    pub layers: Vec<LayerWeights>,
+    /// `layers[il]`'s GDN state slot (or none).
+    pub gdn_slot: Vec<Option<usize>>,
+    /// `layers[il]`'s QSA cache slot (or none).
+    pub qsa_slot: Vec<Option<usize>>,
+    /// The PLE module weights (its layer points into `layers`).
+    pub ple: Option<PleWeights>,
+    /// The lm head (pinned at load).
+    pub lm_head: Region,
+    /// The final hc mixer (`output_hc_norm` / `hc_head_down` / `hc_head_up`).
+    pub head_mix: HcWeights,
+    /// The token embedding region.
+    pub embed: Region,
+    /// The rope.
+    pub rope: ImRope,
+}
+
+/// Reads a small tensor as f32 through the tier (norms, biases, tables).
+fn dequant_f32(tier: &WeightTier, span: &crate::tensors::TensorSpan) -> Result<Vec<f32>> {
+    let r = Region::from_span(span)?;
+    let mut out = vec![0.0f32; r.out_len * r.in_len];
+    tier.dequant_region(&r, &mut out)?;
+    Ok(out)
+}
+
+impl Qwen4Model {
+    /// Loads the model: opens the shards, parses the config, resolves every
+    /// tensor, dequantizes the small ones and pins the lm head.
+    ///
+    /// # Errors
+    /// Every loader error names the missing tensor or the bad shape;
+    /// [`Error::Io`] on shard open failures.
+    pub fn load(map: &TensorMap, mut cfg: Qwen4Config, tier: WeightTier, pin_head: bool) -> Result<Qwen4Model> {
+        ensure!(!map.shards.is_empty(), InvalidArgument, "no shards to load");
+        let d = cfg.n_embd;
+        let name = |p: &str, il: usize| format!("blk.{il}.{p}");
+        let span = |p: &str| map.span(p);
+        let opt = |p: &str| map.opt_span(p);
+
+        // The model-level pieces. The vocabulary width comes from the head
+        // when the metadata omits it (Qwen4 GGUFs do).
+        let embed = Region::from_span(span("token_embd.weight")?)?;
+        let head_span = map.opt_span("output.weight").ok_or_else(|| Error::invalid("no tensor \"output.weight\" in the model directory"))?;
+        if cfg.vocab == 0 {
+            cfg.vocab = head_span.out_len() as usize;
+        }
+        let lm_head = Region::from_span(head_span)?;
+        let head_mix = HcWeights {
+            gamma: dequant_f32(&tier, span("output_hc_norm.weight")?)?,
+            down_inject: None,
+            down: Some(Region::from_span(span("output_hc_down.weight")?)?),
+            inject: None,
+            up: Region::from_span(span("output_hc_up.weight")?)?,
+            hc: cfg.hc,
+            n_embd: d,
+            hc_lr: cfg.hc_lr,
+        };
+        head_mix.validate()?;
+
+        // The PLE module, when the model has one.
+        let mut ple = None;
+        if let Some(p) = &cfg.ple {
+            let il = p.layer;
+            let n = |x: &str| name(x, il);
+            let norm = |x: &str| -> Result<Vec<f32>> {
+                dequant_f32(&tier, span(&n(x))?).map_err(|e| Error::invalid(format!("ple {x}: {e}")))
+            };
+            let table_scale = match opt("per_layer_token_embd.scale").map(Region::from_span) {
+                Some(Ok(r)) => {
+                    let b = tier.read_small(&r, 4)?;
+                    Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                }
+                Some(Err(e)) => return Err(e),
+                None => None,
+            };
+            let conv1d_span = span(&n("ple_conv1d.weight"))?;
+            ple = Some(PleWeights {
+                key: Region::from_span(span(&n("ple_key.weight"))?)?,
+                value: Region::from_span(span(&n("ple_value.weight"))?)?,
+                norm_key: norm("ple_norm_key.weight")?,
+                norm_query: norm("ple_norm_query.weight")?,
+                norm_conv: norm("ple_norm_conv.weight")?,
+                conv1d: dequant_f32(&tier, conv1d_span)?,
+                table: Region::from_span(span("per_layer_token_embd.weight")?)?,
+                table_scale,
+            });
+        }
+
+        // The layers.
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let mut gdn_slot = Vec::with_capacity(cfg.n_layer);
+        let mut qsa_slot = Vec::with_capacity(cfg.n_layer);
+        let mut gdn_n = 0usize;
+        let mut qsa_n = 0usize;
+        for il in 0..cfg.n_layer {
+            let layer_kind = cfg.layers[il];
+            let gamma = |x: &str| dequant_f32(&tier, span(&name(x, il))?)
+                .map_err(|e| Error::invalid(format!("layer {il} {x}: {e}")));
+            let hc = |which: &str| -> Result<HcWeights> {
+                let w = HcWeights {
+                    gamma: gamma(&format!("hc_{which}_norm.weight"))?,
+                    down_inject: opt(&name(&format!("hc_{which}_down_inject.weight"), il)).map(Region::from_span).transpose()?,
+                    down: opt(&name(&format!("hc_{which}_down.weight"), il)).map(Region::from_span).transpose()?,
+                    inject: opt(&name(&format!("hc_{which}_inject.weight"), il)).map(Region::from_span).transpose()?,
+                    up: Region::from_span(span(&name(&format!("hc_{which}_up.weight"), il))?)?,
+                    hc: cfg.hc,
+                    n_embd: d,
+                    hc_lr: cfg.hc_lr,
+                };
+                w.validate()?;
+                Ok(w)
+            };
+            let mut gdn = None;
+            let mut qsa = None;
+            match layer_kind {
+                LayerKind::Recurrent => {
+                    let w = GdnWeights {
+                        qkv_gate: opt(&name("attn_qkv_gate.weight", il)).map(Region::from_span).transpose()?,
+                        qkv: opt(&name("attn_qkv.weight", il)).map(Region::from_span).transpose()?,
+                        gate: opt(&name("attn_gate.weight", il)).map(Region::from_span).transpose()?,
+                        beta_alpha: opt(&name("ssm_beta_alpha.weight", il)).map(Region::from_span).transpose()?,
+                        beta: opt(&name("ssm_beta.weight", il)).map(Region::from_span).transpose()?,
+                        alpha: opt(&name("ssm_alpha.weight", il)).map(Region::from_span).transpose()?,
+                        dt: dequant_f32(&tier, span(&name("ssm_dt.bias", il))?)?,
+                        a: dequant_f32(&tier, span(&name("ssm_a", il))?)?,
+                        conv1d: dequant_f32(&tier, span(&name("ssm_conv1d.weight", il))?)?,
+                        norm: dequant_f32(&tier, span(&name("ssm_norm.weight", il))?)?,
+                        out: Region::from_span(span(&name("ssm_out.weight", il))?)?,
+                    };
+                    w.validate(&cfg)?;
+                    gdn = Some(w);
+                }
+                LayerKind::Full => {
+                    let w = QsaWeights {
+                        wq: Region::from_span(span(&name("attn_q.weight", il))?)?,
+                        wk: Region::from_span(span(&name("attn_k.weight", il))?)?,
+                        wv: Region::from_span(span(&name("attn_v.weight", il))?)?,
+                        wo: Region::from_span(span(&name("attn_output.weight", il))?)?,
+                        q_norm: dequant_f32(&tier, span(&name("attn_q_norm.weight", il))?)?,
+                        k_norm: dequant_f32(&tier, span(&name("attn_k_norm.weight", il))?)?,
+                        idx_q: Region::from_span(span(&name("indexer.q_proj.weight", il))?)?,
+                        idx_k: Region::from_span(span(&name("indexer.k_proj.weight", il))?)?,
+                        idx_q_norm: dequant_f32(&tier, span(&name("indexer.q_norm.weight", il))?)?,
+                        idx_k_norm: dequant_f32(&tier, span(&name("indexer.k_norm.weight", il))?)?,
+                    };
+                    qsa = Some(w);
+                }
+            }
+            let moe = MoeWeights {
+                router: Region::from_span(span(&name("ffn_gate_inp.weight", il))?)?,
+                gate_exps: opt(&name("ffn_gate_exps.weight", il)).map(Region::from_span).transpose()?,
+                up_exps: opt(&name("ffn_up_exps.weight", il)).map(Region::from_span).transpose()?,
+                gate_up_exps: opt(&name("ffn_gate_up_exps.weight", il)).map(Region::from_span).transpose()?,
+                down_exps: Region::from_span(span(&name("ffn_down_exps.weight", il))?)?,
+                shexp_router: Region::from_span(span(&name("ffn_gate_inp_shexp.weight", il))?)?,
+                sh_gate: Region::from_span(span(&name("ffn_gate_shexp.weight", il))?)?,
+                sh_up: Region::from_span(span(&name("ffn_up_shexp.weight", il))?)?,
+                sh_down: Region::from_span(span(&name("ffn_down_shexp.weight", il))?)?,
+            };
+            moe.validate(&cfg)?;
+            gdn_slot.push(gdn.as_ref().map(|_| {
+                let s = gdn_n;
+                gdn_n += 1;
+                s
+            }));
+            qsa_slot.push(qsa.as_ref().map(|_| {
+                let s = qsa_n;
+                qsa_n += 1;
+                s
+            }));
+            layers.push(LayerWeights {
+                hc_attn: hc("attn")?,
+                hc_ffn: hc("ffn")?,
+                gdn,
+                qsa,
+                moe,
+            });
+        }
+
+        let rope = ImRope::new(cfg.rope_theta, cfg.rope_sections, cfg.n_rot)?;
+        if pin_head {
+            tier.pin(&lm_head)?;
+        }
+        Ok(Qwen4Model { cfg, tier, layers, gdn_slot, qsa_slot, ple, lm_head, head_mix, embed, rope })
+    }
+
+    /// Allocates a fresh sequence state for `cap` context positions.
+    #[must_use]
+    pub fn new_state(&self, cap: usize) -> SeqState {
+        let n_gdn = self.gdn_slot.iter().filter(|s| s.is_some()).count();
+        let n_qsa = self.qsa_slot.iter().filter(|s| s.is_some()).count();
+        SeqState {
+            tokens: Vec::with_capacity(cap),
+            gdn: (0..n_gdn).map(|_| GdnState::new(&self.cfg)).collect(),
+            qsa: (0..n_qsa).map(|_| QsaCache::new(&self.cfg, cap)).collect(),
+            ple: self.ple.is_some().then(|| PleState::new(&self.cfg)),
+        }
+    }
+
+    /// Runs one chunk (`new_tokens` appended to the sequence) and returns
+    /// the **last** token's logits (`[vocab]`).
+    ///
+    /// # Errors
+    /// [`Error::DimensionMismatch`] / [`Error::CapacityExceeded`] when the
+    /// context overflows; tier errors.
+    pub fn forward(
+        &self,
+        st: &mut SeqState,
+        new_tokens: &[u32],
+        sc: &mut ModelScratch,
+    ) -> Result<Vec<f32>> {
+        ensure!(!new_tokens.is_empty(), InvalidArgument, "a forward needs at least one token");
+        let t_count = new_tokens.len();
+        let pos_start = st.tokens.len();
+        let pos_end = pos_start + t_count;
+        let cap = st.qsa.first().map(|c| c.k.len() / (self.cfg.n_kv_head * self.cfg.head_dim)).unwrap_or(pos_end);
+        ensure!(
+            pos_end <= cap,
+            CapacityExceeded,
+            "positions [{pos_start}, {pos_end}) exceed the context window {cap}"
+        );
+        st.tokens.extend_from_slice(new_tokens);
+
+        let d = self.cfg.n_embd;
+        let hcd = self.cfg.hc * d;
+        // 1. The embedding seeds every stream with the same row.
+        sc.res.clear();
+        sc.res.resize(t_count * hcd, 0.0);
+        let mut rows: Vec<u64> = Vec::with_capacity(t_count);
+        for t in new_tokens {
+            rows.push(u64::from(*t));
+        }
+        let mut emb = vec![0.0f32; t_count * d];
+        self.tier.gather_rows(&self.embed, &rows, &mut emb)?;
+        for t in 0..t_count {
+            for c in 0..self.cfg.hc {
+                sc.res[t * hcd + c * d..t * hcd + (c + 1) * d].copy_from_slice(&emb[t * d..(t + 1) * d]);
+            }
+        }
+
+        // 2. The layers.
+        for il in 0..self.cfg.n_layer {
+            let lw = &self.layers[il];
+            // The PLE module runs before this layer's attention mix.
+            if let (Some(pw), Some(pcfg), Some(ps)) = (&self.ple, self.cfg.ple.as_ref(), st.ple.as_mut()) {
+                if pcfg.layer == il {
+                    ple_forward(&self.tier, pw, &self.cfg, pcfg, ps, &mut sc.ple, &mut sc.res, &st.tokens, pos_start)?;
+                }
+            }
+            // Attn mix → mixer → combine.
+            sc.mixed.clear();
+            sc.mixed.resize(t_count * d, 0.0);
+            sc.inject.clear();
+            sc.inject.resize(t_count * self.cfg.hc, 0.0);
+            lw.hc_attn.mix_chunk(&self.tier, &sc.res, self.cfg.rms_eps, &mut sc.mixed, &mut sc.inject, &mut sc.hc)?;
+            sc.block.clear();
+            sc.block.resize(t_count * d, 0.0);
+            match (&lw.gdn, &lw.qsa) {
+                (Some(g), None) => {
+                    let slot = self.gdn_slot[il].expect("gdn slot");
+                    let gs = &mut st.gdn[slot];
+                    gdn_forward(&self.tier, g, &self.cfg, gs, &mut sc.gdn, &sc.mixed, &mut sc.block)?;
+                }
+                (None, Some(q)) => {
+                    let slot = self.qsa_slot[il].expect("qsa slot");
+                    let qc = &mut st.qsa[slot];
+                    qsa_forward(&self.tier, q, &self.cfg, qc, &self.rope, &mut sc.qsa, &sc.mixed, pos_start, &mut sc.block)?;
+                }
+                _ => return Err(Error::invalid(format!("layer {il} has no mixer"))),
+            }
+            for t in 0..t_count {
+                HcWeights::combine(
+                    &mut sc.res[t * hcd..(t + 1) * hcd],
+                    &sc.block[t * d..(t + 1) * d],
+                    &sc.inject[t * self.cfg.hc..(t + 1) * self.cfg.hc],
+                );
+            }
+            // FFN mix → MoE → combine.
+            lw.hc_ffn.mix_chunk(&self.tier, &sc.res, self.cfg.rms_eps, &mut sc.mixed, &mut sc.inject, &mut sc.hc)?;
+            sc.block.fill(0.0);
+            moe_forward(&self.tier, &lw.moe, &self.cfg, &mut sc.moe, &sc.mixed, &mut sc.block)?;
+            for t in 0..t_count {
+                HcWeights::combine(
+                    &mut sc.res[t * hcd..(t + 1) * hcd],
+                    &sc.block[t * d..(t + 1) * d],
+                    &sc.inject[t * self.cfg.hc..(t + 1) * self.cfg.hc],
+                );
+            }
+        }
+
+        // 3. The final hc mixer over the last token, then the lm head.
+        let last = &sc.res[(t_count - 1) * hcd..t_count * hcd];
+        sc.head.clear();
+        sc.head.resize(d, 0.0);
+        let mut inj = vec![0.0f32; self.cfg.hc];
+        self.head_mix
+            .mix_chunk(&self.tier, last, self.cfg.rms_eps, &mut sc.head, &mut inj, &mut sc.hc)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab];
+        self.tier.gemv_par(&self.lm_head, &sc.head, &mut logits)?;
+        Ok(logits)
+    }
+}

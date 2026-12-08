@@ -1,0 +1,15 @@
+[package]
+name = "deepinfer-qwen4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native qwen4exp execution (Qwen4-35B-A3B / Qwen3.8-Flash-Next): GatedDeltaNet + QSA sparse attention + hyper-connections + PLE n-gram embeddings + 256-expert MoE on an MFlashKV-style out-of-core weight tier"
+
+[dependencies]
+deepinfer-core = { workspace = true }
+deepinfer-strata = { workspace = true }
+
+[lints]
+workspace = true
