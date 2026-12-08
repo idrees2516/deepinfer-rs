@@ -65,6 +65,7 @@ pub mod model;
 pub mod moe;
 pub mod ple;
 pub mod qsa;
+pub mod requant;
 pub mod rope;
 pub mod tensors;
 pub mod testutil;

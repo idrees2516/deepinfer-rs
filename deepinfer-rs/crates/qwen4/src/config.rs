@@ -169,24 +169,14 @@ fn kv_f32(g: &GgufFile, key: &str) -> Result<f32> {
 
 /// Reads an i64 array (the PLE hash constants are 45-bit — must stay exact).
 fn kv_i64_array(g: &GgufFile, key: &str, min: usize) -> Result<Vec<u64>> {
-    let arr = g
-        .get(key)
-        .ok_or_else(|| Error::invalid(format!("qwen4 config: {key} is missing")))?;
+    let arr = g.get(key).ok_or_else(|| Error::invalid(format!("qwen4 config: {key} is missing")))?;
     let MetaValue::Arr(items) = arr else {
         return Err(Error::invalid(format!("qwen4 config: {key} is not an array")));
     };
-    ensure!(
-        items.len() >= min,
-        InvalidArgument,
-        "{key} has {} entries, but at least {min} are required",
-        items.len()
-    );
+    ensure!(items.len() >= min, InvalidArgument, "{key} has {} entries, but at least {min} are required", items.len());
     items
         .iter()
-        .map(|v| {
-            v.as_u64()
-                .ok_or_else(|| Error::invalid(format!("qwen4 config: {key} holds a non-integer entry")))
-        })
+        .map(|v| v.as_u64().ok_or_else(|| Error::invalid(format!("qwen4 config: {key} holds a non-integer entry"))))
         .collect()
 }
 
@@ -212,7 +202,12 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     // `nextn_predict_layers` MTP blocks ride at the tail of the directory
     // (`blk.<n_layer>…`); the trunk runs without them.
     let nextn = kv_opt_usize(g, &a("nextn_predict_layers")).unwrap_or(0);
-    ensure!(nextn < block_count, InvalidArgument, "{} = {nextn} leaves no trunk in {block_count} blocks", a("nextn_predict_layers"));
+    ensure!(
+        nextn < block_count,
+        InvalidArgument,
+        "{} = {nextn} leaves no trunk in {block_count} blocks",
+        a("nextn_predict_layers")
+    );
     let n_layer = block_count - nextn;
     let file_type = kv_opt_usize(g, "general.file_type").unwrap_or(0) as u32;
 
@@ -228,17 +223,30 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     let n_kv_head = kv_usize(g, &a("attention.head_count_kv"))?;
     let head_dim = kv_usize(g, &a("attention.key_length"))?;
     let value_len = kv_usize(g, &a("attention.value_length"))?;
-    ensure!(head_dim == value_len, InvalidArgument, "qwen4 expects attention.key_length == value_length, got {head_dim} and {value_len}");
+    ensure!(
+        head_dim == value_len,
+        InvalidArgument,
+        "qwen4 expects attention.key_length == value_length, got {head_dim} and {value_len}"
+    );
     let rms_eps = kv_f32(g, &a("attention.layer_norm_rms_epsilon"))?;
-    let rope_theta = g.get(&a("rope.freq_base")).and_then(|v| match v {
-        MetaValue::F32(f) => Some(*f),
-        MetaValue::F64(f) => Some(*f as f32),
-        _ => None,
-    }).unwrap_or(1_000_000.0);
+    let rope_theta = g
+        .get(&a("rope.freq_base"))
+        .and_then(|v| match v {
+            MetaValue::F32(f) => Some(*f),
+            MetaValue::F64(f) => Some(*f as f32),
+            _ => None,
+        })
+        .unwrap_or(1_000_000.0);
 
     let mut rope_sections = [0u32; 4];
     if let Some(MetaValue::Arr(items)) = g.get(&a("rope.dimension_sections")) {
-        ensure!(items.len() == 4, InvalidArgument, "{} must hold 4 entries, got {}", a("rope.dimension_sections"), items.len());
+        ensure!(
+            items.len() == 4,
+            InvalidArgument,
+            "{} must hold 4 entries, got {}",
+            a("rope.dimension_sections"),
+            items.len()
+        );
         for (o, v) in rope_sections.iter_mut().zip(items.iter()) {
             *o = u32::try_from(v.as_u64().unwrap_or(0)).unwrap_or(0);
         }
@@ -247,11 +255,17 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     // derives n_rot from the file's sections * 2 (pairs) — 4 sections with
     // sections[3] the (unused here) extra/vision one.
     let pairs: u32 = rope_sections.iter().sum();
-    let n_rot = kv_opt_usize(g, &a("rope.dimension_count"))
-        .unwrap_or((pairs as usize) * 2)
-        .min(head_dim);
-    ensure!(n_rot % 2 == 0 && n_rot > 0, InvalidArgument, "qwen4 rope needs an even, positive rotary width, got {n_rot}");
-    ensure!((n_rot / 2) as u32 == pairs, InvalidArgument, "rope.dimension_sections sum {pairs} does not match the rotary width {n_rot}/2");
+    let n_rot = kv_opt_usize(g, &a("rope.dimension_count")).unwrap_or((pairs as usize) * 2).min(head_dim);
+    ensure!(
+        n_rot % 2 == 0 && n_rot > 0,
+        InvalidArgument,
+        "qwen4 rope needs an even, positive rotary width, got {n_rot}"
+    );
+    ensure!(
+        (n_rot / 2) as u32 == pairs,
+        InvalidArgument,
+        "rope.dimension_sections sum {pairs} does not match the rotary width {n_rot}/2"
+    );
 
     // --- the hybrid layer pattern ------------------------------------------
     // `attention.recurrent_layers` (a bool array) wins; otherwise the
@@ -259,7 +273,13 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     let mut layers = vec![LayerKind::Recurrent; n_layer];
     let mut have_recr = false;
     if let Some(MetaValue::Arr(items)) = g.get(&a("attention.recurrent_layers")) {
-        ensure!(items.len() >= n_layer, InvalidArgument, "{} has {} entries, the model has {n_layer} layers", a("attention.recurrent_layers"), items.len());
+        ensure!(
+            items.len() >= n_layer,
+            InvalidArgument,
+            "{} has {} entries, the model has {n_layer} layers",
+            a("attention.recurrent_layers"),
+            items.len()
+        );
         for (i, v) in items.iter().take(n_layer).enumerate() {
             let rec = matches!(v, MetaValue::Bool(true)) || v.as_u64() == Some(1);
             layers[i] = if rec { LayerKind::Recurrent } else { LayerKind::Full };
@@ -268,7 +288,12 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     }
     if !have_recr {
         let interval = kv_usize(g, &a("full_attention_interval"))?;
-        ensure!(interval > 0, InvalidArgument, "{} must be greater than zero, got {interval}", a("full_attention_interval"));
+        ensure!(
+            interval > 0,
+            InvalidArgument,
+            "{} must be greater than zero, got {interval}",
+            a("full_attention_interval")
+        );
         for (i, l) in layers.iter_mut().enumerate() {
             *l = if (i + 1) % interval == 0 { LayerKind::Full } else { LayerKind::Recurrent };
         }
@@ -290,7 +315,11 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     ] {
         ensure!(v > 0, InvalidArgument, "{} must be greater than zero, got {v}", a(k));
     }
-    ensure!(v_dim * v_heads == d_inner, InvalidArgument, "ssm.inner_size {d_inner} != value heads {v_heads} × head dim {v_dim}");
+    ensure!(
+        v_dim * v_heads == d_inner,
+        InvalidArgument,
+        "ssm.inner_size {d_inner} != value heads {v_heads} × head dim {v_dim}"
+    );
 
     // --- the QSA indexer -----------------------------------------------------
     let idx_heads = kv_usize(g, &a("attention.indexer.head_count"))?;
@@ -307,45 +336,66 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
     // every QSA layer must share one ratio above 1 that divides the budget.
     let mut kpool = 0usize;
     if let Some(MetaValue::Arr(items)) = g.get(&a("attention.compress_ratios")) {
-        ensure!(items.len() >= n_layer, InvalidArgument, "{} has {} entries, the model has {n_layer} layers", a("attention.compress_ratios"), items.len());
+        ensure!(
+            items.len() >= n_layer,
+            InvalidArgument,
+            "{} has {} entries, the model has {n_layer} layers",
+            a("attention.compress_ratios"),
+            items.len()
+        );
         for (i, v) in items.iter().take(n_layer).enumerate() {
             let r = v.as_u64().unwrap_or(0) as usize;
             if r == 0 {
                 continue;
             }
             if kpool != 0 && r != kpool {
-                return Err(Error::invalid(format!(
-                    "QSA layers must share one compress ratio, got {kpool} and {r}"
-                )));
+                return Err(Error::invalid(format!("QSA layers must share one compress ratio, got {kpool} and {r}")));
             }
-            ensure!(matches!(layers.get(i), Some(LayerKind::Full)), InvalidArgument, "compress ratio {r} on layer {i}, which is not a full-attention layer");
+            ensure!(
+                matches!(layers.get(i), Some(LayerKind::Full)),
+                InvalidArgument,
+                "compress ratio {r} on layer {i}, which is not a full-attention layer"
+            );
             kpool = r;
         }
     }
-    if kpool == 0 {
-        kpool = 1; // dense QSA without pooling is not this model, but stay safe
+    // kpool == 0: an all-GDN model (no QSA layers) — llama.cpp's reader
+    // allows it too; every QSA layer that exists must share one ratio.
+    if kpool == 1 || (kpool > 1 && idx_topk % kpool != 0) {
+        return Err(Error::invalid(format!(
+            "QSA needs a compress ratio above 1 that divides the budget, got {kpool} and {idx_topk}"
+        )));
     }
-    ensure!(
-        !(kpool == 1 || (kpool > 0 && idx_topk % kpool != 0)),
-        InvalidArgument,
-        "QSA needs a compress ratio above 1 that divides the budget, got {kpool} and {idx_topk}"
-    );
 
     // --- MoE -----------------------------------------------------------------
     let n_expert = kv_usize(g, &a("expert_count"))?;
     let n_expert_used = kv_usize(g, &a("expert_used_count"))?;
     let n_ff_exp = kv_usize(g, &a("expert_feed_forward_length"))?;
     let n_ff_shexp = g.get(&a("expert_shared_feed_forward_length")).and_then(MetaValue::as_u64).unwrap_or(0) as usize;
-    ensure!(n_expert > 0 && n_expert_used > 0 && n_expert_used <= n_expert, InvalidArgument, "expert counts must satisfy 0 < used {n_expert_used} <= experts {n_expert}");
+    ensure!(
+        n_expert > 0 && n_expert_used > 0 && n_expert_used <= n_expert,
+        InvalidArgument,
+        "expert counts must satisfy 0 < used {n_expert_used} <= experts {n_expert}"
+    );
     ensure!(n_ff_exp > 0, InvalidArgument, "{} must be greater than zero", a("expert_feed_forward_length"));
 
     // --- PLE -----------------------------------------------------------------
     let mut ple = None;
     if let Some(MetaValue::Arr(items)) = g.get(&a("ple.layers")) {
-        ensure!(items.len() == 1, InvalidArgument, "{} lists {} layers, but only one PLE layer is supported", a("ple.layers"), items.len());
+        ensure!(
+            items.len() == 1,
+            InvalidArgument,
+            "{} lists {} layers, but only one PLE layer is supported",
+            a("ple.layers"),
+            items.len()
+        );
         let layer = items[0].as_u64().unwrap_or(0) as usize;
         ensure!(layer < n_layer, InvalidArgument, "PLE layer {layer} is out of range");
-        ensure!(matches!(layers.get(layer), Some(LayerKind::Recurrent)), InvalidArgument, "PLE layer {layer} is not a linear attention layer");
+        ensure!(
+            matches!(layers.get(layer), Some(LayerKind::Recurrent)),
+            InvalidArgument,
+            "PLE layer {layer} is not a linear attention layer"
+        );
 
         let ngram = kv_usize(g, &a("ple.ngram_size"))?;
         let heads_per_gram = kv_usize(g, &a("ple.heads_per_ngram"))?;
@@ -357,7 +407,12 @@ pub fn config_from_gguf(g: &GgufFile) -> Result<Qwen4Config> {
         ensure!((2..=8).contains(&ngram), InvalidArgument, "PLE n-gram size {ngram} is out of range");
         ensure!(heads > 0 && heads <= 64, InvalidArgument, "PLE head count {heads} is out of range");
         ensure!(conv_kernel > 0, InvalidArgument, "{} must be greater than zero", a("ple.conv_kernel"));
-        ensure!(head_dim > 0, InvalidArgument, "{} must be greater than zero", a("ple.embedding_length_per_layer_input"));
+        ensure!(
+            head_dim > 0,
+            InvalidArgument,
+            "{} must be greater than zero",
+            a("ple.embedding_length_per_layer_input")
+        );
 
         let multipliers = kv_i64_array(g, &a("ple.layer_multipliers"), ngram)?;
         let offsets = kv_i64_array(g, &a("ple.head_offsets"), heads)?;

@@ -20,7 +20,7 @@ fn main() -> Result<()> {
     let mut ple = None;
     let mut prompt = "Give three tips for staying productive while working from home.".to_string();
     let mut max = 64usize;
-    let mut budget_mb = 1536usize;
+    let mut budget_mb = 1400usize;
     let mut ctx = 4096usize;
     let mut temp = 0.0f32;
     let mut top_p = 1.0f32;

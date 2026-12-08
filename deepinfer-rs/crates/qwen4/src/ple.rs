@@ -121,11 +121,7 @@ pub fn forward_chunk(
     let hc = cfg.hc;
     let hcd = hc * d;
     let t_count = res.len() / hcd;
-    ensure!(
-        res.len() == t_count * hcd,
-        DimensionMismatch,
-        "ple res not a multiple of hc x n_embd"
-    );
+    ensure!(res.len() == t_count * hcd, DimensionMismatch, "ple res not a multiple of hc x n_embd");
     ensure!(
         tokens.len() >= pos_start + t_count,
         DimensionMismatch,
@@ -176,7 +172,13 @@ pub fn forward_chunk(
             }
             let sc = dot * scale;
             let mag = sc.abs().max(1e-6).sqrt();
-            let sign = if sc > 0.0 { 1.0 } else if sc < 0.0 { -1.0 } else { 0.0 };
+            let sign = if sc > 0.0 {
+                1.0
+            } else if sc < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
             gates[c] = 1.0 / (1.0 + (-(sign * mag)).exp());
         }
         // 4. gated = value ⊗ gate_c, broadcast to the streams.
@@ -209,21 +211,14 @@ pub fn forward_chunk(
             let mut acc = 0.0f32;
             for k in 0..kern {
                 let back = (kern - 1 - k) * dil;
-                let src = if back == 0 {
-                    normed_all[cd]
-                } else {
-                    s.win[(hist_len + t - back) * hcd + cd]
-                };
+                let src = if back == 0 { normed_all[cd] } else { s.win[(hist_len + t - back) * hcd + cd] };
                 acc += w.conv1d[wbase + k] * src;
             }
             conv_out[cd] = silu(acc);
         }
         s.win.extend_from_slice(&normed_all);
         // 7. The residual update: res += gated + conv_out.
-        for (r, (g, cv)) in res[t * hcd..(t + 1) * hcd]
-            .iter_mut()
-            .zip(gated.iter().zip(conv_out.iter()))
-        {
+        for (r, (g, cv)) in res[t * hcd..(t + 1) * hcd].iter_mut().zip(gated.iter().zip(conv_out.iter())) {
             *r += g + cv;
         }
     }

@@ -114,11 +114,7 @@ pub fn forward_chunk(
     ensure!(out.len() == t_count * d, DimensionMismatch, "qsa out {} for {} tokens", out.len(), t_count);
     let end = pos_start + t_count;
     let cap = cache.k.len() / (cfg.n_kv_head * cfg.head_dim);
-    ensure!(
-        end <= cap,
-        CapacityExceeded,
-        "qsa positions [{pos_start}, {end}) exceed the context cache {cap}"
-    );
+    ensure!(end <= cap, CapacityExceeded, "qsa positions [{pos_start}, {end}) exceed the context cache {cap}");
 
     // Phase A — the projections, batched over the chunk.
     let q_out = cfg.n_head * cfg.head_dim * 2;
@@ -227,7 +223,9 @@ pub fn forward_chunk(
         // Top pools, descending, ties to the lower pool id.
         s.order.clear();
         s.order.extend(0..n_vis);
-        s.order.sort_by(|&a, &b| s.scores[b].partial_cmp(&s.scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        s.order.sort_by(|&a, &b| {
+            s.scores[b].partial_cmp(&s.scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+        });
         s.keep.clear();
         s.keep.resize(r + 1, false);
         for &p in s.order.iter().take(n_top) {

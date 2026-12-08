@@ -7,11 +7,22 @@
 //! ```
 
 use deepinfer_core::Result;
-use deepinfer_qwen4::testutil::write_synthetic_gguf;
+use deepinfer_qwen4::testutil::{write_synthetic_gguf, write_variant, Modules};
 
 fn main() -> Result<()> {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "/tmp/tiny-qwen4exp.gguf".to_string());
-    let vocab = write_synthetic_gguf(std::path::Path::new(&path))?;
-    println!("wrote {path} (vocab {vocab})");
+    let mut args = std::env::args().skip(1);
+    let path = args.next().unwrap_or_else(|| "/tmp/tiny-qwen4exp.gguf".to_string());
+    let variant = args.next().unwrap_or_default();
+    let modules = match variant.as_str() {
+        "gdn" => Modules { qsa: false, ple: false },
+        "gdn-qsa" => Modules { qsa: true, ple: false },
+        _ => Modules::default(),
+    };
+    let vocab = if variant.is_empty() {
+        write_synthetic_gguf(std::path::Path::new(&path))?
+    } else {
+        write_variant(std::path::Path::new(&path), modules)?
+    };
+    println!("wrote {path} (variant {variant:?}, vocab {vocab})");
     Ok(())
 }

@@ -81,7 +81,6 @@ impl ImRope {
             v[j + half] = x0 * sin + x1 * cos;
         }
     }
-
 }
 
 /// RMSNorm with the grouped (per-stream) gamma already folded to the

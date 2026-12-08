@@ -65,11 +65,7 @@ impl MoeWeights {
 
     fn expert_rows(&self, cfg: &Qwen4Config, e: usize) -> Result<(Option<Region>, Region)> {
         let n_ff = cfg.n_ff_exp;
-        let gate_up = self
-            .gate_up_exps
-            .as_ref()
-            .map(|r| r.sub_rows(e * 2 * n_ff, 2 * n_ff))
-            .transpose()?;
+        let gate_up = self.gate_up_exps.as_ref().map(|r| r.sub_rows(e * 2 * n_ff, 2 * n_ff)).transpose()?;
         let down = self.down_exps.sub_rows(e * cfg.n_embd, cfg.n_embd)?;
         Ok((gate_up, down))
     }
@@ -178,6 +174,27 @@ pub fn forward_chunk(
     for t in 0..t_count {
         let xt = &x[t * d..(t + 1) * d];
         let r = route(&s.logits[t * cfg.n_expert..(t + 1) * cfg.n_expert], cfg.n_expert_used);
+        // Expert streaming: warm the routed experts' pages while the
+        // earlier experts of this token compute.
+        let n_ff = cfg.n_ff_exp;
+        for &e in &r.experts {
+            let gu = w.gate_up_exps.as_ref().map(|r| r.sub_rows(e * 2 * n_ff, 2 * n_ff)).transpose().ok().flatten();
+            if let Some(g) = gu {
+                tier.prefetch(&g, 0, g.out_len);
+            } else {
+                let g = w.gate_exps.as_ref().map(|r| r.sub_rows(e * n_ff, n_ff)).transpose().ok().flatten();
+                let u = w.up_exps.as_ref().map(|r| r.sub_rows(e * n_ff, n_ff)).transpose().ok().flatten();
+                if let Some(g) = g {
+                    tier.prefetch(&g, 0, g.out_len);
+                }
+                if let Some(u) = u {
+                    tier.prefetch(&u, 0, u.out_len);
+                }
+            }
+            if let Ok(dn) = w.down_exps.sub_rows(e * cfg.n_embd, cfg.n_embd) {
+                tier.prefetch(&dn, 0, dn.out_len);
+            }
+        }
         let mut acc = vec![0.0f32; d];
         for (k, &e) in r.experts.iter().enumerate() {
             w.expert_gate_up(cfg, e, &mut s.gate, &mut s.up, tier, xt)?;

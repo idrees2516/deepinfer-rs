@@ -15,11 +15,11 @@
 //! [`dequant_region_par`] split only disjoint rows over the global pool,
 //! so results are bit-identical to the sequential forms.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use deepinfer_core::{ensure, Error, Result};
 use deepinfer_strata::quant::GgmlType;
@@ -92,14 +92,7 @@ impl Region {
             out = self.out_len
         );
         let row = self.len / self.out_len as u64;
-        Region::new(
-            self.shard,
-            self.start + row_off as u64 * row,
-            rows as u64 * row,
-            self.ty,
-            self.in_len,
-            rows,
-        )
+        Region::new(self.shard, self.start + row_off as u64 * row, rows as u64 * row, self.ty, self.in_len, rows)
     }
 
     fn blocks_per_row(&self) -> usize {
@@ -118,34 +111,42 @@ impl Region {
 /// A cache page: whole quant blocks of one region, ~64 KiB.
 type Page = Arc<Vec<u8>>;
 
+/// The exact identity of one region: `(shard, start, len)` — two distinct
+/// tensors never share a key (the old `start >> 6` hash collided for
+/// tensors 32 bytes apart and aliased their cached pages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct RegionId {
+    shard: usize,
+    start: u64,
+    len: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct PageKey {
-    shard: usize,
-    region: u64,
+    region: RegionId,
     page: u32,
 }
 
-/// The unpinned LRU (pinned regions live in their own map and never
-/// participate in ordering or eviction).
+/// The unpinned page cache: a **CLOCK / second-chance** replacement —
+/// the decode sweep touches every layer's weights once per token (a cyclic
+/// access pattern under which an LRU evicts exactly the next-needed
+/// page), so pages carry a reference bit that a full sweep keeps set and
+/// only transient pages (cold experts, one-off gathers) lose.
 struct Cache {
-    map: HashMap<PageKey, (Page, u64)>,
-    by_gen: BTreeMap<u64, PageKey>,
+    map: HashMap<PageKey, (Page, bool)>,
+    ring: Vec<PageKey>,
+    hand: usize,
     bytes: usize,
-    next_gen: u64,
 }
 
 impl Cache {
     fn new() -> Cache {
-        Cache { map: HashMap::new(), by_gen: BTreeMap::new(), bytes: 0, next_gen: 1 }
+        Cache { map: HashMap::new(), ring: Vec::new(), hand: 0, bytes: 0 }
     }
 
     fn get(&mut self, key: &PageKey) -> Option<Page> {
-        let gen = self.next_gen;
-        self.next_gen += 1;
         let e = self.map.get_mut(key)?;
-        self.by_gen.remove(&e.1);
-        e.1 = gen;
-        self.by_gen.insert(gen, *key);
+        e.1 = true;
         Some(Arc::clone(&e.0))
     }
 
@@ -153,24 +154,40 @@ impl Cache {
         if self.map.contains_key(&key) {
             return;
         }
-        let gen = self.next_gen;
-        self.next_gen += 1;
         self.bytes += data.len();
-        self.map.insert(key, (data, gen));
-        self.by_gen.insert(gen, key);
+        self.map.insert(key, (data, true));
+        self.ring.push(key);
     }
 
-    /// Evicts lowest-generation pages until the budget holds.
+    /// Evicts pages whose reference bit is clear (second chance for the
+    /// swept working set) until the budget holds.
     fn evict_to(&mut self, budget: usize, evictions: &mut usize) {
-        while self.bytes > budget {
-            let Some((gen, key)) = self.by_gen.iter().next().map(|(g, k)| (*g, *k)) else {
-                break;
+        let mut scanned = 0usize;
+        let cap = self.ring.len().saturating_mul(2).max(1);
+        while self.bytes > budget && scanned < cap {
+            if self.ring.is_empty() {
+                return;
+            }
+            if self.hand >= self.ring.len() {
+                self.hand = 0;
+            }
+            let key = self.ring[self.hand];
+            let Some(e) = self.map.get_mut(&key) else {
+                self.ring.remove(self.hand);
+                continue;
             };
-            self.by_gen.remove(&gen);
+            if e.1 {
+                e.1 = false;
+                self.hand += 1;
+                scanned += 1;
+                continue;
+            }
             if let Some((p, _)) = self.map.remove(&key) {
                 self.bytes -= p.len();
                 *evictions += 1;
             }
+            self.ring.remove(self.hand);
+            // The next candidate shifts into `hand` — leave it in place.
         }
     }
 }
@@ -197,12 +214,28 @@ pub struct TierStats {
 struct Inner {
     files: Vec<Arc<File>>,
     cache: Mutex<Cache>,
-    pinned: Mutex<HashMap<(usize, u64), Page>>,
+    pinned: Mutex<HashMap<RegionId, Page>>,
     budget: usize,
     hits: Mutex<usize>,
     misses: Mutex<usize>,
     evictions: Mutex<usize>,
     bytes_read: Mutex<u64>,
+    /// The async prefetch lane (the MFlashKV read-ahead): a queue of
+    /// region reads a background worker warms into the CLOCK cache
+    /// while the compute threads crunch the current block.
+    prefetch: Mutex<VecDeque<PrefetchTask>>,
+    prefetched: Mutex<u64>,
+}
+
+/// One background read task: every page of a region's rows.
+#[derive(Debug, Clone)]
+struct PrefetchTask {
+    id: RegionId,
+    ty: GgmlType,
+    in_len: usize,
+    out_len: usize,
+    row_off: usize,
+    rows: usize,
 }
 
 /// The out-of-core store. Clone-cheap (an `Arc` inside); the model owns one
@@ -225,18 +258,50 @@ impl WeightTier {
                 .map_err(|e| Error::Io(format!("open weight shard {}: {e}", p.as_ref().display())))?;
             files.push(Arc::new(f));
         }
-        Ok(WeightTier {
-            inner: Arc::new(Inner {
-                files,
-                cache: Mutex::new(Cache::new()),
-                pinned: Mutex::new(HashMap::new()),
-                budget,
-                hits: Mutex::new(0),
-                misses: Mutex::new(0),
-                evictions: Mutex::new(0),
-                bytes_read: Mutex::new(0),
-            }),
-        })
+        let inner = Arc::new(Inner {
+            files,
+            cache: Mutex::new(Cache::new()),
+            pinned: Mutex::new(HashMap::new()),
+            budget,
+            hits: Mutex::new(0),
+            misses: Mutex::new(0),
+            evictions: Mutex::new(0),
+            bytes_read: Mutex::new(0),
+            prefetch: Mutex::new(VecDeque::new()),
+            prefetched: Mutex::new(0),
+        });
+        let weak = Arc::downgrade(&inner);
+        std::thread::Builder::new()
+            .name("qwen4-prefetch".into())
+            .spawn(move || prefetch_worker(weak))
+            .map_err(|e| Error::Io(format!("spawn the prefetch worker: {e}")))?;
+        Ok(WeightTier { inner })
+    }
+
+    /// Enqueues a background read of a region's rows `[row_off, row_off +
+    /// rows)` — the prefetch worker warms their pages into the cache.
+    /// Values are untouched: the compute path reads exactly the same pages
+    /// whether or not they were prefetched.
+    pub fn prefetch(&self, region: &Region, row_off: usize, rows: usize) {
+        let task = PrefetchTask {
+            id: RegionId { shard: region.shard, start: region.start, len: region.len },
+            ty: region.ty,
+            in_len: region.in_len,
+            out_len: region.out_len,
+            row_off,
+            rows,
+        };
+        if let Ok(mut q) = self.inner.prefetch.lock() {
+            if q.len() < 4096 {
+                q.push_back(task);
+            }
+        }
+    }
+
+    /// Pages warmed by the prefetch lane (stats).
+    #[must_use]
+    pub fn prefetched_pages(&self) -> u64 {
+        *self.inner.prefetched.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The unpinned cache budget in bytes.
@@ -259,11 +324,6 @@ impl WeightTier {
             cached: c.bytes,
             pages: c.map.len(),
         }
-    }
-
-    /// The stable region identity pages are keyed by (shard + start byte).
-    fn region_key(region: &Region) -> u64 {
-        ((region.shard as u64) << 48) ^ (region.start >> 6)
     }
 
     /// Pins a whole region resident (one buffer; e.g. the lm head).
@@ -290,7 +350,7 @@ impl WeightTier {
             .pinned
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert((region.shard, Self::region_key(region)), Arc::new(buf));
+            .insert(RegionId { shard: region.shard, start: region.start, len: region.len }, Arc::new(buf));
         Ok(n)
     }
 
@@ -308,28 +368,38 @@ impl WeightTier {
         Ok(buf)
     }
 
-    /// One page (or the pinned whole-region buffer) for the block.
-    fn page_of(&self, shard: usize, rkey: u64, block: usize, file_base: u64, bpp: usize, bb: usize, ty: GgmlType) -> (Page, usize) {
+    /// One page (or the pinned whole-region buffer) for the block:
+    /// `(page, first block the page covers, block count the page covers)`.
+    /// A pinned region is one page covering every block.
+    fn page_of(
+        &self,
+        id: RegionId,
+        block: usize,
+        file_base: u64,
+        bpp: usize,
+        bb: usize,
+        ty: GgmlType,
+    ) -> (Page, usize, usize) {
         // Pinned regions serve every block from their one buffer.
         {
             let pinned = self.inner.pinned.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(p) = pinned.get(&(shard, rkey)) {
-                return (Arc::clone(p), block * bb);
+            if let Some(p) = pinned.get(&id) {
+                return (Arc::clone(p), 0, usize::MAX);
             }
         }
         let page_idx = (block / bpp) as u32;
-        let key = PageKey { shard, region: rkey, page: page_idx };
+        let key = PageKey { region: id, page: page_idx };
         {
             let mut c = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(p) = c.get(&key) {
                 *self.inner.hits.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-                return (p, (block % bpp) * bb);
+                return (p, page_idx as usize * bpp, bpp);
             }
         }
         let page_len = bpp * bb;
         let file_off = file_base + (block / bpp) as u64 * page_len as u64;
         let mut buf = vec![0u8; page_len];
-        let n = self.inner.files[shard]
+        let n = self.inner.files[id.shard]
             .read_at(&mut buf, file_off)
             .map_err(|e| Error::Io(format!("tier page read: {e}")))
             .unwrap_or(0);
@@ -344,7 +414,8 @@ impl WeightTier {
             c.evict_to(self.inner.budget, &mut ev);
         }
         let _ = ty;
-        (p, (block % bpp) * bb)
+        let covers = bpp.min(p.len() / bb.max(1));
+        (p, page_idx as usize * bpp, covers)
     }
 
     /// Quantized GEMV: `y = W x` over the region's rows (`W` is `[out, in]`,
@@ -381,16 +452,12 @@ impl WeightTier {
         let out = Arc::new(Mutex::new(vec![0.0f32; region.out_len]));
         {
             let out = Arc::clone(&out);
-            deepinfer_core::sync::global_pool().par_for(
-                region.out_len,
-                256,
-                move |s, e| {
-                    let mut local = vec![0.0f32; e - s];
-                    let _ = tier.gemv_rows(&region, &x, &mut local, s, e - s);
-                    let mut g = out.lock().unwrap_or_else(|p| p.into_inner());
-                    g[s..e].copy_from_slice(&local);
-                },
-            );
+            deepinfer_core::sync::global_pool().par_for(region.out_len, 256, move |s, e| {
+                let mut local = vec![0.0f32; e - s];
+                let _ = tier.gemv_rows(&region, &x, &mut local, s, e - s);
+                let mut g = out.lock().unwrap_or_else(|p| p.into_inner());
+                g[s..e].copy_from_slice(&local);
+            });
         }
         let g = out.lock().unwrap_or_else(|p| p.into_inner());
         y.copy_from_slice(&g);
@@ -411,21 +478,23 @@ impl WeightTier {
         let bb = region.block_bytes();
         let vpb = region.ty.elements_per_block();
         let bpp = region.blocks_per_page();
-        let rkey = Self::region_key(region);
+        let id = RegionId { shard: region.shard, start: region.start, len: region.len };
         let mut scratch = vec![0.0f32; vpb];
-        let mut cur_idx = usize::MAX;
+        let mut cur_first = usize::MAX;
+        let mut cur_count = 0usize;
         let mut cur = Page::from(Vec::new());
         for (ri, yv) in y.iter_mut().enumerate() {
             let row = row0 + ri;
             let mut acc = 0.0f32;
             for b in 0..bpr {
                 let block = row * bpr + b;
-                if block / bpp != cur_idx {
-                    let (p, _) = Self::page_of(self, region.shard, rkey, block, region.start, bpp, bb, region.ty);
-                    cur_idx = block / bpp;
+                if !(cur_first..cur_first.saturating_add(cur_count)).contains(&block) {
+                    let (p, first, count) = Self::page_of(self, id, block, region.start, bpp, bb, region.ty);
+                    cur_first = first;
+                    cur_count = count;
                     cur = p;
                 }
-                let off = (block % bpp) * bb;
+                let off = (block - cur_first) * bb;
                 if off + bb > cur.len() {
                     continue; // tail-page padding, never addressed by valid regions
                 }
@@ -449,6 +518,13 @@ impl WeightTier {
     /// [`Error::DimensionMismatch`] on a buffer that is not a whole number
     /// of rows; dequant errors.
     pub fn dequant_region(&self, region: &Region, out: &mut [f32]) -> Result<()> {
+        self.dequant_rows(region, 0, out)
+    }
+
+    /// The row-offset core of the dequant: absolute blocks
+    /// `(row_off + r) * bpr + b` keep the parent identity (pages shared
+    /// with every other reader of the same region).
+    fn dequant_rows(&self, region: &Region, row_off: usize, out: &mut [f32]) -> Result<()> {
         ensure!(
             out.len() % region.in_len == 0,
             DimensionMismatch,
@@ -459,16 +535,21 @@ impl WeightTier {
         let vpb = region.ty.elements_per_block();
         let bb = region.block_bytes();
         let bpp = region.blocks_per_page();
-        let rkey = Self::region_key(region);
-        let mut cur_idx = usize::MAX;
+        let bpr = region.blocks_per_row();
+        let id = RegionId { shard: region.shard, start: region.start, len: region.len };
+        let base_block = row_off * bpr;
+        let mut cur_first = usize::MAX;
+        let mut cur_count = 0usize;
         let mut cur = Page::from(Vec::new());
-        for (block, chunk) in out.chunks_mut(vpb).enumerate() {
-            if block / bpp != cur_idx {
-                let (p, _) = Self::page_of(self, region.shard, rkey, block, region.start, bpp, bb, region.ty);
-                cur_idx = block / bpp;
+        for (i, chunk) in out.chunks_mut(vpb).enumerate() {
+            let block = base_block + i;
+            if !(cur_first..cur_first.saturating_add(cur_count)).contains(&block) {
+                let (p, first, count) = Self::page_of(self, id, block, region.start, bpp, bb, region.ty);
+                cur_first = first;
+                cur_count = count;
                 cur = p;
             }
-            let off = (block % bpp) * bb;
+            let off = (block - cur_first) * bb;
             if off + bb > cur.len() {
                 chunk.fill(0.0);
                 continue;
@@ -478,7 +559,9 @@ impl WeightTier {
         Ok(())
     }
 
-    /// The parallel dequant (rows split over the pool; identical output).
+    /// The parallel dequant: rows split over the pool, every worker reading
+    /// through the **same** region identity (sub-region views would key
+    /// duplicate pages and double the cache pressure).
     ///
     /// # Errors
     /// As [`WeightTier::dequant_region`].
@@ -494,24 +577,23 @@ impl WeightTier {
         if region.out_len < 2048 {
             return self.dequant_region(region, out);
         }
-        let tier = self.clone();
-        let region = Arc::new(region.clone());
+        let tier = Arc::new(self.clone());
+        let id = Arc::new(RegionId { shard: region.shard, start: region.start, len: region.len });
         let out_shared = Arc::new(Mutex::new(vec![0.0f32; out.len()]));
         {
             let out_shared = Arc::clone(&out_shared);
-            deepinfer_core::sync::global_pool().par_for(
-                region.out_len,
-                32,
-                move |s, e| {
-                    let rows = e - s;
-                    let mut local = vec![0.0f32; rows * region.in_len];
-                    if let Ok(sub) = region.sub_rows(s, rows) {
-                        let _ = tier.dequant_region(&sub, &mut local);
-                    }
-                    let mut g = out_shared.lock().unwrap_or_else(|p| p.into_inner());
-                    g[s * region.in_len..e * region.in_len].copy_from_slice(&local);
-                },
-            );
+            let in_len = region.in_len;
+            let out_len = region.out_len;
+            let file_base = region.start;
+            let ty = region.ty;
+            deepinfer_core::sync::global_pool().par_for(out_len, 32, move |s, e| {
+                let region = Region { shard: id.shard, start: file_base, len: id.len, ty, in_len, out_len };
+                let rows = e - s;
+                let mut local = vec![0.0f32; rows * in_len];
+                let _ = tier.dequant_rows(&region, s, &mut local);
+                let mut g = out_shared.lock().unwrap_or_else(|p| p.into_inner());
+                g[s * in_len..e * in_len].copy_from_slice(&local);
+            });
         }
         let g = out_shared.lock().unwrap_or_else(|p| p.into_inner());
         out.copy_from_slice(&g);
@@ -537,7 +619,7 @@ impl WeightTier {
         let bb = region.block_bytes();
         let vpb = region.ty.elements_per_block();
         let bpp = region.blocks_per_page();
-        let rkey = Self::region_key(region);
+        let id = RegionId { shard: region.shard, start: region.start, len: region.len };
         let mut block_buf = vec![0u8; bb];
         let mut val = vec![0.0f32; vpb];
         for (i, &r) in rows.iter().enumerate() {
@@ -551,7 +633,8 @@ impl WeightTier {
             let base = r as usize * bpr;
             for (b, dchunk) in dst.chunks_mut(vpb).enumerate() {
                 let block = base + b;
-                let (p, off) = Self::page_of(self, region.shard, rkey, block, region.start, bpp, bb, region.ty);
+                let (p, first, _count) = Self::page_of(self, id, block, region.start, bpp, bb, region.ty);
+                let off = (block - first) * bb;
                 if off + bb > p.len() {
                     dchunk.fill(0.0);
                     continue;
@@ -615,6 +698,44 @@ pub fn gemm_nt_par(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Result
     let a = Arc::new(a.to_vec());
     let b = Arc::new(b.to_vec());
     gemm_nt_shared(&a, &b, m, n, k)
+}
+
+/// The prefetch worker: polls the queue (2 ms), warms pages through the
+/// normal page path (CLOCK cache, hit/miss stats), exits when its tier is
+/// gone. Holds only a `Weak` between tasks so the tier can drop.
+fn prefetch_worker(weak: Weak<Inner>) {
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let task = { inner.prefetch.lock().unwrap_or_else(|p| p.into_inner()).pop_front() };
+        let Some(task) = task else {
+            drop(inner);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        };
+        let tier = WeightTier { inner: Arc::clone(&inner) };
+        let region = Region {
+            shard: task.id.shard,
+            start: task.id.start,
+            len: task.id.len,
+            ty: task.ty,
+            in_len: task.in_len,
+            out_len: task.out_len,
+        };
+        let end = task.rows.min(region.out_len.saturating_sub(task.row_off));
+        if end > 0 {
+            let bpr = region.blocks_per_row();
+            let bpp = region.blocks_per_page();
+            let bb = region.block_bytes();
+            let first = task.row_off * bpr;
+            let last = (task.row_off + end) * bpr;
+            let mut block = first;
+            while block < last {
+                let (_p, _first, count) = WeightTier::page_of(&tier, task.id, block, region.start, bpp, bb, region.ty);
+                *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                block += count.max(1);
+            }
+        }
+    }
 }
 
 /// The Arc-sharing form of [`gemm_nt_par`] (no copy of a caller-owned

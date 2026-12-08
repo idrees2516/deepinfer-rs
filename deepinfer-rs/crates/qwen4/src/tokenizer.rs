@@ -81,12 +81,9 @@ impl Qwen4Tokenizer {
         let tokens: Vec<String> = g
             .get("tokenizer.ggml.tokens")
             .and_then(|v| match v {
-                MetaValue::Arr(items) => Some(
-                    items
-                        .iter()
-                        .map(|v| v.as_str().unwrap_or_default().to_string())
-                        .collect(),
-                ),
+                MetaValue::Arr(items) => {
+                    Some(items.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect())
+                }
                 _ => None,
             })
             .ok_or_else(|| Error::invalid("the GGUF carries no tokenizer.ggml.tokens"))?;
@@ -135,10 +132,7 @@ impl Qwen4Tokenizer {
             .and_then(MetaValue::as_u64)
             .map(|v| v as u32)
             .unwrap_or_else(|| specials.iter().find(|(s, _)| s == "<|im_end|>").map(|(_, id)| *id).unwrap_or(0));
-        let bos = g
-            .get("tokenizer.ggml.bos_token_id")
-            .and_then(MetaValue::as_u64)
-            .map(|v| v as u32);
+        let bos = g.get("tokenizer.ggml.bos_token_id").and_then(MetaValue::as_u64).map(|v| v as u32);
         Ok(Qwen4Tokenizer {
             piece_to_id,
             id_to_piece,
@@ -211,10 +205,7 @@ impl Qwen4Tokenizer {
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) -> Result<()> {
         // Byte-level map of the piece into symbols.
-        let mut symbols: Vec<String> = piece
-            .bytes()
-            .map(|b| self.byte_to_piece[b as usize].to_string())
-            .collect();
+        let mut symbols: Vec<String> = piece.bytes().map(|b| self.byte_to_piece[b as usize].to_string()).collect();
         if !self.merges.is_empty() {
             // Standard BPE: repeatedly merge the best-ranked pair.
             loop {
@@ -231,10 +222,7 @@ impl Qwen4Tokenizer {
                 symbols[i] = merged;
                 symbols.remove(i + 1);
             }
-        } else if let Some(id) = self
-            .piece_to_id
-            .get(&symbols.concat())
-        {
+        } else if let Some(id) = self.piece_to_id.get(&symbols.concat()) {
             out.push(*id);
             return Ok(());
         }
@@ -277,10 +265,8 @@ impl Qwen4Tokenizer {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         let mut out = String::new();
         for &id in ids {
-            let piece = self
-                .id_to_piece
-                .get(id as usize)
-                .ok_or_else(|| Error::OutOfRange(format!("unknown token id {id}")))?;
+            let piece =
+                self.id_to_piece.get(id as usize).ok_or_else(|| Error::OutOfRange(format!("unknown token id {id}")))?;
             if self.is_special(id) {
                 out.push_str(piece);
                 continue;

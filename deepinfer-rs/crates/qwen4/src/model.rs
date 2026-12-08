@@ -18,8 +18,9 @@ use crate::moe::{forward_chunk as moe_forward, MoeScratch, MoeWeights};
 use crate::ple::{forward_chunk as ple_forward, PleScratch, PleState, PleWeights};
 use crate::qsa::{forward_chunk as qsa_forward, QsaCache, QsaScratch, QsaWeights};
 use crate::rope::ImRope;
+use crate::tensors::TensorMap;
 use crate::tier::{Region, WeightTier};
-use crate::tensors::TensorMap;/// One layer's resolved weights.
+/// One layer's resolved weights.
 #[derive(Debug, Clone)]
 pub struct LayerWeights {
     /// The pre-attention hc mixer.
@@ -126,7 +127,9 @@ impl Qwen4Model {
         // The model-level pieces. The vocabulary width comes from the head
         // when the metadata omits it (Qwen4 GGUFs do).
         let embed = Region::from_span(span("token_embd.weight")?)?;
-        let head_span = map.opt_span("output.weight").ok_or_else(|| Error::invalid("no tensor \"output.weight\" in the model directory"))?;
+        let head_span = map
+            .opt_span("output.weight")
+            .ok_or_else(|| Error::invalid("no tensor \"output.weight\" in the model directory"))?;
         if cfg.vocab == 0 {
             cfg.vocab = head_span.out_len() as usize;
         }
@@ -180,12 +183,15 @@ impl Qwen4Model {
         let mut qsa_n = 0usize;
         for il in 0..cfg.n_layer {
             let layer_kind = cfg.layers[il];
-            let gamma = |x: &str| dequant_f32(&tier, span(&name(x, il))?)
-                .map_err(|e| Error::invalid(format!("layer {il} {x}: {e}")));
+            let gamma = |x: &str| {
+                dequant_f32(&tier, span(&name(x, il))?).map_err(|e| Error::invalid(format!("layer {il} {x}: {e}")))
+            };
             let hc = |which: &str| -> Result<HcWeights> {
                 let w = HcWeights {
                     gamma: gamma(&format!("hc_{which}_norm.weight"))?,
-                    down_inject: opt(&name(&format!("hc_{which}_down_inject.weight"), il)).map(Region::from_span).transpose()?,
+                    down_inject: opt(&name(&format!("hc_{which}_down_inject.weight"), il))
+                        .map(Region::from_span)
+                        .transpose()?,
                     down: opt(&name(&format!("hc_{which}_down.weight"), il)).map(Region::from_span).transpose()?,
                     inject: opt(&name(&format!("hc_{which}_inject.weight"), il)).map(Region::from_span).transpose()?,
                     up: Region::from_span(span(&name(&format!("hc_{which}_up.weight"), il))?)?,
@@ -254,13 +260,7 @@ impl Qwen4Model {
                 qsa_n += 1;
                 s
             }));
-            layers.push(LayerWeights {
-                hc_attn: hc("attn")?,
-                hc_ffn: hc("ffn")?,
-                gdn,
-                qsa,
-                moe,
-            });
+            layers.push(LayerWeights { hc_attn: hc("attn")?, hc_ffn: hc("ffn")?, gdn, qsa, moe });
         }
 
         let rope = ImRope::new(cfg.rope_theta, cfg.rope_sections, cfg.n_rot)?;
@@ -268,6 +268,68 @@ impl Qwen4Model {
             tier.pin(&lm_head)?;
         }
         Ok(Qwen4Model { cfg, tier, layers, gdn_slot, qsa_slot, ple, lm_head, head_mix, embed, rope })
+    }
+
+    /// Warms the next layer's dense weights (the sweep is deterministic —
+    /// layer `il + 1`'s pages stream in while `il` computes). The experts
+    /// are streamed by the MoE stage itself (their choice is data-dependent).
+    pub fn prefetch_layer(&self, il: usize) {
+        let Some(lw) = self.layers.get(il) else { return };
+        let p = &lw.hc_attn;
+        if let Some(di) = &p.down_inject {
+            self.tier.prefetch(di, 0, di.out_len);
+        }
+        if let Some(d) = &p.down {
+            self.tier.prefetch(d, 0, d.out_len);
+        }
+        self.tier.prefetch(&p.up, 0, p.up.out_len);
+        let f = &lw.hc_ffn;
+        if let Some(di) = &f.down_inject {
+            self.tier.prefetch(di, 0, di.out_len);
+        }
+        if let Some(d) = &f.down {
+            self.tier.prefetch(d, 0, d.out_len);
+        }
+        self.tier.prefetch(&f.up, 0, f.up.out_len);
+        if let Some(g) = &lw.gdn {
+            if let Some(q) = &g.qkv_gate {
+                self.tier.prefetch(q, 0, q.out_len);
+            }
+            self.tier.prefetch(&g.out, 0, g.out.out_len);
+        }
+        if let Some(q) = &lw.qsa {
+            self.tier.prefetch(&q.wq, 0, q.wq.out_len);
+            self.tier.prefetch(&q.wk, 0, q.wk.out_len);
+            self.tier.prefetch(&q.wv, 0, q.wv.out_len);
+            self.tier.prefetch(&q.wo, 0, q.wo.out_len);
+            self.tier.prefetch(&q.idx_q, 0, q.idx_q.out_len);
+            self.tier.prefetch(&q.idx_k, 0, q.idx_k.out_len);
+        }
+        let m = &lw.moe;
+        self.tier.prefetch(&m.router, 0, m.router.out_len);
+        self.tier.prefetch(&m.sh_gate, 0, m.sh_gate.out_len);
+        self.tier.prefetch(&m.sh_up, 0, m.sh_up.out_len);
+        self.tier.prefetch(&m.sh_down, 0, m.sh_down.out_len);
+    }
+
+    /// Warms the next token's data-dependent reads: the embedding row and
+    /// the PLE n-gram table rows (both known the moment the token is sampled).
+    pub fn prefetch_token_paths(&self, st: &SeqState, token: u32) {
+        self.tier.prefetch(&self.embed, token as usize, 1);
+        if let (Some(p), Some(pw)) = (self.cfg.ple.as_ref(), self.ple.as_ref()) {
+            let eos = p.eos;
+            let n_prev = p.ngram - 1;
+            let prev: Vec<Option<u32>> = (1..=n_prev)
+                .map(|back| st.tokens.len().checked_sub(back).and_then(|i| st.tokens.get(i)).copied())
+                .rev()
+                .collect();
+            let rows = crate::ple::hash_rows(p, token, &prev, eos);
+            let mut out = vec![0.0f32; 0];
+            let _ = &mut out;
+            for r in rows {
+                self.tier.prefetch(&pw.table, r as usize, 1);
+            }
+        }
     }
 
     /// Allocates a fresh sequence state for `cap` context positions.
@@ -289,22 +351,13 @@ impl Qwen4Model {
     /// # Errors
     /// [`Error::DimensionMismatch`] / [`Error::CapacityExceeded`] when the
     /// context overflows; tier errors.
-    pub fn forward(
-        &self,
-        st: &mut SeqState,
-        new_tokens: &[u32],
-        sc: &mut ModelScratch,
-    ) -> Result<Vec<f32>> {
+    pub fn forward(&self, st: &mut SeqState, new_tokens: &[u32], sc: &mut ModelScratch) -> Result<Vec<f32>> {
         ensure!(!new_tokens.is_empty(), InvalidArgument, "a forward needs at least one token");
         let t_count = new_tokens.len();
         let pos_start = st.tokens.len();
         let pos_end = pos_start + t_count;
         let cap = st.qsa.first().map(|c| c.k.len() / (self.cfg.n_kv_head * self.cfg.head_dim)).unwrap_or(pos_end);
-        ensure!(
-            pos_end <= cap,
-            CapacityExceeded,
-            "positions [{pos_start}, {pos_end}) exceed the context window {cap}"
-        );
+        ensure!(pos_end <= cap, CapacityExceeded, "positions [{pos_start}, {pos_end}) exceed the context window {cap}");
         st.tokens.extend_from_slice(new_tokens);
 
         let d = self.cfg.n_embd;
@@ -326,6 +379,9 @@ impl Qwen4Model {
 
         // 2. The layers.
         for il in 0..self.cfg.n_layer {
+            if il + 1 < self.cfg.n_layer {
+                self.prefetch_layer(il + 1);
+            }
             let lw = &self.layers[il];
             // The PLE module runs before this layer's attention mix.
             if let (Some(pw), Some(pcfg), Some(ps)) = (&self.ple, self.cfg.ple.as_ref(), st.ple.as_mut()) {
@@ -350,7 +406,17 @@ impl Qwen4Model {
                 (None, Some(q)) => {
                     let slot = self.qsa_slot[il].expect("qsa slot");
                     let qc = &mut st.qsa[slot];
-                    qsa_forward(&self.tier, q, &self.cfg, qc, &self.rope, &mut sc.qsa, &sc.mixed, pos_start, &mut sc.block)?;
+                    qsa_forward(
+                        &self.tier,
+                        q,
+                        &self.cfg,
+                        qc,
+                        &self.rope,
+                        &mut sc.qsa,
+                        &sc.mixed,
+                        pos_start,
+                        &mut sc.block,
+                    )?;
                 }
                 _ => return Err(Error::invalid(format!("layer {il} has no mixer"))),
             }
@@ -379,8 +445,7 @@ impl Qwen4Model {
         sc.head.clear();
         sc.head.resize(d, 0.0);
         let mut inj = vec![0.0f32; self.cfg.hc];
-        self.head_mix
-            .mix_chunk(&self.tier, last, self.cfg.rms_eps, &mut sc.head, &mut inj, &mut sc.hc)?;
+        self.head_mix.mix_chunk(&self.tier, last, self.cfg.rms_eps, &mut sc.head, &mut inj, &mut sc.hc)?;
         let mut logits = vec![0.0f32; self.cfg.vocab];
         self.tier.gemv_par(&self.lm_head, &sc.head, &mut logits)?;
         Ok(logits)

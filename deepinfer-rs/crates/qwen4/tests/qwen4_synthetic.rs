@@ -19,10 +19,10 @@ use deepinfer_core::Result;
 use deepinfer_qwen4::config::config_from_gguf;
 use deepinfer_qwen4::engine::{GenerateOptions, LoadOptions, Qwen4Engine};
 use deepinfer_qwen4::model::Qwen4Model;
+use deepinfer_qwen4::tensors::TensorMap;
+use deepinfer_qwen4::testutil;
 use deepinfer_qwen4::tier::WeightTier;
 use deepinfer_qwen4::tokenizer::Qwen4Tokenizer;
-use deepinfer_qwen4::testutil;
-use deepinfer_qwen4::tensors::TensorMap;
 use deepinfer_strata::gguf::GgufFile;
 
 fn tmpfile(name: &str) -> (PathBuf, u32) {

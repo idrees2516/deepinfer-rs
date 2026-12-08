@@ -102,14 +102,7 @@ impl TensorMap {
         map.shards.push(ple_table.as_ref().to_path_buf());
         map.spans.insert(
             "per_layer_token_embd.weight".to_string(),
-            TensorSpan {
-                shard,
-                start,
-                len,
-                ty: t.ty.id(),
-                dims: t.dims,
-                n_dims: t.n_dims,
-            },
+            TensorSpan { shard, start, len, ty: t.ty.id(), dims: t.dims, n_dims: t.n_dims },
         );
         if let Some(st) = g.tensors.iter().find(|t| t.name == "per_layer_token_embd.scale") {
             let (sstart, slen) = g.tensor_span("per_layer_token_embd.scale")?;
@@ -156,9 +149,7 @@ impl TensorMap {
     /// # Errors
     /// [`Error::InvalidArgument`] naming the missing tensor.
     pub fn span(&self, name: &str) -> Result<&TensorSpan> {
-        self.spans
-            .get(name)
-            .ok_or_else(|| Error::invalid(format!("no tensor {name:?} in the model directory")))
+        self.spans.get(name).ok_or_else(|| Error::invalid(format!("no tensor {name:?} in the model directory")))
     }
 
     /// One tensor's span when present.

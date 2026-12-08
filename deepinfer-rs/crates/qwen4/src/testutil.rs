@@ -30,8 +30,10 @@ pub enum Val {
     F32(f32),
     /// string
     Str(String),
-    /// i64 array (the PLE hash constants)
+    /// i64 array
     I64(Vec<i64>),
+    /// u64 array (the PLE hash constants — the reference writes u64)
+    U64Arr(Vec<u64>),
     /// u32 array
     U32Arr(Vec<u32>),
     /// f32 array
@@ -77,6 +79,14 @@ impl Writer {
             Val::I64(vs) => {
                 out.extend_from_slice(&9u32.to_le_bytes());
                 out.extend_from_slice(&11u32.to_le_bytes());
+                out.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+                for x in vs {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Val::U64Arr(vs) => {
+                out.extend_from_slice(&9u32.to_le_bytes());
+                out.extend_from_slice(&10u32.to_le_bytes());
                 out.extend_from_slice(&(vs.len() as u64).to_le_bytes());
                 for x in vs {
                     out.extend_from_slice(&x.to_le_bytes());
@@ -158,6 +168,31 @@ impl Default for Writer {
     }
 }
 
+/// Which modules the synthetic model carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Modules {
+    /// The 4th layer runs QSA (else all four are GDN).
+    pub qsa: bool,
+    /// Layer 1 carries the PLE module.
+    pub ple: bool,
+}
+
+impl Default for Modules {
+    fn default() -> Self {
+        Modules { qsa: true, ple: true }
+    }
+}
+
+/// Writes a variant synthetic model to `path`. Returns the vocab.
+///
+/// # Errors
+/// [`deepinfer_core::Error::Io`] on write failure.
+pub fn write_variant(path: &Path, m: Modules) -> Result<u32> {
+    let (bytes, vocab) = build_with(m);
+    fs::write(path, bytes).map_err(|e| deepinfer_core::Error::Io(format!("write {}: {e}", path.display())))?;
+    Ok(vocab)
+}
+
 /// Builds the synthetic model and writes it to `path`. Returns the vocab.
 ///
 /// # Errors
@@ -171,6 +206,12 @@ pub fn write_synthetic_gguf(path: &Path) -> Result<u32> {
 /// The synthetic geometry (every module present; 41-token vocab).
 #[must_use]
 pub fn build() -> (Vec<u8>, u32) {
+    build_with(Modules::default())
+}
+
+/// The parameterized synthetic geometry (the bisect fixtures).
+#[must_use]
+pub fn build_with(m: Modules) -> (Vec<u8>, u32) {
     const D: u64 = 64; // n_embd
     const HC: u64 = 2;
     const LR: u64 = 16;
@@ -184,9 +225,9 @@ pub fn build() -> (Vec<u8>, u32) {
     const CONVD: u64 = 2 * KEYD + VALD;
     const HEADS: u64 = 2; // qsa heads
     const KVH: u64 = 1;
-    const HD: u64 = 16; // head dim
+    const HD: u64 = 16; // head dim (>= n_rot)
     const IDXH: u64 = 2;
-    const IDX: u64 = 8;
+    const IDX: u64 = 16; // indexer key length (>= n_rot)
     const NFF: u64 = 16;
     const NEXP: u64 = 4;
     const PLE_HEADS: u64 = 4;
@@ -200,14 +241,19 @@ pub fn build() -> (Vec<u8>, u32) {
     kv(&mut w, "qwen4exp.embedding_length", Val::U32(D as u32));
     kv(&mut w, "qwen4exp.vocab_size", Val::U32(VOCAB));
     kv(&mut w, "qwen4exp.block_count", Val::U32(4));
+    kv(&mut w, "qwen4exp.context_length", Val::U32(512));
     kv(&mut w, "qwen4exp.attention.head_count", Val::U32(HEADS as u32));
     kv(&mut w, "qwen4exp.attention.head_count_kv", Val::U32(KVH as u32));
     kv(&mut w, "qwen4exp.attention.key_length", Val::U32(HD as u32));
     kv(&mut w, "qwen4exp.attention.value_length", Val::U32(HD as u32));
     kv(&mut w, "qwen4exp.attention.layer_norm_rms_epsilon", Val::F32(1e-6));
     kv(&mut w, "qwen4exp.rope.freq_base", Val::F32(10_000.0));
-    kv(&mut w, "qwen4exp.rope.dimension_sections", Val::U32Arr(vec![2, 1, 1, 0]));
-    kv(&mut w, "qwen4exp.attention.recurrent_layers", Val::U32Arr(vec![1, 1, 1, 0]));
+    kv(&mut w, "qwen4exp.rope.dimension_sections", Val::U32Arr(vec![4, 2, 2, 0]));
+    kv(
+        &mut w,
+        "qwen4exp.attention.recurrent_layers",
+        Val::U32Arr(if m.qsa { vec![1, 1, 1, 0] } else { vec![1, 1, 1, 1] }),
+    );
     kv(&mut w, "qwen4exp.full_attention_interval", Val::U32(4));
     kv(&mut w, "qwen4exp.ssm.conv_kernel", Val::U32(4));
     kv(&mut w, "qwen4exp.ssm.inner_size", Val::U32(VALD as u32));
@@ -219,20 +265,28 @@ pub fn build() -> (Vec<u8>, u32) {
     kv(&mut w, "qwen4exp.attention.indexer.head_count", Val::U32(IDXH as u32));
     kv(&mut w, "qwen4exp.attention.indexer.key_length", Val::U32(IDX as u32));
     kv(&mut w, "qwen4exp.attention.indexer.top_k", Val::U32(8));
-    kv(&mut w, "qwen4exp.attention.compress_ratios", Val::U32Arr(vec![0, 0, 0, 4]));
+    kv(
+        &mut w,
+        "qwen4exp.attention.compress_ratios",
+        Val::U32Arr(if m.qsa { vec![0, 0, 0, 4] } else { vec![0, 0, 0, 0] }),
+    );
     kv(&mut w, "qwen4exp.expert_count", Val::U32(NEXP as u32));
     kv(&mut w, "qwen4exp.expert_used_count", Val::U32(2));
     kv(&mut w, "qwen4exp.expert_feed_forward_length", Val::U32(NFF as u32));
     kv(&mut w, "qwen4exp.expert_shared_feed_forward_length", Val::U32(NFF as u32));
-    kv(&mut w, "qwen4exp.ple.layers", Val::U32Arr(vec![1]));
-    kv(&mut w, "qwen4exp.ple.ngram_size", Val::U32(3));
-    kv(&mut w, "qwen4exp.ple.heads_per_ngram", Val::U32(2));
-    kv(&mut w, "qwen4exp.ple.conv_kernel", Val::U32(3));
-    kv(&mut w, "qwen4exp.ple.eos_token_id", Val::U32(3));
-    kv(&mut w, "qwen4exp.embedding_length_per_layer_input", Val::U32(PLE_HD as u32));
-    kv(&mut w, "qwen4exp.ple.layer_multipliers", Val::I64(vec![11, 22, 33]));
-    kv(&mut w, "qwen4exp.ple.head_offsets", Val::I64(vec![0, 32, 64, 96]));
-    kv(&mut w, "qwen4exp.ple.head_vocab_sizes", Val::I64(vec![32, 40, 48, 56]));
+    if m.ple {
+        kv(&mut w, "qwen4exp.ple.layers", Val::U32Arr(vec![1]));
+    }
+    if m.ple {
+        kv(&mut w, "qwen4exp.ple.ngram_size", Val::U32(3));
+        kv(&mut w, "qwen4exp.ple.heads_per_ngram", Val::U32(2));
+        kv(&mut w, "qwen4exp.ple.conv_kernel", Val::U32(3));
+        kv(&mut w, "qwen4exp.ple.eos_token_id", Val::U32(3));
+        kv(&mut w, "qwen4exp.embedding_length_per_layer_input", Val::U32(PLE_HD as u32));
+        kv(&mut w, "qwen4exp.ple.layer_multipliers", Val::U64Arr(vec![11, 22, 33]));
+        kv(&mut w, "qwen4exp.ple.head_offsets", Val::U64Arr(vec![0, 32, 64, 96]));
+        kv(&mut w, "qwen4exp.ple.head_vocab_sizes", Val::U64Arr(vec![32, 40, 48, 56]));
+    }
     // The tokenizer: 30 printable chars + 'Ġ' (byte-level space) — BPE
     // merges omitted (per-byte fallback), scores all zero.
     let mut tokens: Vec<String> = "abcdefghijklmnopqrstuvwxyz0123456789".chars().map(|c| c.to_string()).collect();
@@ -246,6 +300,7 @@ pub fn build() -> (Vec<u8>, u32) {
     kv(&mut w, "tokenizer.ggml.pre", Val::Str("qwen4".into()));
     kv(&mut w, "tokenizer.ggml.tokens", Val::StrArr(tokens));
     kv(&mut w, "tokenizer.ggml.scores", Val::F32Arr(vec![0.0; VOCAB as usize]));
+    kv(&mut w, "tokenizer.ggml.merges", Val::StrArr(vec![]));
     kv(&mut w, "tokenizer.ggml.eos_token_id", Val::U32(39));
 
     let t = |w: &mut Writer, name: String, dims: Vec<u64>, seed: u64| {
@@ -260,7 +315,9 @@ pub fn build() -> (Vec<u8>, u32) {
     t(&mut w, "output_hc_up.weight".into(), vec![LR, HCD], 5);
     // The PLE table [head_dim, rows].
     let ple_rows: u64 = 96 + 56;
-    t(&mut w, "per_layer_token_embd.weight".into(), vec![PLE_HD, ple_rows], 6);
+    if m.ple {
+        t(&mut w, "per_layer_token_embd.weight".into(), vec![PLE_HD, ple_rows], 6);
+    }
     for il in 0..4u64 {
         let n = |p: &str| format!("blk.{il}.{p}");
         t(&mut w, n("hc_attn_norm.weight"), vec![HCD], 10 + il * 10);
@@ -277,7 +334,7 @@ pub fn build() -> (Vec<u8>, u32) {
         t(&mut w, n("ffn_gate_shexp.weight"), vec![D, NFF], 21 + il * 10);
         t(&mut w, n("ffn_up_shexp.weight"), vec![D, NFF], 22 + il * 10);
         t(&mut w, n("ffn_down_shexp.weight"), vec![NFF, D], 23 + il * 10);
-        if il == 3 {
+        if il == 3 && m.qsa {
             // The QSA layer.
             t(&mut w, n("attn_q.weight"), vec![D, 2 * HEADS * HD], 30);
             t(&mut w, n("attn_k.weight"), vec![D, KVH * HD], 31);
@@ -299,7 +356,7 @@ pub fn build() -> (Vec<u8>, u32) {
             t(&mut w, n("ssm_norm.weight"), vec![VD], 45 + il * 10);
             t(&mut w, n("ssm_out.weight"), vec![VALD, D], 46 + il * 10);
         }
-        if il == 1 {
+        if il == 1 && m.ple {
             // The PLE module (layer 1, a GDN layer).
             t(&mut w, n("ple_key.weight"), vec![PLE_HEADS * PLE_HD, HCD], 50);
             t(&mut w, n("ple_value.weight"), vec![PLE_HEADS * PLE_HD, D], 51);

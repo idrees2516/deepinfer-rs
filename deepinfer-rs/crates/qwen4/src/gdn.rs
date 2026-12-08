@@ -209,11 +209,7 @@ pub fn forward_chunk(
             let mut acc = 0.0f32;
             for k in 0..dc {
                 let back = hist_rows - k;
-                let src = if back <= t {
-                    s.qkvz[(t - back) * conv + c]
-                } else {
-                    st.conv[(back - t - 1) * conv + c]
-                };
+                let src = if back <= t { s.qkvz[(t - back) * conv + c] } else { st.conv[(back - t - 1) * conv + c] };
                 acc += w.conv1d[wbase + k] * src;
             }
             s.conv_out[c] = silu(acc);

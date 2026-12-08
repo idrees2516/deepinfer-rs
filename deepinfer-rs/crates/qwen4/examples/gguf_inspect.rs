@@ -22,10 +22,13 @@ fn main() -> Result<()> {
         let text = match v {
             deepinfer_strata::gguf::MetaValue::Str(s) => format!("{s:?}"),
             deepinfer_strata::gguf::MetaValue::Arr(items) => {
-                let mut parts: Vec<String> = items.iter().map(|x| match x {
-                    deepinfer_strata::gguf::MetaValue::Str(s) => format!("{s:?}"),
-                    other => format!("{other:?}"),
-                }).collect();
+                let mut parts: Vec<String> = items
+                    .iter()
+                    .map(|x| match x {
+                        deepinfer_strata::gguf::MetaValue::Str(s) => format!("{s:?}"),
+                        other => format!("{other:?}"),
+                    })
+                    .collect();
                 if parts.len() > 8 {
                     parts.truncate(8);
                     parts.push("...".into());
@@ -97,15 +100,14 @@ fn main() -> Result<()> {
             if let Some(p) = &c.ple {
                 println!(
                     "ple layer {} ngram {} heads {} ({} x {}) rows table, eos {}, conv {}",
-                    p.layer,
-                    p.ngram,
-                    p.heads,
-                    p.heads,
-                    p.head_dim,
-                    p.eos,
-                    p.conv_kernel
+                    p.layer, p.ngram, p.heads, p.heads, p.head_dim, p.eos, p.conv_kernel
                 );
-                println!("  multipliers {:?}, offsets {:?}, vocabs {:?}", p.multipliers, &p.offsets[..2.min(p.offsets.len())], &p.vocabs[..2.min(p.vocabs.len())]);
+                println!(
+                    "  multipliers {:?}, offsets {:?}, vocabs {:?}",
+                    p.multipliers,
+                    &p.offsets[..2.min(p.offsets.len())],
+                    &p.vocabs[..2.min(p.vocabs.len())]
+                );
             }
         }
         Err(e) => println!("config error: {e}"),

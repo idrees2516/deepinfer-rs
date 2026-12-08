@@ -4,15 +4,15 @@
 
 use std::path::{Path, PathBuf};
 
-use deepinfer_core::{ensure, Result};
 use deepinfer_core::rng::Philox;
+use deepinfer_core::{ensure, Result};
 use deepinfer_strata::gguf::GgufFile;
 
 use crate::config::{config_from_gguf, Qwen4Config};
 use crate::model::{ModelScratch, Qwen4Model, SeqState};
+use crate::tensors::TensorMap;
 use crate::tier::WeightTier;
 use crate::tokenizer::Qwen4Tokenizer;
-use crate::tensors::TensorMap;
 
 /// The prefill chunk bound (activation memory stays bounded on small
 /// machines; larger chunks amortize the weight dequant better).
@@ -35,12 +35,7 @@ pub struct LoadOptions {
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        LoadOptions {
-            ple_table: None,
-            cache_budget: 1536 * 1024 * 1024,
-            context: 4096,
-            pin_head: true,
-        }
+        LoadOptions { ple_table: None, cache_budget: 1400 * 1024 * 1024, context: 4096, pin_head: true }
     }
 }
 
@@ -162,6 +157,8 @@ impl Qwen4Engine {
             if !on_token(next, &text)? {
                 break;
             }
+            // The next forward's embedding + engram rows are known now.
+            self.model.prefetch_token_paths(&self.state, next);
             logits = self.step(next)?;
         }
         Ok(())
@@ -196,11 +193,7 @@ fn sample(logits: &[f32], opts: &GenerateOptions, rng: &mut Philox) -> u32 {
     }
     // Temperature + top-k.
     let inv_t = 1.0 / opts.temperature;
-    let mut scored: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (i, v * inv_t))
-        .collect();
+    let mut scored: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, &v)| (i, v * inv_t)).collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
     if opts.top_k > 0 {
         scored.truncate(opts.top_k);
