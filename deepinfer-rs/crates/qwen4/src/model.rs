@@ -103,7 +103,7 @@ pub struct Qwen4Model {
 }
 
 /// Reads a small tensor as f32 through the tier (norms, biases, tables).
-fn dequant_f32(tier: &WeightTier, span: &crate::tensors::TensorSpan) -> Result<Vec<f32>> {
+pub(crate) fn dequant_f32(tier: &WeightTier, span: &crate::tensors::TensorSpan) -> Result<Vec<f32>> {
     let r = Region::from_span(span)?;
     let mut out = vec![0.0f32; r.out_len * r.in_len];
     tier.dequant_region(&r, &mut out)?;
@@ -315,17 +315,26 @@ impl Qwen4Model {
     /// Warms the next token's data-dependent reads: the embedding row and
     /// the PLE n-gram table rows (both known the moment the token is sampled).
     pub fn prefetch_token_paths(&self, st: &SeqState, token: u32) {
+        let n_prev = self.cfg.ple.as_ref().map_or(0, |p| p.ngram - 1);
+        let skip = st.tokens.len().saturating_sub(n_prev);
+        let tail = &st.tokens[skip..];
+        self.prefetch_paths(tail, token);
+    }
+
+    /// The explicit-prev form: warms the embedding row and the PLE rows for
+    /// `token` against a caller-supplied tail (the speculative path drafts
+    /// tokens that are not in the sequence log yet). `prev_tail` ends at
+    /// the token right before `token`; the hash wants the n-1 previous
+    /// tokens newest-first.
+    pub fn prefetch_paths(&self, prev_tail: &[u32], token: u32) {
         self.tier.prefetch(&self.embed, token as usize, 1);
         if let (Some(p), Some(pw)) = (self.cfg.ple.as_ref(), self.ple.as_ref()) {
             let eos = p.eos;
             let n_prev = p.ngram - 1;
             let prev: Vec<Option<u32>> = (1..=n_prev)
-                .map(|back| st.tokens.len().checked_sub(back).and_then(|i| st.tokens.get(i)).copied())
-                .rev()
+                .map(|back| prev_tail.len().checked_sub(back).and_then(|i| prev_tail.get(i)).copied())
                 .collect();
             let rows = crate::ple::hash_rows(p, token, &prev, eos);
-            let mut out = vec![0.0f32; 0];
-            let _ = &mut out;
             for r in rows {
                 self.tier.prefetch(&pw.table, r as usize, 1);
             }
@@ -352,6 +361,34 @@ impl Qwen4Model {
     /// [`Error::DimensionMismatch`] / [`Error::CapacityExceeded`] when the
     /// context overflows; tier errors.
     pub fn forward(&self, st: &mut SeqState, new_tokens: &[u32], sc: &mut ModelScratch) -> Result<Vec<f32>> {
+        let out = self.forward_ex(st, new_tokens, sc, LogitsMode::Last)?;
+        Ok(out.logits_last)
+    }
+
+    /// The extended forward: how many positions' logits to compute, and
+    /// the final wide residuals (the MTP anchors) always captured.
+    ///
+    /// # Errors
+    /// As [`Qwen4Model::forward`].
+    pub fn forward_ex(
+        &self,
+        st: &mut SeqState,
+        new_tokens: &[u32],
+        sc: &mut ModelScratch,
+        mode: LogitsMode,
+    ) -> Result<ForwardOut> {
+        self.forward_inner(st, new_tokens, sc, mode)
+    }
+
+    /// The implementation (kept private so the doc entry stays on the
+    /// public wrappers).
+    fn forward_inner(
+        &self,
+        st: &mut SeqState,
+        new_tokens: &[u32],
+        sc: &mut ModelScratch,
+        mode: LogitsMode,
+    ) -> Result<ForwardOut> {
         ensure!(!new_tokens.is_empty(), InvalidArgument, "a forward needs at least one token");
         let t_count = new_tokens.len();
         let pos_start = st.tokens.len();
@@ -440,14 +477,52 @@ impl Qwen4Model {
             }
         }
 
-        // 3. The final hc mixer over the last token, then the lm head.
-        let last = &sc.res[(t_count - 1) * hcd..t_count * hcd];
-        sc.head.clear();
-        sc.head.resize(d, 0.0);
-        let mut inj = vec![0.0f32; self.cfg.hc];
-        self.head_mix.mix_chunk(&self.tier, last, self.cfg.rms_eps, &mut sc.head, &mut inj, &mut sc.hc)?;
-        let mut logits = vec![0.0f32; self.cfg.vocab];
-        self.tier.gemv_par(&self.lm_head, &sc.head, &mut logits)?;
-        Ok(logits)
+        // 3. The final wide residuals of every position — the MTP anchor
+        //    rows (h_nextn).
+        let h_all = sc.res[..t_count * hcd].to_vec();
+        let mut logits_all = Vec::new();
+        let mut logits_last = Vec::new();
+        let positions: Vec<usize> = match mode {
+            LogitsMode::None => Vec::new(),
+            LogitsMode::Last => vec![t_count - 1],
+            LogitsMode::All => (0..t_count).collect(),
+        };
+        for p in positions {
+            let last = &sc.res[p * hcd..(p + 1) * hcd];
+            sc.head.clear();
+            sc.head.resize(d, 0.0);
+            let mut inj = vec![0.0f32; self.cfg.hc];
+            self.head_mix.mix_chunk(&self.tier, last, self.cfg.rms_eps, &mut sc.head, &mut inj, &mut sc.hc)?;
+            let mut logits = vec![0.0f32; self.cfg.vocab];
+            self.tier.gemv_par(&self.lm_head, &sc.head, &mut logits)?;
+            if p + 1 == t_count {
+                logits_last = logits.clone();
+            }
+            logits_all.push(logits);
+        }
+        Ok(ForwardOut { logits_last, logits_all, h_all })
     }
+}
+
+/// How many positions of a chunk get their logits computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitsMode {
+    /// None — the state-only pass (the speculative replay).
+    None,
+    /// Only the last position (plain decode).
+    Last,
+    /// Every position (the speculative verify batch).
+    All,
+}
+
+/// The extended forward's result.
+#[derive(Debug, Default, Clone)]
+pub struct ForwardOut {
+    /// The last position's logits (empty in [`LogitsMode::None`]).
+    pub logits_last: Vec<f32>,
+    /// Per-position logits, ascending (empty unless [`LogitsMode::All`]).
+    pub logits_all: Vec<Vec<f32>>,
+    /// Every position's final wide residual `[T][hc * n_embd]` — the MTP
+    /// pairing rows `h_nextn`.
+    pub h_all: Vec<f32>,
 }

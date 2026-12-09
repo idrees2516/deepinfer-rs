@@ -175,11 +175,13 @@ pub struct Modules {
     pub qsa: bool,
     /// Layer 1 carries the PLE module.
     pub ple: bool,
+    /// `blk.4` carries the MTP head (a QSA block + `nextn.*`).
+    pub mtp: bool,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Modules { qsa: true, ple: true }
+        Modules { qsa: true, ple: true, mtp: false }
     }
 }
 
@@ -240,7 +242,10 @@ pub fn build_with(m: Modules) -> (Vec<u8>, u32) {
     kv(&mut w, "general.alignment", Val::U32(32));
     kv(&mut w, "qwen4exp.embedding_length", Val::U32(D as u32));
     kv(&mut w, "qwen4exp.vocab_size", Val::U32(VOCAB));
-    kv(&mut w, "qwen4exp.block_count", Val::U32(4));
+    kv(&mut w, "qwen4exp.block_count", Val::U32(if m.mtp { 5 } else { 4 }));
+    if m.mtp {
+        kv(&mut w, "qwen4exp.nextn_predict_layers", Val::U32(1));
+    }
     kv(&mut w, "qwen4exp.context_length", Val::U32(512));
     kv(&mut w, "qwen4exp.attention.head_count", Val::U32(HEADS as u32));
     kv(&mut w, "qwen4exp.attention.head_count_kv", Val::U32(KVH as u32));
@@ -252,7 +257,19 @@ pub fn build_with(m: Modules) -> (Vec<u8>, u32) {
     kv(
         &mut w,
         "qwen4exp.attention.recurrent_layers",
-        Val::U32Arr(if m.qsa { vec![1, 1, 1, 0] } else { vec![1, 1, 1, 1] }),
+        Val::U32Arr(if m.qsa {
+            if m.mtp {
+                vec![1, 1, 1, 0, 0]
+            } else {
+                vec![1, 1, 1, 0]
+            }
+        } else {
+            if m.mtp {
+                vec![1, 1, 1, 1, 0]
+            } else {
+                vec![1, 1, 1, 1]
+            }
+        }),
     );
     kv(&mut w, "qwen4exp.full_attention_interval", Val::U32(4));
     kv(&mut w, "qwen4exp.ssm.conv_kernel", Val::U32(4));
@@ -268,7 +285,15 @@ pub fn build_with(m: Modules) -> (Vec<u8>, u32) {
     kv(
         &mut w,
         "qwen4exp.attention.compress_ratios",
-        Val::U32Arr(if m.qsa { vec![0, 0, 0, 4] } else { vec![0, 0, 0, 0] }),
+        Val::U32Arr(if m.qsa {
+            if m.mtp {
+                vec![0, 0, 0, 4, 4]
+            } else {
+                vec![0, 0, 0, 4]
+            }
+        } else {
+            vec![0, 0, 0, 0]
+        }),
     );
     kv(&mut w, "qwen4exp.expert_count", Val::U32(NEXP as u32));
     kv(&mut w, "qwen4exp.expert_used_count", Val::U32(2));
@@ -365,6 +390,42 @@ pub fn build_with(m: Modules) -> (Vec<u8>, u32) {
             t(&mut w, n("ple_norm_conv.weight"), vec![HCD], 54);
             t(&mut w, n("ple_conv1d.weight"), vec![3, HCD], 55);
         }
+    }
+    if m.mtp {
+        // The MTP block at blk.4: a QSA layer + the nextn projection and
+        // its own head mixer (the shape grammar of the real file).
+        debug_assert!(m.qsa, "the synthetic MTP block is a QSA layer");
+        let n = |p: &str| format!("blk.4.{p}");
+        t(&mut w, n("hc_attn_norm.weight"), vec![HCD], 200);
+        t(&mut w, n("hc_attn_down_inject.weight"), vec![HCD, LR + HC], 201);
+        t(&mut w, n("hc_attn_up.weight"), vec![LR, HCD], 202);
+        t(&mut w, n("hc_ffn_norm.weight"), vec![HCD], 203);
+        t(&mut w, n("hc_ffn_down_inject.weight"), vec![HCD, LR + HC], 204);
+        t(&mut w, n("hc_ffn_up.weight"), vec![LR, HCD], 205);
+        t(&mut w, n("attn_q.weight"), vec![D, 2 * HEADS * HD], 206);
+        t(&mut w, n("attn_k.weight"), vec![D, KVH * HD], 207);
+        t(&mut w, n("attn_v.weight"), vec![D, KVH * HD], 208);
+        t(&mut w, n("attn_output.weight"), vec![HEADS * HD, D], 209);
+        t(&mut w, n("attn_q_norm.weight"), vec![HD], 210);
+        t(&mut w, n("attn_k_norm.weight"), vec![HD], 211);
+        t(&mut w, n("indexer.q_proj.weight"), vec![D, IDXH * IDX], 212);
+        t(&mut w, n("indexer.k_proj.weight"), vec![D, IDX], 213);
+        t(&mut w, n("indexer.q_norm.weight"), vec![IDX], 214);
+        t(&mut w, n("indexer.k_norm.weight"), vec![IDX], 215);
+        t(&mut w, n("ffn_gate_inp.weight"), vec![D, NEXP], 216);
+        t(&mut w, n("ffn_gate_exps.weight"), vec![D, NFF, NEXP], 217);
+        t(&mut w, n("ffn_up_exps.weight"), vec![D, NFF, NEXP], 218);
+        t(&mut w, n("ffn_down_exps.weight"), vec![NFF, D, NEXP], 219);
+        t(&mut w, n("ffn_gate_inp_shexp.weight"), vec![D], 220);
+        t(&mut w, n("ffn_gate_shexp.weight"), vec![D, NFF], 221);
+        t(&mut w, n("ffn_up_shexp.weight"), vec![D, NFF], 222);
+        t(&mut w, n("ffn_down_shexp.weight"), vec![NFF, D], 223);
+        t(&mut w, n("nextn.eh_proj.weight"), vec![2 * D, D], 224);
+        t(&mut w, n("nextn.enorm.weight"), vec![D], 225);
+        t(&mut w, n("nextn.hnorm.weight"), vec![HCD], 226);
+        t(&mut w, n("nextn.hc_head_norm.weight"), vec![HCD], 227);
+        t(&mut w, n("nextn.hc_head_down.weight"), vec![HCD, LR], 228);
+        t(&mut w, n("nextn.hc_head_up.weight"), vec![LR, HCD], 229);
     }
     (w.bytes(), VOCAB)
 }

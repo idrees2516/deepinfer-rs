@@ -39,12 +39,17 @@
 //!
 //! Storage tier ([`tier`]): GGUF tensors are block-quantized (K-quants,
 //! Q8_0, IQ4_NL, … via `deepinfer-strata`'s reference dequantizers).
-//! The tier caches **block-aligned pages** (~64 KiB) in a bounded LRU
-//! (byte budget), serves quantized GEMV (dequant-in-loop, deterministic
-//! per-row accumulation, optionally parallel over disjoint rows), row
-//! gathers for the embedding / engram / lm-head and whole-region f32
-//! dequant for prefill GEMMs. A region can be **pinned** (the lm head
-//! stays resident, like llama.cpp keeping it in RAM).
+//! The tier caches **block-aligned pages** (~64 KiB) under a CLOCK /
+//! second-chance policy (the decode sweep is cyclic; the reference bit
+//! protects the dense working set), serves quantized GEMV
+//! (dequant-in-loop, deterministic per-row accumulation, optionally
+//! parallel over disjoint rows), row gathers for the embedding / engram
+//! (an exact-length row cache — a 64 B engram row never pulls a 64 KiB
+//! page), and whole-region f32 dequant for prefill GEMMs. A region can
+//! be **pinned** (the lm head stays resident, like llama.cpp keeping it
+//! in RAM). Routed MoE experts ride a dedicated **expert-slab cache**
+//! with frequency admission above the pages. The MTP head ([`mtp`])
+//! drives speculative decoding off the same tier.
 //!
 //! Determinism: every kernel accumulates in a fixed sequential order
 //! per output element; parallelism splits only disjoint output rows, so
@@ -63,6 +68,7 @@ pub mod gdn;
 pub mod hc;
 pub mod model;
 pub mod moe;
+pub mod mtp;
 pub mod ple;
 pub mod qsa;
 pub mod requant;

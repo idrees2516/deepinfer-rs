@@ -4,11 +4,12 @@
 //! scalar router — exactly `build_moe_ffn(… SOFTMAX …)` +
 //! the Qwen3Next shared-expert wiring.
 //!
-//! Expert weights stream through the tier as per-expert sub-regions (the
-//! LRU keeps the hot experts of recent tokens resident — the MFlashKV
-//! slot-cache pattern over the most abundant storage). Prefill keeps the
-//! same per-(token, expert) order as decode, so both paths are
-//! bit-identical per call.
+//! Expert weights stream through the tier as per-expert sub-regions:
+//! routing notes each expert in the admission sketch and the prefetch
+//! lane either admits it to the slab cache (re-selected = hot) or warms
+//! its pages as a CLOCK transient — the expert-locality tier over the
+//! most abundant storage. Prefill keeps the same per-(token, expert)
+//! order as decode, so both paths are bit-identical per call.
 
 use deepinfer_core::{ensure, Result};
 
@@ -174,25 +175,26 @@ pub fn forward_chunk(
     for t in 0..t_count {
         let xt = &x[t * d..(t + 1) * d];
         let r = route(&s.logits[t * cfg.n_expert..(t + 1) * cfg.n_expert], cfg.n_expert_used);
-        // Expert streaming: warm the routed experts' pages while the
-        // earlier experts of this token compute.
+        // Expert streaming: note the routed experts and warm them (slab
+        // for the hot ones, pages for the transients) while the earlier
+        // experts of this token compute.
         let n_ff = cfg.n_ff_exp;
         for &e in &r.experts {
             let gu = w.gate_up_exps.as_ref().map(|r| r.sub_rows(e * 2 * n_ff, 2 * n_ff)).transpose().ok().flatten();
             if let Some(g) = gu {
-                tier.prefetch(&g, 0, g.out_len);
+                tier.prefetch_expert(&g);
             } else {
                 let g = w.gate_exps.as_ref().map(|r| r.sub_rows(e * n_ff, n_ff)).transpose().ok().flatten();
                 let u = w.up_exps.as_ref().map(|r| r.sub_rows(e * n_ff, n_ff)).transpose().ok().flatten();
                 if let Some(g) = g {
-                    tier.prefetch(&g, 0, g.out_len);
+                    tier.prefetch_expert(&g);
                 }
                 if let Some(u) = u {
-                    tier.prefetch(&u, 0, u.out_len);
+                    tier.prefetch_expert(&u);
                 }
             }
             if let Ok(dn) = w.down_exps.sub_rows(e * cfg.n_embd, cfg.n_embd) {
-                tier.prefetch(&dn, 0, dn.out_len);
+                tier.prefetch_expert(&dn);
             }
         }
         let mut acc = vec![0.0f32; d];

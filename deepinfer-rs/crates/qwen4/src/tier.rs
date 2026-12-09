@@ -14,6 +14,20 @@
 //! accumulation per output row. [`WeightTier::gemv_par`] and
 //! [`dequant_region_par`] split only disjoint rows over the global pool,
 //! so results are bit-identical to the sequential forms.
+//!
+//! Two dedicated caches ride above the page cache, each with its own
+//! byte budget, so their traffic never evicts the cyclic dense sweep the
+//! CLOCK protects:
+//!
+//! * The **expert-slab cache** ([`ExpertCache`]): a routed MoE expert as
+//!   one resident slab (its whole sub-region, ~1.8 MB) under an LRU byte
+//!   budget — read exactly once (sequentially), never through the pages,
+//!   so the re-selected working set stays resident and the churn stops
+//!   evicting the dense sweep. GEMV reads a slab like a pinned region.
+//! * The **row cache** ([`RowCache`]): n-gram table / embedding rows as
+//!   single rows (~64 B for an IQ4_NL engram row) — a row gather no
+//!   longer pulls a whole 64 KiB page per 64 B row, and hot n-grams hit
+//!   RAM.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -28,6 +42,21 @@ use crate::tensors::TensorSpan;
 
 /// Target page size (~64 KiB of quant bytes per LRU page).
 const PAGE_TARGET: usize = 64 * 1024;
+
+/// The largest row a [`RowCache`]d region may have (an IQ4_NL engram row
+/// is 64 B, a Q8_0 embedding row ~2 KB; dense matrices are far above and
+/// keep the page path).
+const ROW_CACHE_MAX: usize = 16 * 1024;
+
+/// The largest row count a [`PrefetchKind::Rows`] task may carry — row
+/// tables are gathered a few rows at a time; a whole-region task (the
+/// dense layer sweep, the experts) is a matrix read that belongs on the
+/// page path no matter how small its rows are.
+const ROW_PREFETCH_MAX: usize = 64;
+
+/// The heat sketch halves this many notes after the last halving (an
+/// approximate decay so a hot expert cools off when routing shifts).
+const EXPERT_HEAT_HALVE: u64 = 1 << 18;
 
 /// A lightweight handle to one matrix (or row block of one) in a shard:
 /// where it is, its quant type and its row geometry.
@@ -61,6 +90,19 @@ impl Region {
         let out_len = span.out_len() as usize;
         ensure!(out_len > 0, InvalidArgument, "a region needs at least one row");
         Region::new(span.shard, span.start, span.len, ty, in_len, out_len)
+    }
+
+    /// The width of one row in bytes.
+    #[must_use]
+    pub fn row_bytes(&self) -> u64 {
+        self.len / self.out_len as u64
+    }
+
+    /// Whether single-row gathers of this region should go through the
+    /// [`RowCache`] (small rows: the engram table, the embedding).
+    #[must_use]
+    pub fn row_cacheable(&self) -> bool {
+        self.row_bytes() as usize <= ROW_CACHE_MAX && self.out_len > 1
     }
 
     /// Validates the geometry (block multiples and byte size) — every
@@ -192,6 +234,122 @@ impl Cache {
     }
 }
 
+/// The expert-slab cache: routed MoE experts resident as whole-region
+/// slabs, LRU-ordered. A slab serves GEMV exactly like a pinned region
+/// (every block, one buffer), is read exactly once (the prefetch worker
+/// prewarms it or the compute admits it on first touch), and its traffic
+/// never touches the page cache.
+struct ExpertCache {
+    map: HashMap<RegionId, Page>,
+    lru: VecDeque<RegionId>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl ExpertCache {
+    fn new() -> ExpertCache {
+        ExpertCache { map: HashMap::new(), lru: VecDeque::new(), bytes: 0, budget: 0 }
+    }
+
+    fn get(&mut self, id: &RegionId) -> Option<Page> {
+        let p = self.map.get(id)?;
+        if let Some(pos) = self.lru.iter().position(|x| x == id) {
+            self.lru.remove(pos);
+            self.lru.push_back(*id);
+        }
+        Some(Arc::clone(p))
+    }
+
+    fn insert(&mut self, id: RegionId, data: Page, evictions: &mut usize) {
+        let n = data.len();
+        if self.budget == 0 || n > self.budget || self.map.contains_key(&id) {
+            return;
+        }
+        while self.bytes + n > self.budget {
+            let Some(v) = self.lru.pop_front() else { return };
+            if let Some(p) = self.map.remove(&v) {
+                self.bytes -= p.len();
+                *evictions += 1;
+            }
+        }
+        self.bytes += n;
+        self.lru.push_back(id);
+        self.map.insert(id, data);
+    }
+}
+
+/// The approximate frequency sketch that gates expert admission: notes
+/// per region, halved every [`EXPERT_HEAT_HALVE`] notes so heat decays.
+struct Heat {
+    counts: HashMap<RegionId, u8>,
+    notes: u64,
+}
+
+impl Heat {
+    fn new() -> Heat {
+        Heat { counts: HashMap::new(), notes: 0 }
+    }
+
+    fn note(&mut self, id: RegionId) {
+        let c = self.counts.entry(id).or_insert(0);
+        *c = (*c).saturating_add(1);
+        self.notes += 1;
+        if self.notes >= EXPERT_HEAT_HALVE {
+            self.notes = 0;
+            self.counts.retain(|_, c| {
+                *c /= 2;
+                *c > 0
+            });
+        }
+    }
+
+    fn known(&self, id: &RegionId) -> bool {
+        self.counts.contains_key(id)
+    }
+}
+
+/// The row cache: single rows of small-row regions (the engram n-gram
+/// table, the embedding) resident as raw quant bytes — a row gather
+/// reads exactly its own bytes from storage, never a whole page.
+struct RowCache {
+    map: HashMap<(RegionId, u64), Arc<Vec<u8>>>,
+    lru: VecDeque<(RegionId, u64)>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl RowCache {
+    fn new() -> RowCache {
+        RowCache { map: HashMap::new(), lru: VecDeque::new(), bytes: 0, budget: 0 }
+    }
+
+    fn get(&mut self, key: (RegionId, u64)) -> Option<Arc<Vec<u8>>> {
+        let p = self.map.get(&key)?;
+        if let Some(pos) = self.lru.iter().position(|x| *x == key) {
+            self.lru.remove(pos);
+            self.lru.push_back(key);
+        }
+        Some(Arc::clone(p))
+    }
+
+    fn insert(&mut self, key: (RegionId, u64), data: Arc<Vec<u8>>, evictions: &mut usize) {
+        let n = data.len();
+        if self.budget == 0 || n > self.budget || self.map.contains_key(&key) {
+            return;
+        }
+        while self.bytes + n > self.budget {
+            let Some(v) = self.lru.pop_front() else { return };
+            if let Some(p) = self.map.remove(&v) {
+                self.bytes -= p.len();
+                *evictions += 1;
+            }
+        }
+        self.bytes += n;
+        self.lru.push_back(key);
+        self.map.insert(key, data);
+    }
+}
+
 /// Tier counters (snapshot via [`WeightTier::stats`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TierStats {
@@ -209,6 +367,22 @@ pub struct TierStats {
     pub cached: usize,
     /// Distinct LRU pages resident.
     pub pages: usize,
+    /// Expert-slab hits.
+    pub expert_hits: usize,
+    /// Expert-slab misses (a routed expert absent from the slab cache).
+    pub expert_misses: usize,
+    /// Expert slabs evicted for budget.
+    pub expert_evictions: usize,
+    /// Bytes of expert slabs resident.
+    pub expert_cached: usize,
+    /// Row-cache hits.
+    pub row_hits: usize,
+    /// Row-cache misses.
+    pub row_misses: usize,
+    /// Rows evicted for budget.
+    pub row_evictions: usize,
+    /// Bytes of cached rows resident.
+    pub row_cached: usize,
 }
 
 struct Inner {
@@ -220,11 +394,34 @@ struct Inner {
     misses: Mutex<usize>,
     evictions: Mutex<usize>,
     bytes_read: Mutex<u64>,
+    /// The expert-slab cache (its own budget, above the page cache).
+    expert: Mutex<ExpertCache>,
+    /// The expert admission sketch.
+    heat: Mutex<Heat>,
+    expert_hits: Mutex<usize>,
+    expert_misses: Mutex<usize>,
+    expert_evictions: Mutex<usize>,
+    /// The row cache for small-row regions (engram, embedding).
+    rows: Mutex<RowCache>,
+    row_hits: Mutex<usize>,
+    row_misses: Mutex<usize>,
+    row_evictions: Mutex<usize>,
     /// The async prefetch lane (the MFlashKV read-ahead): a queue of
     /// region reads a background worker warms into the CLOCK cache
     /// while the compute threads crunch the current block.
     prefetch: Mutex<VecDeque<PrefetchTask>>,
     prefetched: Mutex<u64>,
+}
+
+/// What the prefetch worker should warm a task into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefetchKind {
+    /// Whole pages through the CLOCK cache (the dense sweep).
+    Pages,
+    /// Single rows into the row cache (small-row regions).
+    Rows,
+    /// A whole-region expert slab (admission-checked at execute time).
+    Expert,
 }
 
 /// One background read task: every page of a region's rows.
@@ -236,6 +433,7 @@ struct PrefetchTask {
     out_len: usize,
     row_off: usize,
     rows: usize,
+    kind: PrefetchKind,
 }
 
 /// The out-of-core store. Clone-cheap (an `Arc` inside); the model owns one
@@ -267,6 +465,15 @@ impl WeightTier {
             misses: Mutex::new(0),
             evictions: Mutex::new(0),
             bytes_read: Mutex::new(0),
+            expert: Mutex::new(ExpertCache::new()),
+            heat: Mutex::new(Heat::new()),
+            expert_hits: Mutex::new(0),
+            expert_misses: Mutex::new(0),
+            expert_evictions: Mutex::new(0),
+            rows: Mutex::new(RowCache::new()),
+            row_hits: Mutex::new(0),
+            row_misses: Mutex::new(0),
+            row_evictions: Mutex::new(0),
             prefetch: Mutex::new(VecDeque::new()),
             prefetched: Mutex::new(0),
         });
@@ -281,8 +488,14 @@ impl WeightTier {
     /// Enqueues a background read of a region's rows `[row_off, row_off +
     /// rows)` — the prefetch worker warms their pages into the cache.
     /// Values are untouched: the compute path reads exactly the same pages
-    /// whether or not they were prefetched.
+    /// whether or not they were prefetched. Small-row regions (the engram
+    /// table, the embedding) warm the row cache instead of pages.
     pub fn prefetch(&self, region: &Region, row_off: usize, rows: usize) {
+        let kind = if region.row_cacheable() && rows <= ROW_PREFETCH_MAX && self.row_budget() > 0 {
+            PrefetchKind::Rows
+        } else {
+            PrefetchKind::Pages
+        };
         let task = PrefetchTask {
             id: RegionId { shard: region.shard, start: region.start, len: region.len },
             ty: region.ty,
@@ -290,12 +503,78 @@ impl WeightTier {
             out_len: region.out_len,
             row_off,
             rows,
+            kind,
         };
         if let Ok(mut q) = self.inner.prefetch.lock() {
             if q.len() < 4096 {
                 q.push_back(task);
             }
         }
+    }
+
+    /// Notes a routed expert (the admission sketch) and enqueues its whole
+    /// sub-region: the worker admits it to the expert-slab cache when the
+    /// sketch says it is hot (re-selected), else warms its pages as a
+    /// transient under the CLOCK. GEMV then reads either the slab (like a
+    /// pinned region) or the warmed pages — identical values either way.
+    pub fn prefetch_expert(&self, region: &Region) {
+        {
+            let mut h = self.inner.heat.lock().unwrap_or_else(|p| p.into_inner());
+            h.note(RegionId { shard: region.shard, start: region.start, len: region.len });
+        }
+        let task = PrefetchTask {
+            id: RegionId { shard: region.shard, start: region.start, len: region.len },
+            ty: region.ty,
+            in_len: region.in_len,
+            out_len: region.out_len,
+            row_off: 0,
+            rows: region.out_len,
+            kind: PrefetchKind::Expert,
+        };
+        if let Ok(mut q) = self.inner.prefetch.lock() {
+            if q.len() < 4096 {
+                q.push_back(task);
+            }
+        }
+    }
+
+    /// The expert-slab cache budget in bytes (0 disables slabs; routed
+    /// experts then run entirely through the page cache).
+    pub fn set_expert_budget(&self, bytes: usize) {
+        let mut ex = self.inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+        if bytes < ex.bytes {
+            let mut ev = self.inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner());
+            while ex.bytes > bytes {
+                let Some(v) = ex.lru.pop_front() else { break };
+                if let Some(p) = ex.map.remove(&v) {
+                    ex.bytes -= p.len();
+                    *ev += 1;
+                }
+            }
+        }
+        ex.budget = bytes;
+    }
+
+    /// The row-cache budget in bytes (0 disables; row gathers then run
+    /// through the page cache).
+    pub fn set_row_budget(&self, bytes: usize) {
+        let mut rc = self.inner.rows.lock().unwrap_or_else(|p| p.into_inner());
+        if bytes < rc.bytes {
+            let mut ev = self.inner.row_evictions.lock().unwrap_or_else(|p| p.into_inner());
+            while rc.bytes > bytes {
+                let Some(v) = rc.lru.pop_front() else { break };
+                if let Some(p) = rc.map.remove(&v) {
+                    rc.bytes -= p.len();
+                    *ev += 1;
+                }
+            }
+        }
+        rc.budget = bytes;
+    }
+
+    /// The row-cache budget (a region gathers rows only while it is on).
+    fn row_budget(&self) -> usize {
+        self.inner.rows.lock().unwrap_or_else(|p| p.into_inner()).budget
     }
 
     /// Pages warmed by the prefetch lane (stats).
@@ -315,6 +594,8 @@ impl WeightTier {
     pub fn stats(&self) -> TierStats {
         let c = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
         let pinned = self.inner.pinned.lock().unwrap_or_else(|p| p.into_inner());
+        let ex = self.inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+        let rc = self.inner.rows.lock().unwrap_or_else(|p| p.into_inner());
         TierStats {
             hits: *self.inner.hits.lock().unwrap_or_else(|p| p.into_inner()),
             misses: *self.inner.misses.lock().unwrap_or_else(|p| p.into_inner()),
@@ -323,6 +604,14 @@ impl WeightTier {
             pinned: pinned.values().map(|p| p.len()).sum(),
             cached: c.bytes,
             pages: c.map.len(),
+            expert_hits: *self.inner.expert_hits.lock().unwrap_or_else(|p| p.into_inner()),
+            expert_misses: *self.inner.expert_misses.lock().unwrap_or_else(|p| p.into_inner()),
+            expert_evictions: *self.inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner()),
+            expert_cached: ex.bytes,
+            row_hits: *self.inner.row_hits.lock().unwrap_or_else(|p| p.into_inner()),
+            row_misses: *self.inner.row_misses.lock().unwrap_or_else(|p| p.into_inner()),
+            row_evictions: *self.inner.row_evictions.lock().unwrap_or_else(|p| p.into_inner()),
+            row_cached: rc.bytes,
         }
     }
 
@@ -387,6 +676,22 @@ impl WeightTier {
                 return (Arc::clone(p), 0, usize::MAX);
             }
         }
+        // Routed experts serve from their slab — one sequential read on
+        // first touch (whoever arrives first, the prefetch worker or the
+        // compute), and expert traffic never touches the page cache.
+        {
+            let routed = {
+                let h = self.inner.heat.lock().unwrap_or_else(|p| p.into_inner());
+                h.known(&id)
+            };
+            if routed {
+                if let Some(p) = self.slab_of(&id) {
+                    *self.inner.expert_hits.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                    return (p, 0, usize::MAX);
+                }
+                *self.inner.expert_misses.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            }
+        }
         let page_idx = (block / bpp) as u32;
         let key = PageKey { region: id, page: page_idx };
         {
@@ -416,6 +721,34 @@ impl WeightTier {
         let _ = ty;
         let covers = bpp.min(p.len() / bb.max(1));
         (p, page_idx as usize * bpp, covers)
+    }
+
+    /// The slab of a routed expert: the resident slab if there is one, else
+    /// (budget permitting) one synchronous whole-region read admitted to
+    /// the cache. `None` when the slab budget is off or too small.
+    fn slab_of(&self, id: &RegionId) -> Option<Page> {
+        let need = id.len as usize;
+        {
+            let mut ex = self.inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+            if ex.budget == 0 || need > ex.budget {
+                return None;
+            }
+            if let Some(p) = ex.get(id) {
+                return Some(p);
+            }
+        }
+        let mut buf = vec![0u8; need];
+        if self.inner.files[id.shard].read_exact_at(&mut buf, id.start).is_err() {
+            return None;
+        }
+        *self.inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += need as u64;
+        let p = Page::new(buf);
+        {
+            let mut ex = self.inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ev = self.inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner());
+            ex.insert(*id, Arc::clone(&p), &mut ev);
+        }
+        Some(p)
     }
 
     /// Quantized GEMV: `y = W x` over the region's rows (`W` is `[out, in]`,
@@ -602,6 +935,9 @@ impl WeightTier {
 
     /// Gathers `rows.len()` rows of the region into `out` (row-major,
     /// `rows.len() * in_len` values) — the embedding / engram lookup.
+    /// Small-row regions read through the row cache: one exact-length
+    /// read per missing row (an engram row is 64 B — a page gather would
+    /// pull 64 KiB for it), and repeated n-grams hit RAM.
     ///
     /// # Errors
     /// [`Error::InvalidArgument`] on an out-of-range row;
@@ -615,6 +951,9 @@ impl WeightTier {
             rows.len(),
             in = region.in_len
         );
+        if region.row_cacheable() && self.row_budget() > 0 {
+            return self.gather_rows_cached(region, rows, out);
+        }
         let bpr = region.blocks_per_row();
         let bb = region.block_bytes();
         let vpb = region.ty.elements_per_block();
@@ -640,6 +979,61 @@ impl WeightTier {
                     continue;
                 }
                 block_buf.copy_from_slice(&p[off..off + bb]);
+                region.ty.dequant_row(&block_buf, &mut val, vpb as u64)?;
+                dchunk.copy_from_slice(&val);
+            }
+        }
+        Ok(())
+    }
+
+    /// The row-cache gather: each row resident as raw quant bytes, exact
+    /// reads on miss. Bit-identical to the page path (the same bytes,
+    /// dequantized by the same block loop).
+    fn gather_rows_cached(&self, region: &Region, rows: &[u64], out: &mut [f32]) -> Result<()> {
+        let rb = region.row_bytes() as usize;
+        let id = RegionId { shard: region.shard, start: region.start, len: region.len };
+        let vpb = region.ty.elements_per_block();
+        let bb = region.block_bytes();
+        let mut block_buf = vec![0u8; bb];
+        let mut val = vec![0.0f32; vpb];
+        for (i, &r) in rows.iter().enumerate() {
+            ensure!(
+                r < region.out_len as u64,
+                InvalidArgument,
+                "gather row {r} leaves the region's {out} rows",
+                out = region.out_len
+            );
+            let key = (id, r);
+            let bytes = {
+                let mut rc = self.inner.rows.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(b) = rc.get(key) {
+                    *self.inner.row_hits.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                    b
+                } else {
+                    *self.inner.row_misses.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                    drop(rc);
+                    let mut buf = vec![0u8; rb];
+                    self.inner.files[region.shard]
+                        .read_exact_at(&mut buf, region.start + r * rb as u64)
+                        .map_err(|e| Error::Io(format!("tier row read: {e}")))?;
+                    let b = Arc::new(buf);
+                    {
+                        let mut rc = self.inner.rows.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut ev = self.inner.row_evictions.lock().unwrap_or_else(|p| p.into_inner());
+                        rc.insert(key, Arc::clone(&b), &mut ev);
+                    }
+                    *self.inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += rb as u64;
+                    b
+                }
+            };
+            let dst = &mut out[i * region.in_len..(i + 1) * region.in_len];
+            for (b, dchunk) in dst.chunks_mut(vpb).enumerate() {
+                let off = b * bb;
+                if off + bb > bytes.len() {
+                    dchunk.fill(0.0);
+                    continue;
+                }
+                block_buf.copy_from_slice(&bytes[off..off + bb]);
                 region.ty.dequant_row(&block_buf, &mut val, vpb as u64)?;
                 dchunk.copy_from_slice(&val);
             }
@@ -701,8 +1095,10 @@ pub fn gemm_nt_par(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Result
 }
 
 /// The prefetch worker: polls the queue (2 ms), warms pages through the
-/// normal page path (CLOCK cache, hit/miss stats), exits when its tier is
-/// gone. Holds only a `Weak` between tasks so the tier can drop.
+/// normal page path (CLOCK cache, hit/miss stats), admits hot routed
+/// experts to the slab cache, fills single rows of small-row regions,
+/// exits when its tier is gone. Holds only a `Weak` between tasks so the
+/// tier can drop.
 fn prefetch_worker(weak: Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
@@ -722,17 +1118,83 @@ fn prefetch_worker(weak: Weak<Inner>) {
             out_len: task.out_len,
         };
         let end = task.rows.min(region.out_len.saturating_sub(task.row_off));
-        if end > 0 {
-            let bpr = region.blocks_per_row();
-            let bpp = region.blocks_per_page();
-            let bb = region.block_bytes();
-            let first = task.row_off * bpr;
-            let last = (task.row_off + end) * bpr;
-            let mut block = first;
-            while block < last {
-                let (_p, _first, count) = WeightTier::page_of(&tier, task.id, block, region.start, bpp, bb, region.ty);
-                *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-                block += count.max(1);
+        if end == 0 {
+            continue;
+        }
+        match task.kind {
+            PrefetchKind::Pages => {
+                let bpr = region.blocks_per_row();
+                let bpp = region.blocks_per_page();
+                let bb = region.block_bytes();
+                let first = task.row_off * bpr;
+                let last = (task.row_off + end) * bpr;
+                let mut block = first;
+                while block < last {
+                    let (_p, _first, count) =
+                        WeightTier::page_of(&tier, task.id, block, region.start, bpp, bb, region.ty);
+                    *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                    block += count.max(1);
+                }
+            }
+            PrefetchKind::Rows => {
+                // Warm exact rows (a miss later re-reads the same bytes —
+                // values are untouched by warming).
+                let rb = region.row_bytes() as usize;
+                for r in task.row_off as u64..(task.row_off + end) as u64 {
+                    let mut buf = vec![0u8; rb];
+                    if tier.inner.files[region.shard].read_exact_at(&mut buf, region.start + r * rb as u64).is_err() {
+                        continue;
+                    }
+                    let b = Arc::new(buf);
+                    let mut rc = inner.rows.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut ev = inner.row_evictions.lock().unwrap_or_else(|p| p.into_inner());
+                    let already = rc.map.contains_key(&(task.id, r));
+                    rc.insert((task.id, r), b, &mut ev);
+                    drop(rc);
+                    if !already {
+                        *inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += rb as u64;
+                    }
+                }
+                *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += end as u64;
+            }
+            PrefetchKind::Expert => {
+                // Prewarm: an expert that fits the slab budget streams in
+                // as one slab ahead of the compute (the compute's own
+                // slab-on-first-touch covers the laggards — either way a
+                // routed expert is read exactly once, sequentially).
+                let fits = {
+                    let ex = inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+                    ex.budget >= region.len as usize && ex.budget > 0
+                };
+                if fits {
+                    let already = {
+                        let ex = inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+                        ex.map.contains_key(&task.id)
+                    };
+                    if !already {
+                        let mut buf = vec![0u8; region.len as usize];
+                        if tier.inner.files[region.shard].read_exact_at(&mut buf, region.start).is_ok() {
+                            *inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += region.len;
+                            let mut ex = inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut ev = inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner());
+                            ex.insert(task.id, Arc::new(buf), &mut ev);
+                        }
+                    }
+                    *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                } else {
+                    let bpr = region.blocks_per_row();
+                    let bpp = region.blocks_per_page();
+                    let bb = region.block_bytes();
+                    let first = task.row_off * bpr;
+                    let last = (task.row_off + end) * bpr;
+                    let mut block = first;
+                    while block < last {
+                        let (_p, _first, count) =
+                            WeightTier::page_of(&tier, task.id, block, region.start, bpp, bb, region.ty);
+                        *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                        block += count.max(1);
+                    }
+                }
             }
         }
     }

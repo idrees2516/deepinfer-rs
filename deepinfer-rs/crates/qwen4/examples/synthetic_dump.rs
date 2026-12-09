@@ -14,8 +14,9 @@ fn main() -> Result<()> {
     let path = args.next().unwrap_or_else(|| "/tmp/tiny-qwen4exp.gguf".to_string());
     let variant = args.next().unwrap_or_default();
     let modules = match variant.as_str() {
-        "gdn" => Modules { qsa: false, ple: false },
-        "gdn-qsa" => Modules { qsa: true, ple: false },
+        "gdn" => Modules { qsa: false, ple: false, mtp: false },
+        "gdn-qsa" => Modules { qsa: true, ple: false, mtp: false },
+        "mtp" => Modules { qsa: true, ple: true, mtp: true },
         _ => Modules::default(),
     };
     let vocab = if variant.is_empty() {

@@ -12,7 +12,8 @@ use deepinfer_qwen4::engine::{GenerateOptions, LoadOptions, Qwen4Engine};
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: compare_tokens <model.gguf>");
     let prompts = ["hello world", "the quick", "zebra 42", "abc def ghi jkl", "x"];
-    let opts = LoadOptions { ple_table: None, cache_budget: 256 << 20, context: 512, pin_head: true };
+    let opts =
+        LoadOptions { ple_table: None, cache_budget: 256 << 20, context: 512, pin_head: true, ..Default::default() };
     for p in prompts {
         let mut engine = Qwen4Engine::load(&path, &opts)?;
         let ids = engine.tok.encode(p)?;

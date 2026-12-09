@@ -57,17 +57,45 @@ MFlashKV's storage hierarchy applied to model weights:
   under which an LRU evicts exactly the next-needed page; the reference
   bit protects the swept working set and only transient pages (cold
   experts, one-off gathers) fall off.
+* **The expert-slab cache** (its own byte budget above the pages): a
+  routed MoE expert as one resident slab — GEMV reads it exactly like a
+  pinned region. A routed expert is read **exactly once**, sequentially
+  (the prefetch worker prewarms it, or the compute's slab-on-first-touch
+  admits it — the LRU byte budget manages residency), so the ~576 MB/token
+  churn of top-8-of-256 routing stops re-reading cold experts and stops
+  evicting the dense sweep: the expert-locality tier.
+* **The row cache** (engram / embedding rows): an n-gram table row is
+  64 B of IQ4_NL — a page-granular gather pulls a whole 64 KiB page per
+  row (a 1024× over-read, up to 1 MiB/token). The row cache gathers
+  exact-length rows and keeps the hot n-grams resident; the `--ple` swap
+  still trades the whole table's precision, and the row path serves any
+  of them.
 * **Pinned residency** for the lm head (read every token; a 470 MB Q6_K
   head stays resident like llama.cpp's `-ot output=CPU`).
 * **The async prefetch lane** (a worker thread + queue): the layer sweep is
   deterministic — layer `il+1`'s dense weights stream in while `il`
   computes; the MoE stage streams the routed experts the moment the router
-  picks them; the engine warms the next token's embedding row and Engram
-  rows the moment it samples the token. Values are untouched — the compute
-  path reads the same pages whether or not they were prefetched.
+  picks them (noted in the admission sketch — a hot expert warms as a
+  slab, a cold one as transient pages); the engine warms the next token's
+  embedding row and Engram rows the moment it samples the token, and the
+  speculative path warms every draft's paths as it drafts them. Values are
+  untouched — the compute path reads the same bytes whether or not they
+  were prefetched.
 * **Quantized GEMV** (dequant-in-loop, deterministic sequential per-row
   accumulation), parallel over disjoint rows on the pool; whole-region f32
   dequant + NT GEMM for prefill chunks.
+* **MTP speculative decoding** (`crates/qwen4/src/mtp.rs`, llama.cpp's
+  `--spec-type draft-mtp`): the `blk.<n_layer>` head pairs the trunk's
+  final wide residual `h_nextn(r-1)` with the embedding of the token at
+  `r` (`[e_norm; h_norm] · eh_proj`, per stream), runs its own QSA+MoE
+  block with its own state, and shares the lm head. Greedy rounds draft
+  `n` tokens, the trunk verifies `[anchor, drafts]` in one batch
+  (per-position logits), the accepted prefix commits and the rejected
+  tail rolls back (GDN/PLE snapshot restore + a state-only replay of the
+  accepted tokens — the caches are hot, so the replay is cheap). Emitted
+  output is bit-identical to plain greedy; every weight sweep amortizes
+  over the accepted length (the updated head accepts ≈ 3.07 of 3 drafts
+  on llama.cpp/B200).
 
 ### The two bugs the llama.cpp cross-check caught
 
@@ -83,6 +111,35 @@ that only manifest at real-model scale:
 2. **Region-identity collisions**: pages keyed by `start >> 6` aliased
    adjacent small tensors (`ssm_a` read `ssm_beta_alpha`'s cached page →
    NaN) — fixed by the exact `(shard, start, len)` identity.
+
+## Measured on the sandbox (2 cores / 3.9 GB RAM, PolarFS)
+
+Same 33 GB single-file dense-Q4_K requant, same chat prompt (23-token
+prefill), 20 greedy decode tokens, ctx 1024:
+
+| config | end-to-end | tok/s | storage read |
+|---|---|---|---|
+| HEAD (CLOCK + prefetch) | 570.1 s | 0.035 | 43.4 GB |
+| + expert slabs + row cache | **275.8 s** | **0.072–0.073** | 25.7 GB |
+| + MTP speculative (draft 3) | 476.6 s | 0.042 | 43.5 GB |
+| + MTP speculative (draft 1) | 576.0 s | 0.035 | 53.5 GB |
+
+The expert-locality stack is the win: the slabs hold a full token's
+routed set (40 layers × top-8 × 3 matrices × ~614 KB ≈ 588 MB — the
+"576 MB/token churn"), read exactly once sequentially, so the dense
+sweep settles fully resident under CLOCK (16 k pages, ~zero decode
+misses) and the engram table reads exact 64 B rows. 41,280 of 41,280
+expert GEMVs hit slabs with zero compute-path misses.
+
+**Why speculation loses here**: a verify round batches `draft+1`
+positions, and its expert union (up to ~2.35 GB at draft 3) cannot fit
+any slab budget a 3.9 GB machine can give — the mid-round churn plus the
+draft/replay overhead costs more expert I/O than the (already cached)
+dense amortization saves. The MTP head itself performs (13/21 drafts
+accepted at draft 3, 2.86 tokens/round, emitted sequence bit-identical
+to plain greedy — the invariant the synthetic suite pins); with ≥4 GB of
+expert-cache headroom speculation turns positive. On the sandbox run
+`--no-spec` for the fast path, or `--draft N` when experimenting.
 
 ## The quantization for constrained hardware
 
@@ -101,8 +158,9 @@ storage traffic collapses to the streamed experts + the 16 Engram rows.
 ```text
 cargo run -p deepinfer-qwen4 --example qwen4_run --release -- \
   --model /path/to/Qwen4-35B-A3B-...gguf \
-  [--ple /path/to/engram-table.gguf] [--budget-mb 1400] [--ctx 4096] \
-  [--prompt "..."] [--max 64] [--temp 0]
+  [--ple /path/to/engram-table.gguf] [--budget-mb 1400] \
+  [--expert-cache-mb 384] [--row-cache-mb 48] [--ctx 4096] \
+  [--prompt "..."] [--max 64] [--temp 0] [--draft 3] [--no-spec]
 ```
 
 * `--ple` swaps the Engram table for another precision of the same table
@@ -116,7 +174,11 @@ cargo run -p deepinfer-qwen4 --example qwen4_run --release -- \
 * `tests/qwen4_synthetic.rs`: loader resolution (merged
   `attn_qkv_gate`/`ssm_beta_alpha`/`hc_*_down_inject` forms), bit-determinism
   across fresh states and repeated calls, prefill-vs-decode agreement,
-  tokenizer round-trip, engine generation.
+  tokenizer round-trip, engine generation, **speculative-decoding
+  equivalence** (the MTP spec path emits exactly the plain greedy
+  sequence — every rejected round exercises the rollback + replay
+  machinery), the expert-slab cache serving bit-identical GEMV, and the
+  row cache serving bit-identical rows with hit/miss accounting.
 * `examples/compare_tokens.rs` + llama.cpp as the oracle: the synthetic
   suite (F32, Q8_0, Q4_K_M, and the PLE-ablation ladder) — token streams
   and first-token logprob fingerprints identical to the reference engine.

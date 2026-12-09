@@ -85,7 +85,8 @@ fn synthetic_model_forward_is_finite_and_bit_deterministic() -> Result<()> {
 #[test]
 fn synthetic_engine_generates_and_tokenizer_roundtrips() -> Result<()> {
     let (path, _vocab) = tmpfile("engine");
-    let opts = LoadOptions { ple_table: None, cache_budget: 8 << 20, context: 64, pin_head: true };
+    let opts =
+        LoadOptions { ple_table: None, cache_budget: 8 << 20, context: 64, pin_head: true, ..Default::default() };
     let mut engine = Qwen4Engine::load(&path, &opts)?;
 
     // The tokenizer round-trips simple ASCII (whole-piece or per-byte).
@@ -103,6 +104,107 @@ fn synthetic_engine_generates_and_tokenizer_roundtrips() -> Result<()> {
         Ok(true)
     })?;
     assert!(seen > 0, "the engine must produce tokens");
+    fs::remove_file(&path).ok();
+    Ok(())
+}
+
+fn tmpfile_mtp(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("qwen4-test-{name}.gguf"));
+    testutil::write_variant(&p, testutil::Modules { qsa: true, ple: true, mtp: true })
+        .expect("write mtp synthetic gguf");
+    p
+}
+
+#[test]
+fn speculative_decoding_matches_plain_greedy() -> Result<()> {
+    let path = tmpfile_mtp("spec");
+    let prompt_text = "hello world abc 12";
+    let max = 40usize;
+
+    // Plain greedy.
+    let opts =
+        LoadOptions { ple_table: None, cache_budget: 8 << 20, context: 96, pin_head: true, ..Default::default() };
+    let mut plain = Qwen4Engine::load(&path, &opts)?;
+    let prompt = plain.tok.encode(prompt_text)?;
+    let gen = GenerateOptions { max_tokens: max, temperature: 0.0, ..Default::default() };
+    let mut plain_ids = Vec::new();
+    plain.generate(&prompt, &gen, |id, _| {
+        plain_ids.push(id);
+        Ok(true)
+    })?;
+
+    // Speculative greedy (the same file, the MTP head loaded).
+    let opts = LoadOptions {
+        ple_table: None,
+        cache_budget: 8 << 20,
+        context: 96,
+        pin_head: true,
+        mtp: true,
+        draft: 3,
+        ..Default::default()
+    };
+    let mut spec = Qwen4Engine::load(&path, &opts)?;
+    assert!(spec.mtp.is_some(), "the head must load");
+    let mut spec_ids = Vec::new();
+    spec.generate(&prompt, &gen, |id, _| {
+        spec_ids.push(id);
+        Ok(true)
+    })?;
+
+    // The invariant: greedy speculation emits exactly the plain sequence.
+    assert_eq!(plain_ids, spec_ids, "speculative decoding must emit the plain greedy sequence");
+    assert!(spec.spec.rounds > 0, "at least one round must run");
+    assert!(spec.spec.drafted >= spec.spec.accepted, "accepted cannot exceed drafted");
+    fs::remove_file(&path).ok();
+    Ok(())
+}
+
+#[test]
+fn expert_slab_cache_serves_identical_gemv() -> Result<()> {
+    let (path, _) = tmpfile("expert");
+    let map = TensorMap::open(&path)?;
+    let tier = WeightTier::open(&map.shards, 8 << 20)?;
+    let span = map.span("blk.0.ffn_gate_exps.weight")?;
+    let full = deepinfer_qwen4::tier::Region::from_span(span)?;
+    let expert = full.sub_rows(16, 16)?; // expert 1 (n_ff = 16)
+    let x: Vec<f32> = (0..expert.in_len).map(|i| ((i % 7) as f32 - 3.0) / 7.0).collect();
+    let mut ref_out = vec![0.0f32; expert.out_len];
+    tier.gemv(&expert, &x, &mut ref_out)?;
+
+    // A single routed note (the router's prefetch) suffices: the compute's
+    // slab-on-first-touch loads it synchronously, bit-identically.
+    tier.set_expert_budget(1 << 20);
+    tier.prefetch_expert(&expert);
+    let mut slab_out = vec![0.0f32; expert.out_len];
+    tier.gemv(&expert, &x, &mut slab_out)?;
+    assert_eq!(ref_out, slab_out, "the slab must serve bit-identical GEMV");
+    let st = tier.stats();
+    assert!(st.expert_cached >= expert.len as usize, "the slab must be resident");
+    assert!(st.expert_hits >= 1 || st.expert_misses >= 1, "the slab path must be taken");
+    fs::remove_file(&path).ok();
+    Ok(())
+}
+
+#[test]
+fn row_cache_hits_and_serves_identical_rows() -> Result<()> {
+    let (path, _) = tmpfile("rows");
+    let map = TensorMap::open(&path)?;
+    let tier = WeightTier::open(&map.shards, 8 << 20)?;
+    let span = map.span("per_layer_token_embd.weight")?;
+    let table = deepinfer_qwen4::tier::Region::from_span(span)?;
+    assert!(table.row_cacheable(), "the engram table must be row-cacheable");
+    let rows = [3u64, 9, 17, 3, 9]; // repeats in one gather
+    let mut first = vec![0.0f32; rows.len() * table.in_len];
+
+    // Pages first (budget 0): the reference values.
+    tier.gather_rows(&table, &rows, &mut first)?;
+    let mut second = vec![0.0f32; rows.len() * table.in_len];
+    tier.set_row_budget(1 << 20);
+    tier.gather_rows(&table, &rows, &mut second)?;
+    assert_eq!(first, second, "the row cache must serve identical rows");
+    let st = tier.stats();
+    assert!(st.row_misses >= 3, "distinct rows must miss first ({} misses)", st.row_misses);
+    assert!(st.row_hits >= 2, "repeated rows must hit ({} hits)", st.row_hits);
     fs::remove_file(&path).ok();
     Ok(())
 }
