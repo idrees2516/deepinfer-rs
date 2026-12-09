@@ -28,7 +28,10 @@ fn main() -> Result<()> {
     let mut temp = 0.0f32;
     let mut top_p = 1.0f32;
     let mut chat = true;
-    let mut spec = true;
+    // Speculation defaults off: on the 3.9 GB sandbox the verify batch's
+    // expert union cannot fit the slab cache (measured net-negative); pass
+    // --spec on machines with expert-cache headroom.
+    let mut spec = false;
     let mut draft = 3usize;
     while let Some(a) = args.next() {
         match a.as_str() {
