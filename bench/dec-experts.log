@@ -1,0 +1,13 @@
+loading /tmp/my-project/models/Q4KM-dense4k.gguf (pages 1150 MiB, experts 384 MiB, rows 0 MiB, ctx 1024, draft 3) ...
+loaded in 6.0s: 40 layers (30 GDN + 10 QSA), hc 4, 256 experts (8 active), vocab 248320, PLE true, MTP false
+prompt: 2 tokens
+
+===
+  [tok 4: rss 2543620kB, pages 1149 MiB (18406), experts 383 MiB (1044/71930), rows 0 MiB (0/0)]
+ â¢  â¢  [tok 8: rss 2590592kB, pages 1149 MiB (18406), experts 383 MiB (1306/122497), rows 0 MiB (0/0)]
+æç« å¹³åè´¨éè¿ä¸ª [tok 12: rss 2589812kB, pages 1149 MiB (18407), experts 383 MiB (1832/172189), rows 0 MiB (0/0)]
+ä½èå¾æï¼ [tok 16: rss 2590416kB, pages 1149 MiB (18406), experts 383 MiB (2074/224357), rows 0 MiB (0/0)]
+è¿æ²¡åè¿ä¸ªä½è [tok 20: rss 2589900kB, pages 1149 MiB (18406), experts 383 MiB (2353/272707), rows 0 MiB (0/0)]
+
+
+[20 tokens in 383.3s = 0.052 tok/s | tier: 409093 hits / 570809 misses, 45137 MiB read, 1149 MiB pages, 515 MiB pinned | experts: 2418 hits / 283722 misses, 383 MiB slabs | rows: 0 hits / 0 misses]

@@ -1,0 +1,6 @@
+loading /tmp/my-project/models/Q4KM-dense4k.gguf (pages 1400 MiB, experts 0 MiB, rows 0 MiB, ctx 1024, draft 3) ...
+loaded in 15.9s: 40 layers (30 GDN + 10 QSA), hc 4, 256 experts (8 active), vocab 248320, PLE true, MTP false
+prompt: 23 tokens
+<think></think>Here are
+
+[4 tokens in 482.6s = 0.008 tok/s | tier: 541951 hits / 251459 misses, 16222 MiB read, 1399 MiB pages, 515 MiB pinned | experts: 0 hits / 566784 misses, 0 MiB slabs | rows: 0 hits / 0 misses]

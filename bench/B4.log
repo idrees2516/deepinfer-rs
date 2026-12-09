@@ -1,0 +1,4 @@
+loading /tmp/my-project/models/Q4KM-dense4k.gguf (pages 1150 MiB, experts 384 MiB, rows 32 MiB, ctx 1024, draft 3) ...
+loaded in 6.1s: 40 layers (30 GDN + 10 QSA), hc 4, 256 experts (8 active), vocab 248320, PLE true, MTP false
+prompt: 23 tokens
+<think>

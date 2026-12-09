@@ -1,0 +1,12 @@
+loading /tmp/my-project/models/Q4KM-dense4k.gguf (pages 1000 MiB, experts 700 MiB, rows 32 MiB, ctx 1024, draft 3) ...
+loaded in 6.7s: 40 layers (30 GDN + 10 QSA), hc 4, 256 experts (8 active), vocab 248320, PLE true, MTP false
+prompt: 23 tokens
+<think></think>Here are [tok 4: rss 2858388kB, pages 999 MiB (16003), experts 699 MiB (24960/0), rows 0 MiB (52/390)]
+: 3. [tok 8: rss 2971936kB, pages 999 MiB (16003), experts 699 MiB (28800/0), rows 0 MiB (116/394)]
+
+1.1 [tok 12: rss 3012676kB, pages 999 MiB (16003), experts 699 MiB (32640/0), rows 0 MiB (182/396)]
+. Create a dedicated [tok 16: rss 3026804kB, pages 999 MiB (16003), experts 699 MiB (36480/0), rows 0 MiB (248/398)]
+ workspace: Set up [tok 20: rss 3024944kB, pages 999 MiB (16003), experts 699 MiB (40320/0), rows 0 MiB (313/401)]
+
+
+[20 tokens in 275.8s = 0.073 tok/s | tier: 707738 hits / 16380 misses, 25730 MiB read, 999 MiB pages, 515 MiB pinned | experts: 41280 hits / 0 misses, 699 MiB slabs | rows: 329 hits / 402 misses]

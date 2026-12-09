@@ -1,0 +1,21 @@
+dec-baseline: peak=2277MB
+æç« å¹³åè´¨éè¿ä¸ª [tok 12: rss 2329308kB, pages 1149 MiB (18407), experts 0 MiB (0/272896), rows 0 MiB (0/0)]
+ä½èå¾æï¼ [tok 16: rss 2329232kB, pages 1149 MiB (18407), experts 0 MiB (0/356864), rows 0 MiB (0/0)]
+è¿æ²¡åè¿ä¸ªä½è [tok 20: rss 2332412kB, pages 1149 MiB (18407), experts 0 MiB (0/440832), rows 0 MiB (0/0)]
+[20 tokens in 488.3s = 0.041 tok/s | tier: 571661 hits / 586343 misses, 37145 MiB read, 1149 MiB pages, 515 MiB pinned | experts: 0 hits / 461824 misses, 0 MiB slabs | rows: 0 hits / 0 misses]
+dec-experts: peak=2530MB
+æç« å¹³åè´¨éè¿ä¸ª [tok 12: rss 2589812kB, pages 1149 MiB (18407), experts 383 MiB (1832/172189), rows 0 MiB (0/0)]
+ä½èå¾æï¼ [tok 16: rss 2590416kB, pages 1149 MiB (18406), experts 383 MiB (2074/224357), rows 0 MiB (0/0)]
+è¿æ²¡åè¿ä¸ªä½è [tok 20: rss 2589900kB, pages 1149 MiB (18406), experts 383 MiB (2353/272707), rows 0 MiB (0/0)]
+[20 tokens in 383.3s = 0.052 tok/s | tier: 409093 hits / 570809 misses, 45137 MiB read, 1149 MiB pages, 515 MiB pinned | experts: 2418 hits / 283722 misses, 383 MiB slabs | rows: 0 hits / 0 misses]
+dec-rows: peak=2542MB
+æç« å¹³åè´¨éè¿ä¸ª [tok 12: rss 2531164kB, pages 1149 MiB (18407), experts 0 MiB (0/272896), rows 31 MiB (176/45)]
+ä½èå¾æï¼ [tok 16: rss 2535072kB, pages 1149 MiB (18407), experts 0 MiB (0/356864), rows 31 MiB (240/49)]
+è¿æ²¡åè¿ä¸ªä½è [tok 20: rss 2539672kB, pages 1149 MiB (18407), experts 0 MiB (0/440832), rows 31 MiB (304/53)]
+[20 tokens in 404.7s = 0.049 tok/s | tier: 245860 hits / 589991 misses, 56880 MiB read, 1149 MiB pages, 515 MiB pinned | experts: 0 hits / 461824 misses, 0 MiB slabs | rows: 320 hits / 54 misses]
+dec-both: peak=2846MB
+æç« å¹³åè´¨éè¿ä¸ª [tok 12: rss 2911704kB, pages 1149 MiB (18406), experts 383 MiB (1886/172227), rows 31 MiB (176/45)]
+ä½èå¾æï¼ [tok 16: rss 2911840kB, pages 1149 MiB (18406), experts 383 MiB (2615/223359), rows 31 MiB (240/49)]
+è¿æ²¡åè¿ä¸ªä½è [tok 20: rss 2912004kB, pages 1149 MiB (18406), experts 383 MiB (3516/270244), rows 31 MiB (304/53)]
+[20 tokens in 476.5s = 0.042 tok/s | tier: 89071 hits / 565734 misses, 64340 MiB read, 1149 MiB pages, 515 MiB pinned | experts: 3773 hits / 280778 misses, 383 MiB slabs | rows: 320 hits / 54 misses]
+ALL_DONE

@@ -1,0 +1,1644 @@
+START Wed Dec  9 10:30:12 UTC 2026
+warning: unused workspace dependency `deepinfer-qwen4`
+  --> Cargo.toml:33:1
+   |
+33 | deepinfer-qwen4 = { path = "crates/qwen4" }
+   | ^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `deepinfer-qwen4`
+warning: workspace (manifest) generated 1 warning
+   Compiling deepinfer-fp8 v0.1.0 (/home/z/my-project/deepinfer-rs/crates/fp8)
+   Compiling deepinfer-gemm v0.1.0 (/home/z/my-project/deepinfer-rs/crates/gemm)
+   Compiling deepinfer-sampler v0.1.0 (/home/z/my-project/deepinfer-rs/crates/sampler)
+   Compiling deepinfer-dsa v0.1.0 (/home/z/my-project/deepinfer-rs/crates/dsa)
+   Compiling deepinfer-prof v0.1.0 (/home/z/my-project/deepinfer-rs/crates/prof)
+   Compiling deepinfer-moe v0.1.0 (/home/z/my-project/deepinfer-rs/crates/moe)
+   Compiling deepinfer-mla v0.1.0 (/home/z/my-project/deepinfer-rs/crates/mla)
+   Compiling deepinfer-gpu v0.1.0 (/home/z/my-project/deepinfer-rs/crates/gpu)
+   Compiling deepinfer-mtp v0.1.0 (/home/z/my-project/deepinfer-rs/crates/mtp)
+   Compiling deepinfer-kernels v0.1.0 (/home/z/my-project/deepinfer-rs/crates/kernels)
+   Compiling deepinfer-swa v0.1.0 (/home/z/my-project/deepinfer-rs/crates/swa)
+   Compiling deepinfer-graph v0.1.0 (/home/z/my-project/deepinfer-rs/crates/graph)
+   Compiling deepinfer-grammar v0.1.0 (/home/z/my-project/deepinfer-rs/crates/grammar)
+   Compiling deepinfer-pd v0.1.0 (/home/z/my-project/deepinfer-rs/crates/pd)
+   Compiling deepinfer-runtime v0.1.0 (/home/z/my-project/deepinfer-rs/crates/runtime)
+   Compiling deepinfer-scheduler v0.1.0 (/home/z/my-project/deepinfer-rs/crates/scheduler)
+   Compiling deepinfer-qwen4 v0.1.0 (/home/z/my-project/deepinfer-rs/crates/qwen4)
+   Compiling deepinfer-tessera v0.1.0 (/home/z/my-project/deepinfer-rs/crates/tessera)
+   Compiling deepinfer-server v0.1.0 (/home/z/my-project/deepinfer-rs/crates/server)
+   Compiling deepinfer-eplb v0.1.0 (/home/z/my-project/deepinfer-rs/crates/eplb)
+   Compiling deepinfer-m4 v0.1.0 (/home/z/my-project/deepinfer-rs/crates/m4)
+   Compiling deepinfer-notebank v0.1.0 (/home/z/my-project/deepinfer-rs/crates/notebank)
+   Compiling deepinfer-cutile v0.1.0 (/home/z/my-project/deepinfer-rs/crates/cutile)
+   Compiling deepinfer-shm v0.1.0 (/home/z/my-project/deepinfer-rs/crates/shm)
+   Compiling deepinfer-ep v0.1.0 (/home/z/my-project/deepinfer-rs/crates/ep)
+   Compiling deepinfer-strata v0.1.0 (/home/z/my-project/deepinfer-rs/crates/strata)
+   Compiling deepinfer-core v0.1.0 (/home/z/my-project/deepinfer-rs/crates/core)
+    Finished `release` profile [optimized] target(s) in 8m 32s
+     Running unittests src/lib.rs (target/release/build/deepinfer-core/f648c40d7329f911/out/deepinfer_core-f648c40d7329f911)
+
+running 111 tests
+test dists::tests::mmd_coincident_clouds_short_circuit_to_zero ... ok
+test dists::tests::mmd_hand_computed ... ok
+test dists::tests::mmd_rejects_bad_shapes ... ok
+test dists::tests::mmd_identical_is_zero_and_symmetric ... ok
+test dists::tests::quantile_grid_interpolates ... ok
+test dists::tests::params_validation ... ok
+test dists::tests::sol_hand_computed_shift ... ok
+test dists::tests::sol_mean_zero_functional_ignores_constant_shift ... ok
+test dists::tests::sol_identical_samples_are_zero_and_symmetric ... ok
+test dists::tests::sol_rejects_bad_shapes ... ok
+test dtype::tests::safetensors_round_trip ... ok
+test dists::tests::sol_monotone_in_shift ... ok
+test dtype::tests::sizes_match_formats ... ok
+test energy::tests::nll_energy_hand_computed ... ok
+test energy::tests::nll_energy_of_argmax_is_minus_log_confidence ... ok
+test energy::tests::nll_energy_rejects_bad_shapes_and_handles_degenerate_rows ... ok
+test energy::tests::ring_capacity_bounds ... ok
+test energy::tests::ring_window_and_totals ... ok
+test env::tests::defaults_when_unset ... ok
+test env::tests::invalid_new_knobs_warn_and_keep_defaults ... ok
+test env::tests::invalid_values_warn_not_panic ... ok
+test env::tests::new_knob_defaults_match_upstream ... ok
+test env::tests::nextn_zero_disables ... ok
+test env::tests::reads_all_vars ... ok
+test env::tests::rejected_bool_spelling_warns ... ok
+test env::tests::strict_bool_acceptance_set ... ok
+test env::tests::top_logprobs_round_up_to_multiple_of_8 ... ok
+test error::tests::ensure_macro_shapes_errors ... ok
+test error::tests::display_is_informative ... ok
+test error::tests::io_from_std ... ok
+test format::tests::bf16_basics ... ok
+test format::tests::bf16_rne_ties ... ok
+test format::tests::e2m1_lattice ... ok
+test format::tests::bf16_random_round_trip ... ok
+test format::tests::e4m3_reference_values ... ok
+test format::tests::e5m2_reference_values ... ok
+test format::tests::e8m0_round_trip_and_edges ... ok
+test format::tests::f16_basics ... ok
+test json::tests::depth_bounded ... ok
+test format::tests::e4m3_random_round_trip_error_bound ... ok
+test json::tests::rejects_garbage ... ok
+test json::tests::round_trip_basics ... ok
+test json::tests::typed_accessors ... ok
+test json::tests::unicode_escapes ... ok
+test mask::tests::all_ones_partial_word ... ok
+test mask::tests::intersection ... ok
+test mask::tests::set_test_clear ... ok
+test math::tests::argmax_ties_lowest ... ok
+test math::tests::categorical_hits_positive_mass_only ... ok
+test math::tests::lse_matches_naive ... ok
+test math::tests::softmax_handles_inf_and_empty ... ok
+test math::tests::softmax_sums_to_one ... ok
+test math::tests::topk_order_and_ties ... ok
+test math::tests::categorical_property_uniformity ... ok
+test norm::tests::offset_variant_matches_slice_local ... ok
+test norm::tests::unit_weights_scale_invariant ... ok
+test norm::tests::weights_apply_elementwise ... ok
+test prop::tests::closeness_helpers ... ok
+test prop::tests::matrix_shapes ... ok
+test prop::tests::prop_passes_and_reproducers ... ok
+test prop::tests::prop_fails_with_label - should panic ... ok
+test rng::tests::deterministic_across_instances ... ok
+test rng::tests::different_streams_differ ... ok
+test rng::tests::normal_has_variance ... ok
+test rng::tests::uniform_usize_in_range ... ok
+test rng::tests::uniform_bounds ... ok
+test rope::tests::conjugate_undoes_rotation ... ok
+test rope::tests::position_bounds_checked ... ok
+test rope::tests::rejects_bad_configs ... ok
+test rope::tests::rotation_preserves_norm_both_styles ... ok
+test rope::tests::yarn_extends_periods ... ok
+test safetensors::tests::checkpoint_dir_aggregates ... ok
+test safetensors::tests::loads_valid_file ... ok
+test sync::tests::par_for_covers_all_indices_exactly_once ... ok
+test safetensors::tests::rejects_truncated_and_bad_offsets ... ok
+test sync::tests::par_for_disjoint_and_deterministic_sums ... ok
+test sync::tests::zero_and_small_totals ... ok
+test tensor::tests::bf16_tensor_dequantizes ... ok
+test tensor::tests::f32_round_trip ... ok
+test tensor::tests::get_f32_bounds_checked ... ok
+test tensor::tests::rejects_bad_buffer ... ok
+test tensor::tests::rows_slice ... ok
+test tokenizer::tests::byte_tokenizer_round_trip ... ok
+test tokenizer::tests::bpe_from_json_round_trip ... ok
+test tokenizer::tests::byte_unicode_table_bijective ... ok
+test tokenizer::tests::chat_specials_layout ... ok
+test tokenizer::tests::pretokenize_chunks ... ok
+test tokenizer::tests::specials_longest_match_and_validation ... ok
+test topology::tests::device_partition_companion_spill_and_peer_remainder ... ok
+test topology::tests::device_partition_filters_to_allowed ... ok
+test topology::tests::device_partition_quota_remainder_errors ... ok
+test topology::tests::device_partition_invalid_index_and_node ... ok
+test topology::tests::device_partition_requires_exactly_quota ... ok
+test topology::tests::device_partition_smt_width_errors ... ok
+test topology::tests::device_partition_socket_multiple_numa_errors ... ok
+test topology::tests::device_partition_uniform_split_with_siblings ... ok
+test topology::tests::from_parts_builds_sorted_entries_and_core_map ... ok
+test topology::tests::from_parts_ignores_offline_cpus ... ok
+test topology::tests::from_parts_missing_cpu_from_numa_errors ... ok
+test topology::tests::from_parts_rejects_inconsistent_values ... ok
+test topology::tests::from_sysfs_is_consistent_when_sysfs_is_present ... ok
+test topology::tests::from_sysfs_root_maps_malformed_scalars ... ok
+test topology::tests::from_sysfs_root_maps_missing_topology_dir ... ok
+test topology::tests::numa_nodes_for_logical_cpus_dedups_ascending ... ok
+test topology::tests::from_sysfs_root_reads_a_realistic_fixture_tree ... ok
+test topology::tests::parse_numa_node_kernel_values ... ok
+test topology::tests::property_cpu_list_roundtrip ... ok
+test topology::tests::parse_cpu_list_range_lists ... ok
+test topology::tests::property_split_cores_partitions_exactly ... ok
+test topology::tests::split_cores_even_and_remainder_splits ... ok
+test topology::tests::which_numa_pci_guards_and_reads ... ok
+
+test result: ok. 111 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-cutile/70c840748a6bd9d9/out/deepinfer_cutile-70c840748a6bd9d9)
+
+running 6 tests
+test arch::tests::cc_mapping ... ok
+test arch::tests::backend_selection ... ok
+test arch::tests::features ... ok
+test pack::tests::replication_rejects_bad_shapes ... ok
+test pack::tests::replication_shape_and_content ... ok
+test pack::tests::scale_byte_matches_reference ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/golden.rs (target/release/build/deepinfer-cutile/ce55a9449cac3789/out/golden-ce55a9449cac3789)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-dsa/14efccf174f658e2/out/deepinfer_dsa-14efccf174f658e2)
+
+running 63 tests
+test config::tests::v32_default_fields ... ok
+test conv::tests::causal_clip_pattern ... ok
+test conv::tests::hand_computed_case ... ok
+test conv::tests::validates_inputs ... ok
+test conv::tests::zero_padding_at_sequence_start ... ok
+test gate::tests::exponent_one_is_bit_identical_and_conv_primary_flattens ... ok
+test gate::tests::gates_are_in_unit_interval_and_blend_hand_case ... ok
+test conv::tests::property_matches_naive ... ok
+test gate::tests::masked_entries_stay_masked ... ok
+test gate::tests::validates_inputs ... ok
+test gate::tests::zero_denominator_falls_back_to_thunder ... ok
+test gate::tests::property_combined_is_convex_mix ... ok
+test lsa::tests::lookahead_validation_is_the_only_live_surface ... ok
+test mode::tests::from_hybrid_ratio_full_first_goldens ... ok
+test mode::tests::mode_bounds ... ok
+test mode::tests::mscale_k_per_mode ... ok
+test mode::tests::narrow_rejects_widening ... ok
+test mode::tests::parse_defaults_to_all_dsa ... ok
+test mode::tests::parse_hybrid_ratio_expansions ... ok
+test mode::tests::parse_layer_modes_array ... ok
+test mode::tests::parse_str_modes_and_params ... ok
+test mode::tests::retention_bounds_table ... ok
+test mode::tests::validate_rejects_empty_and_oversize ... ok
+test select::tests::block_gating_matches_bruteforce_top_blocks ... ok
+test select::tests::deterministic ... ok
+test select::tests::extrapolation_window_restricts_candidates ... ok
+test select::tests::hand_case_two_stage_selection ... ok
+test select::tests::masked_entries_are_padded_not_selected ... ok
+test select::tests::moba_arm_via_mode_select_is_causal_and_bounded ... ok
+test select::tests::mode_select_dsa_threads_layer_topk ... ok
+test select::tests::mode_select_full_is_causal_identity ... ok
+test select::tests::mode_select_swa_is_trailing_window ... ok
+test select::tests::mscale_values ... ok
+test select::tests::pads_when_survivors_below_k ... ok
+test select::tests::property_matches_full_sort_with_margin ... ok
+test select::tests::property_mode_select_invariants ... ok
+test select::tests::property_output_invariants ... ok
+test select::tests::ties_break_to_lower_positions ... ok
+test select::tests::true_topk_when_preselection_is_lossless ... ok
+test select::tests::validates_inputs ... ok
+test state::tests::from_parts_validates_shapes ... ok
+test state::tests::prepared_scores_match_classic_bitwise ... ok
+test state::tests::truncate_is_exact_rollback ... ok
+test tests::cascade_exponent_changes_scores_neutrally_identity ... ok
+test tests::forward_matches_componentwise ... ok
+test tests::forward_output_invariants ... ok
+test tests::forward_v32_default_smoke ... ok
+test tests::forward_validates_inputs ... ok
+test tests::prepared_scores_match_classic_bitwise ... ok
+test tests::property_forward_deterministic_and_causal ... ok
+test tests::trait_select_matches_indexer_forward ... ok
+test thunder::tests::causal_clip_pattern ... ok
+test thunder::tests::deterministic ... ok
+test thunder::tests::matches_naive_with_quant ... ok
+test thunder::tests::matches_naive_without_quant ... ok
+test thunder::tests::property_causal_clip ... ok
+test thunder::tests::property_matches_naive ... ok
+test thunder::tests::relu_applied_before_weight ... ok
+test thunder::tests::validates_inputs ... ok
+test weights::tests::conv_norm_gain_is_row_rms ... ok
+test weights::tests::from_config_degenerate_configs_do_not_panic ... ok
+test weights::tests::from_config_shapes_and_determinism ... ok
+test select::tests::matches_full_sort_on_v32_default_config ... ok
+
+test result: ok. 63 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-ep/a58d3d5441db59ea/out/deepinfer_ep-a58d3d5441db59ea)
+
+running 19 tests
+test config::tests::owner_rank_is_total_for_degenerate_configs ... ok
+test config::tests::local_experts_and_owner_rank_block_contiguity ... ok
+test config::tests::validate_rejects_bad_configs ... ok
+test handle::tests::handle_holds_parallel_bookkeeping ... ok
+test hook::tests::hook_is_immediately_fulfilled ... ok
+test payload::tests::f32_payload_passthrough ... ok
+test tests::alignment_padding_properties ... ok
+test payload::tests::fp8_payload_roundtrip_and_validation ... ok
+test tests::combine_validates_inputs ... ok
+test tests::dispatch_handle_bookkeeping ... ok
+test tests::dispatch_validates_inputs ... ok
+test tests::fp8_payload_round_trip_bounds ... ok
+test tests::low_latency_layout_and_drops ... ok
+test tests::owner_rank_is_block_contiguous ... ok
+test tests::recv_orders_by_expert_sender_token_k ... ok
+test tests::round_trip_f32_single_sender ... ok
+test tests::determinism_property ... ok
+test tests::validate_rejects_bad_configs ... ok
+test tests::round_trip_property ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-eplb/f92c9e0ed320123b/out/deepinfer_eplb-f92c9e0ed320123b)
+
+running 25 tests
+test rebalance::ep_routing_tests::ep_routing_identity_partition ... ok
+test rebalance::ep_routing_tests::ep_routing_matches_rebalance_output ... ok
+test rebalance::ep_routing_tests::ep_routing_rejects_uneven_and_unplaced ... ok
+test rebalance::tests::degenerate_hierarchical_equals_global ... ok
+test rebalance::tests::global_placement_spot ... ok
+test rebalance::tests::global_gpu_balance_bound ... ok
+test rebalance::tests::greedy_redundant_spot ... ok
+test rebalance::tests::greedy_equalizes_load_per_copy ... ok
+test rebalance::tests::hierarchical_gives_exact_groups_per_node ... ok
+test rebalance::tests::greedy_uniform_weights_spread_copies ... ok
+test rebalance::tests::hierarchical_node_balance_bound ... ok
+test rebalance::tests::hierarchical_placement_spot ... ok
+test rebalance::tests::is_consistent_rejects_broken_maps ... ok
+test rebalance::tests::maps_are_consistent_and_complete ... ok
+test rebalance::tests::rebalance_validates_inputs ... ok
+test stats::tests::mismatched_record_is_noop ... ok
+test rebalance::tests::rebalance_is_deterministic ... ok
+test stats::tests::partial_history_average ... ok
+test stats::tests::record_is_deterministic ... ok
+test stats::tests::window_eviction ... ok
+test stats::tests::zero_window_stores_nothing ... ok
+test tests::hierarchical_branch_condition ... ok
+test tests::num_physical_is_logical_plus_replicas ... ok
+test tests::validate_rejects_broken_configs ... ok
+test stats::tests::moving_average_property ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-fp8/f1a6c93359e384c0/out/deepinfer_fp8-f1a6c93359e384c0)
+
+running 22 tests
+test recipes::tests::activation_amax_above_range_saturates_gracefully ... ok
+test recipes::tests::activation_empty_batch_is_ok ... ok
+test recipes::tests::activation_deterministic_bitwise ... ok
+test recipes::tests::activation_recipe_exact_bytes_and_scale_positions ... ok
+test recipes::tests::activation_validation_errors ... ok
+test recipes::tests::kv_fp4_scale_clamps ... ok
+test recipes::tests::kv_fp4_exact_byte_layout_and_nibble_order ... ok
+test recipes::tests::kv_fp8_all_zeros ... ok
+test recipes::tests::kv_fp8_exact_byte_layout ... ok
+test recipes::tests::nan_inf_inputs_never_panic_and_saturate ... ok
+test recipes::tests::nvfp4_round_trip_and_layout ... ok
+test recipes::tests::nvfp4_relative_error_bound ... ok
+test recipes::tests::nvfp4_zero_and_degenerate_groups ... ok
+test recipes::tests::pack_unpack_layout_and_round_trip ... ok
+test recipes::tests::per_token_cast_row_matches_group_quantizer ... ok
+test recipes::tests::prop_activation_round_trip_bound ... ok
+test recipes::tests::prop_kv_fp4_round_trip_bound ... ok
+test recipes::tests::prop_pack_round_trip ... ok
+test recipes::tests::prop_kv_fp8_round_trip_bound ... ok
+test recipes::tests::weight_recipe_layout_and_partial_blocks ... ok
+test recipes::tests::weight_validation_errors ... ok
+test recipes::tests::prop_weight_round_trip_bound ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-gemm/8101a279129cd6a0/out/deepinfer_gemm-8101a279129cd6a0)
+
+running 18 tests
+test dense::tests::f32_gemm_nt_matches_manual_loops ... ok
+test dense::tests::bf16_gemm_nt_matches_f32_on_same_rounded_data ... ok
+test dense::tests::fp8_gemm_nt_c_addend_and_edge_shapes ... ok
+test dense::tests::fp8_gemm_nt_deterministic_bitwise ... ok
+test dense::tests::fp8_gemm_nt_matches_dequantized_reference ... ok
+test dense::tests::prop_fp8_gemm_accuracy_and_determinism ... ok
+test einsum::tests::einsum_matches_f32_reference ... ok
+test einsum::tests::einsum_partial_final_group ... ok
+test einsum::tests::einsum_validation_errors ... ok
+test grouped::tests::alignment_helpers ... ok
+test einsum::tests::prop_einsum_matches_reference_and_determinism ... ok
+test grouped::tests::contiguous_matches_per_group_dense ... ok
+test grouped::tests::contiguous_validation_errors ... ok
+test grouped::tests::contiguous_zero_row_group_is_valid ... ok
+test grouped::tests::masked_validation_errors ... ok
+test grouped::tests::masked_matches_dense_prefix_and_zeros ... ok
+test grouped::tests::prop_masked_matches_dense ... ok
+test grouped::tests::prop_contiguous_matches_dense_and_determinism ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-gpu/ddb169a7bbee4af2/out/deepinfer_gpu-ddb169a7bbee4af2)
+
+running 15 tests
+test device::tests::arch_flags ... ok
+test device::tests::args_alignment_and_order ... ok
+test device::tests::cuda_init_without_driver_is_graceful ... ok
+test device::tests::probe_backends_is_callable_without_gpu ... ok
+test dl::tests::libc_is_loadable ... ok
+test dl::tests::missing_lib_reports_not_probeable ... ok
+test dl::tests::sym_opt_missing_returns_none ... ok
+test dl::tests::sym_resolves_a_known_function ... ok
+test hash::tests::fips_vectors ... ok
+test hash::tests::incremental_equals_oneshot ... ok
+test jit::tests::cache_dir_respects_disable ... ok
+test jit::tests::key_is_stable_and_sensitive ... ok
+test sync::tests::graph_support_probe_is_callable_without_gpu ... ok
+test tests::crate_has_no_unaudited_unsafe ... ok
+test hash::tests::million_a ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-grammar/c33eaf8d5f14445d/out/deepinfer_grammar-c33eaf8d5f14445d)
+
+running 43 tests
+test dfa::tests::determinize_literal ... ok
+test dfa::tests::dead_transitions_pruned ... ok
+test dfa::tests::empty_language_is_single_dead_state ... ok
+test dfa::tests::embed_roundtrip ... ok
+test dfa::tests::intersection_exact ... ok
+test ebnf::tests::classes_negation_ranges ... ok
+test ebnf::tests::comments_and_root_selection ... ok
+test dfa::tests::state_cap_enforced ... ok
+test ebnf::tests::count_cap_fails_fast ... ok
+test ebnf::tests::diag_plus_repro ... ok
+test ebnf::tests::escapes ... ok
+test ebnf::tests::expression_nesting_is_bounded ... ok
+test ebnf::tests::json_ish_grammar ... ok
+test ebnf::tests::non_terminating_recursion_errors ... ok
+test ebnf::tests::parse_errors_carry_positions ... ok
+test ebnf::tests::recursive_parens ... ok
+test ebnf::tests::right_recursion_with_base ... ok
+test ebnf::tests::simple_alternation_and_plus ... ok
+test mask::tests::json_schema_mask_flow ... ok
+test mask::tests::mask_matches_brute_force ... ok
+test mask::tests::out_of_range_states_yield_empty_masks ... ok
+test mask::tests::regex_mask_basics ... ok
+test nfa::tests::alt_and_star ... ok
+test nfa::tests::dead_propagates ... ok
+test nfa::tests::literal_and_seq ... ok
+test nfa::tests::node_budget_enforced ... ok
+test regex::tests::alternation_groups_empty_branches ... ok
+test regex::tests::anchors_are_noops ... ok
+test regex::tests::basics ... ok
+test regex::tests::classes_and_dot ... ok
+test regex::tests::classic_cases_vs_naive ... ok
+test ebnf::tests::counted_repetition ... ok
+test regex::tests::escapes ... ok
+test regex::tests::counted_repetition ... ok
+test regex::tests::rejected_constructs ... ok
+test tests::determinism ... ok
+test tests::ebnf_compile_and_accepts ... ok
+test tests::ebnf_rejects_garbage ... ok
+test tests::from_so_args_dispatch ... ok
+test tests::regex_full_match_basics ... ok
+test tests::regex_rejects_unsupported ... ok
+test tests::regex_state_cap_is_a_dos_guard ... ok
+test regex::tests::property_matches_naive_backtracker ... ok
+
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.90s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-graph/a7cae4cda3367e36/out/deepinfer_graph-a7cae4cda3367e36)
+
+running 10 tests
+test bucket::tests::prefill_plan_splits_large_prefills ... ok
+test bucket::tests::buckets_are_ascending_and_cover_small_requests ... ok
+test graph::tests::add_add_fuses_to_add2 ... ok
+test graph::tests::const_fill_dropped_when_unread ... ok
+test graph::tests::add_norm_fuses ... ok
+test graph::tests::dce_removes_unread_writes ... ok
+test graph::tests::multi_consumer_add_stays_unfused ... ok
+test graph::tests::optimize_is_idempotent ... ok
+test plan::tests::disjoint_ranges_share_slots ... ok
+test plan::tests::overlapping_ranges_never_share ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-kernels/53fc5770ae609b72/out/deepinfer_kernels-53fc5770ae609b72)
+
+running 25 tests
+test decode::tests::fanout_matches_the_documented_semantics ... ok
+test decode::tests::decode_params_header_matches_rust_constants ... ok
+test decode::tests::step_geometry_is_fixed_and_consistent ... ok
+test peer::tests::peer_mesh_rejects_empty ... ok
+test peer::tests::expert_owner_matches_deepinfer_ep_block_ownership ... ok
+test peer::tests::send_plan_is_deterministic ... ok
+test peer::tests::send_plan_orders_by_destination_then_token_then_k ... ok
+test peer::tests::send_plan_validates_and_edges ... ok
+test peer_ll::fused_tests::completion_entry_packing ... ok
+test peer_ll::fused_tests::default_maps_agree_with_the_device_formula ... ok
+test peer_ll::fused_tests::fused_offsets_match_device_formulas ... ok
+test peer_ll::fused_tests::default_maps_partition_the_experts ... ok
+test peer_ll::tests::cells_cover_all_counters ... ok
+test peer_ll::tests::heap_geometry_matches_kernel_formulas ... ok
+test serve::tests::cell_words_roundtrip ... ok
+test serve::tests::format_ids_match_att_kernel_contract ... ok
+test serve::tests::next_pow2_sizes ... ok
+test serve::tests::page_size_matches_dsa_contract ... ok
+test serve::tests::pipe_and_vec_kill_switches_parse ... ok
+test serve::tests::pipe_geometry_fits_default_smem_and_alignment ... ok
+test peer_ll::tests::session_roundtrips_a_record ... ok
+test tests::all_launched_kernel_names_are_defined ... ok
+test tests::decode_module_routing_is_unambiguous ... ok
+test tests::no_size_t_in_device_sources ... ok
+test tests::sources_are_nonempty_and_balanced ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/golden.rs (target/release/build/deepinfer-kernels/981f03c885c3d255/out/golden-981f03c885c3d255)
+
+running 9 tests
+test golden_gemm_bf16 ... ok
+test golden_gemm_fp8_and_grouped ... ok
+test golden_kv_encode ... ok
+test golden_mla_decode_all_formats ... ok
+test golden_moe_dispatch_combine_roundtrip ... ok
+test golden_moe_route_exact ... ok
+test golden_rmsnorm ... ok
+test golden_rope_and_conjugate ... ok
+test golden_select_top_k_exact ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-m4/d39a5e8f4267f6ff/out/deepinfer_m4-d39a5e8f4267f6ff)
+
+running 74 tests
+test attn::tests::reference_matches_naive_dense_and_sparse_covers_dense ... ok
+test attn::tests::shared_kv_row_is_key_and_value_tail ... ok
+test attn::tests::speculative_fallback_triggers_when_max_is_late ... ok
+test attn::tests::speculative_matches_reference_and_reports_fallbacks ... ok
+test config::tests::m4_accounting_to_the_byte ... ok
+test config::tests::m4_default_matches_the_paper ... ok
+test attn::tests::property_reference_equals_manual_two_pass ... ok
+test config::tests::validate_rejects_bad_fields ... ok
+test fp4index::tests::group_and_bytes_match_the_paper ... ok
+test fp4index::tests::zero_key_is_exact ... ok
+test indexer::tests::fp4_lane_pools_the_dequantized_form ... ok
+test indexer::tests::fp4_scores_are_close_to_the_reference_lane ... ok
+test indexer::tests::from_index_pages_rejects_malformed_sets ... ok
+test indexer::tests::index_pages_round_trip_both_lanes ... ok
+test indexer::tests::pooled_matches_naive_eq4 ... ok
+test fp4index::tests::round_trip_is_exact_on_the_lattice_and_idempotent_everywhere ... ok
+test indexer::tests::scores_match_naive_eq5_and_mask_future_blocks ... ok
+test indexer::tests::truncate_is_exact_rollback ... ok
+test indexer::tests::windows_never_cross_documents ... ok
+test iobatch::tests::absent_page_reads_nvme_error ... ok
+test indexer::tests::property_incremental_scores_are_prefix_stable ... ok
+test iobatch::tests::count_over_capacity_rejects_the_batch ... ok
+test iobatch::tests::faulted_link_fails_with_transport_error ... ok
+test iobatch::tests::submit_and_finish_replays_statuses ... ok
+test iobatch::tests::wave_scheduling_under_bounded_depth ... ok
+test iobatch::tests::zero_count_link_stays_idle ... ok
+test kl::tests::fused_loss_runs_against_the_reference_attention_teacher ... ok
+test iobatch::tests::write_lane_fua_visibility_and_bounded_outstanding ... ok
+test kl::tests::fused_window_loss_excludes_local_block_and_matches_fd ... ok
+test kl::tests::group_average_pools_contiguous_heads ... ok
+test kl::tests::pool_backward_matches_finite_differences ... ok
+test kl::tests::projection_backward_matches_finite_differences ... ok
+test kl::tests::property_shared_lse_kl_is_deterministic_and_nonnegative ... ok
+test kl::tests::qhat_calibration_mean_averages_positions_and_heads ... ok
+test kl::tests::sgd_on_the_loss_pulls_student_toward_teacher ... ok
+test kl::tests::shared_lse_gradient_matches_finite_differences ... ok
+test kl::tests::shared_lse_matches_two_term_form ... ok
+test kl::tests::uniform_logits_have_uniform_masses_and_zero_loss ... ok
+test lookahead::tests::clear_resets_the_phase_boundary ... ok
+test lookahead::tests::eq6_mapping_owns_first_m_then_looks_back ... ok
+test lookahead::tests::rejects_malformed_observations ... ok
+test mflashkv::tests::io_engine_waits_for_deadlines ... ok
+test mflashkv::tests::page_round_trip_is_e4m3_and_4096_bytes ... ok
+test mflashkv::tests::replay_is_deterministic ... ok
+test mflashkv::tests::resident_layers_never_page ... ok
+test mflashkv::tests::slot_cache_lru_evicts_oldest_evictable ... ok
+test mflashkv::tests::warmup_ledger_keeps_the_most_recently_selected ... ok
+test mflashkv::tests::write_back_lane_fua_and_pause_reclaims ... ok
+test mflashkv::tests::write_through_hits_and_misses_read_back_e4m3 ... ok
+test select::tests::filtered_selection_handles_all_masked_and_forced_only ... ok
+test select::tests::filtered_selection_matches_exact_bit_for_bit ... ok
+test select::tests::filtered_selection_property_matches_naive ... ok
+test select::tests::filtered_selection_survives_adversarial_ties ... ok
+test select::tests::filtered_selection_takes_the_identity_fill_shortcut ... ok
+test select::tests::masked_blocks_never_fill_the_budget ... ok
+test select::tests::pack_desc_orders_ties_by_block ... ok
+test select::tests::property_matches_naive_selection ... ok
+test select::tests::rejects_oversized_and_malformed_inputs ... ok
+test select::tests::score_to_u16_preserves_order ... ok
+test select::tests::selection_matches_naive_topk_with_forcing ... ok
+test select::tests::short_context_selects_everything ... ok
+test serve::tests::append_prefill_is_bit_identical_to_cold_prefill ... ok
+test serve::tests::decode_is_deterministic_and_lookahead_hides_io ... ok
+test mflashkv::tests::paged_attention_bit_matches_direct_when_resident ... ok
+test serve::tests::decode_misses_read_from_pages_when_capacity_is_tight ... ok
+test serve::tests::first_layers_use_own_input_and_later_layers_lookahead ... ok
+test serve::tests::decode_writeback_lands_pages_and_is_deterministic ... ok
+test serve::tests::hbm_resident_layers_never_page_in_the_seam ... ok
+test serve::tests::prefill_warms_the_decode_cache_from_the_tail_selections ... ok
+test serve::tests::rejects_malformed_steps ... ok
+test serve::tests::resumed_history_serves_the_e4m3_round_trip ... ok
+test weights::tests::from_config_degenerate_configs_do_not_panic ... ok
+test serve::tests::pause_and_resume_replays_and_continues_from_the_pages ... ok
+test weights::tests::from_config_shapes_and_determinism ... ok
+
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-mla/bddae851500ce7da/out/deepinfer_mla-bddae851500ce7da)
+
+running 55 tests
+test cache::tests::append_len_block_table_physical_index_roundtrip ... ok
+test cache::tests::canonical_page_byte_sizes_per_format ... ok
+test cache::tests::capacity_exhaustion_errors ... ok
+test cache::tests::fetch_hook_produces_rows_on_demand ... ok
+test cache::tests::multi_sequence_totals_and_isolation ... ok
+test cache::tests::quantized_cache_roundtrip_all_formats ... ok
+test cache::tests::page_wraparound_three_pages ... ok
+test cache::tests::row_f32_bounds_and_empty_cache ... ok
+test cache::tests::row_width_and_format_validation ... ok
+test cache::tests::truncate_keeps_prefix_rows_bit_exact ... ok
+test cache::tests::truncate_recycles_pages_first_fit ... ok
+test config::tests::v41_defaults_match_flashmla_ground_truth ... ok
+test decode::tests::decode_attn_sink_hand_computed ... ok
+test cache::tests::truncate_then_reappend_matches_cold_cache ... ok
+test decode::tests::decode_deterministic_bit_identical ... ok
+test decode::tests::decode_full_pipeline_smoke ... ok
+test decode::tests::decode_canonical_512_dims ... ok
+test decode::tests::decode_matches_naive_at_chunk_boundaries ... ok
+test decode::tests::decode_matches_naive_bf16 ... ok
+test decode::tests::decode_no_valid_index_edge ... ok
+test decode::tests::decode_validates_inputs ... ok
+test decode::tests::decode_matches_naive_quantized_formats ... ok
+test decode::tests::prop_decode_quantized_cache_accuracy ... ok
+test fp8cache::tests::bf16_round_trip_close ... ok
+test fp8cache::tests::canonical_row_sizes_match_flashmla ... ok
+test fp8cache::tests::fp4_nibble_order_and_scale_floor ... ok
+test fp8cache::tests::fp8_layout_scale_position_and_exactness ... ok
+test fp8cache::tests::fp8_scale_is_ceil_log2_amax_over_448 ... ok
+test fp8cache::tests::group_cast_matches_manual_recipe ... ok
+test fp8cache::tests::quantization_is_deterministic ... ok
+test fp8cache::tests::round_trip_error_bounds_random_rows ... ok
+test fused::tests::fused_matches_manual_composition ... ok
+test fused::tests::fused_matches_reference_pipeline ... ok
+test fused::tests::fused_validates ... ok
+test orope::tests::conjugate_alone_rotates_only_rope_slice ... ok
+test orope::tests::rotation_then_conjugate_is_identity_on_rope_slice ... ok
+test orope::tests::validates_shapes ... ok
+test prefill::tests::dense_prefill_edges ... ok
+test prefill::tests::dense_prefill_matches_naive ... ok
+test prefill::tests::prop_dense_prefill_matches_naive ... ok
+test prefill::tests::prop_sparse_prefill_matches_naive ... ok
+test prefill::tests::sparse_prefill_attn_sink_hand_computed ... ok
+test prefill::tests::sparse_prefill_deterministic ... ok
+test prefill::tests::sparse_prefill_edge_cases ... ok
+test prefill::tests::sparse_prefill_matches_pseudocode_transcription ... ok
+test prefill::tests::sparse_prefill_topk_length_semantics ... ok
+test prefill::tests::sparse_prefill_validates_inputs ... ok
+test weights::tests::degenerate_configs_are_sanitized_not_panicking ... ok
+test weights::tests::derive_dims_rejects_inconsistent_weights ... ok
+test weights::tests::from_config_is_deterministic_and_well_shaped ... ok
+test weights::tests::project_kv_rmsnorms_latent_only ... ok
+test decode::tests::prop_decode_matches_naive ... ok
+test weights::tests::project_q_matches_manual_reference ... ok
+test weights::tests::project_o_matches_manual_einsum ... ok
+test weights::tests::projections_validate_shapes ... ok
+
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-moe/bea2a09eef22006e/out/deepinfer_moe-bea2a09eef22006e)
+
+running 17 tests
+test expert::tests::expert_forward_batch_equals_rows ... ok
+test expert::tests::expert_forward_validates ... ok
+test expert::tests::f32_gemm_nt_known_values ... ok
+test expert::tests::shared_forward_sums_all_shared_experts ... ok
+test expert::tests::expert_forward_matches_manual_swiglu ... ok
+test router::tests::group_mode_rejects_bad_divisibility ... ok
+test router::tests::group_mode_selects_whole_groups ... ok
+test router::tests::noaux_tc_bias_selects_but_never_weights ... ok
+test router::tests::route_is_deterministic_and_ties_break_low ... ok
+test router::tests::route_validates_shapes ... ok
+test router::tests::weights_renormalize_to_one ... ok
+test router::tests::route_batch_matches_route ... ok
+test tests::moe_forward_is_deterministic ... ok
+test tests::moe_forward_validates_inputs ... ok
+test tests::shared_expert_is_added_unweighted ... ok
+test tests::v41_defaults ... ok
+test tests::moe_forward_matches_manual_loop ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-mtp/6516a90e7163320a/out/deepinfer_mtp-6516a90e7163320a)
+
+running 72 tests
+test block::tests::block_verification_matches_reference_rule ... ok
+test block::tests::context_feature_concatenates ... ok
+test block::tests::block_round_trip_all_accepting ... ok
+test block::tests::dual_source_attention_hand_computed ... ok
+test block::tests::knobs_are_noops_at_defaults ... ok
+test block::tests::draft_block_deterministic_and_structural ... ok
+test block::tests::round_half_even_matches_python ... ok
+test block::tests::target_layer_ids_match_reference ... ok
+test config::tests::from_env_maps_nextn_decode ... ok
+test config::tests::validate_bounds ... ok
+test dfly2::tests::config_bounds ... ok
+test dfly2::tests::conv_causality_and_golden ... ok
+test dfly2::tests::max_select_keys_cap_keeps_newest ... ok
+test block::tests::mask_token_validation ... ok
+test dfly2::tests::pairing_spreads_and_bounds ... ok
+test dfly2::tests::round_trip_through_greedy_verify ... ok
+test dfly2::tests::selection_order_invariance_and_causality ... ok
+test dfly2::tests::selector_golden_topk ... ok
+test dfly2::tests::shared_kv_no_copy_is_bit_identical ... ok
+test dfly2::tests::stateless_determinism ... ok
+test dfly2::tests::tiered_head_matches_full_head_when_pca_is_exact ... ok
+test dfly2::tests::tiered_pick_stays_inside_shortlist ... ok
+test dfly2::tests::verify_rejection_sampling_distribution ... ok
+test dfly2::tests::verify_rejection_sampling_edges ... ok
+test dfly2::tests::window_filters_old_positions ... ok
+test draft::tests::draft_parallel_default_is_the_chained_draft_step ... ok
+test draft::tests::draft_step_deterministic_and_valid ... ok
+test draft::tests::draft_step_validates_inputs ... ok
+test draft::tests::from_config_clamps_and_stores_actual_dims ... ok
+test dfly2::tests::prop_dfly2_invariants ... ok
+test draft::tests::prop_draft_step_invariants ... ok
+test parallel::tests::one_pass_proposes_k_valid_deterministic_tokens ... ok
+test parallel::tests::parallel_trait_impl_and_k_bounds ... ok
+test parallel::tests::trait_default_impl_preserves_chain_semantics ... ok
+test tests::dspark_round_trip ... ok
+test parallel::tests::from_config_clamps_head_count ... ok
+test varlen::tests::auto_maps_to_disable_and_local_comm_is_identity ... ok
+test varlen::tests::complex_sync_converges_on_shared_argmax ... ok
+test varlen::tests::empty_curve_verifies_all_and_ignores_updates ... ok
+test varlen::tests::expected_rows_capped_at_full_width ... ok
+test varlen::tests::golden_search_picks_best_benefit_per_cost ... ok
+test varlen::tests::has_draft_rule_matrix ... ok
+test varlen::tests::infeasible_buckets_error_when_all_narrow ... ok
+test varlen::tests::pad_drafts_zero_the_benefit ... ok
+test varlen::tests::record_observation_blends_under_guard ... ok
+test varlen::tests::simple_sync_median_floor_and_round_up ... ok
+test varlen::tests::property_width_stays_feasible ... ok
+test varlen::tests::zero_time_bucket_is_not_scored ... ok
+test verify::predicted_tests::curve_depth_is_the_prefix_threshold ... ok
+test verify::predicted_tests::degenerate_rows_degrade_gracefully ... ok
+test verify::predicted_tests::one_hot_chain_rates_are_one ... ok
+test verify::predicted_tests::temperature_scales_confidence ... ok
+test verify::predicted_tests::uniform_rows_prefix_products ... ok
+test verify::tests::blockwise_stops_early_without_later_rows ... ok
+test verify::tests::from_picks_matches_verify_greedy ... ok
+test verify::tests::prop_greedy_invariants ... ok
+test verify::tests::prop_scheduler_matches_reference_rules ... ok
+test verify::tests::blockwise_matches_plain_for_every_block_size ... ok
+test verify::tests::scheduler_policy_table ... ok
+test verify::tests::stochastic_deterministic_given_rng ... ok
+test verify::tests::stochastic_low_temperature_approaches_greedy ... ok
+test verify::tests::prop_stochastic_invariants ... ok
+test verify::tests::stochastic_mismatch_correction ... ok
+test verify::tests::stochastic_validation ... ok
+test verify::tests::verify_greedy_hand_cases ... ok
+test verify::tests::verify_greedy_ties_and_nonfinite ... ok
+test weights::tests::forward_composition_identity_reference ... ok
+test weights::tests::forward_logits_shapes_finite_deterministic ... ok
+test weights::tests::from_config_is_deterministic ... ok
+test weights::tests::random_init_shapes ... ok
+test weights::tests::zero_eh_proj_gives_zero_logits ... ok
+test weights::tests::from_config_clamps_untrusted_dimensions ... ok
+
+test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-notebank/c49b19322c421a5a/out/deepinfer_notebank-c49b19322c421a5a)
+
+running 41 tests
+test address::tests::cosine_handles_bf16_storage_and_zero_vectors ... ok
+test address::tests::channels_vote_and_top_r_takes_the_majority ... ok
+test address::tests::empty_archive_or_zero_r_or_empty_question_is_a_no_op ... ok
+test address::tests::replay_is_document_ordered_across_insertions ... ok
+test address::tests::geometry_mismatches_are_rejected ... ok
+test address::tests::votes_decide_and_ties_prefer_earlier_insertion ... ok
+test backbone::tests::out_of_vocab_tokens_are_rejected ... ok
+test backbone::tests::incremental_and_chunked_states_agree_bit_exactly ... ok
+test bank::tests::capacity_guard_fires_at_max_notes ... ok
+test bank::tests::replay_concatenates_in_document_order_not_insertion_order ... ok
+test backbone::tests::state_copy_is_isolated ... ok
+test compact::tests::address_dim_above_query_dim_is_rejected ... ok
+test compact::tests::bf16_round_trip_matches_core_codecs ... ok
+test compact::tests::compact_is_a_pure_gather ... ok
+test compact::tests::coordinates_are_distinct_per_channel_and_fixed ... ok
+test config::tests::note_count_bound_follows_eq7 ... ok
+test config::tests::paper_defaults_are_pinned ... ok
+test config::tests::validation_rejects_the_out_of_range ... ok
+test features::tests::a_key_opposite_the_mean_is_the_most_distinctive ... ok
+test features::tests::a_zero_key_is_degenerate_not_panic ... ok
+test features::tests::compacted_queries_are_gathered_per_channel ... ok
+test features::tests::distinctiveness_is_one_minus_the_mean_cosine ... ok
+test features::tests::malformed_bundles_are_rejected ... ok
+test sentence::tests::boundary_validation_rejects_future_positions ... ok
+test sentence::tests::expand_span_delegates_the_long_sentence_fallback ... ok
+test sentence::tests::expansion_adds_left_then_right_within_budget ... ok
+test sentence::tests::expansion_stops_when_a_side_does_not_fit_and_continues_the_other ... ok
+test sentence::tests::no_bounds_is_one_sentence ... ok
+test sentence::tests::over_budget_sentence_takes_contiguous_window_from_window_start ... ok
+test sentence::tests::sentence_at_splits_on_boundaries ... ok
+test tests::boundary_ahead_of_the_context_is_rejected ... ok
+test bank::tests::storage_accounting_matches_eq7_shape ... ok
+test tests::geometry_mismatch_is_rejected_at_construction ... ok
+test tests::short_context_writes_no_notes_and_answers_from_the_state ... ok
+test write::tests::addresses_use_the_argmax_channel_position_and_bf16 ... ok
+test write::tests::empty_region_writes_nothing ... ok
+test write::tests::one_note_per_write_when_the_span_covers_the_region ... ok
+test write::tests::rolling_tail_keeps_the_last_tokens_with_their_features ... ok
+test write::tests::two_notes_never_overlap_and_respect_the_budget ... ok
+test write::tests::window_picks_the_highest_sum_ties_earliest ... ok
+test tests::streaming_ingest_matches_one_shot_ingest ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/e2e.rs (target/release/build/deepinfer-notebank/e5c730c5c584cbee/out/e2e-e5c730c5c584cbee)
+
+running 6 tests
+test different_questions_branch_from_the_same_state ... ok
+test empty_question_and_disabled_replay_are_no_ops ... ok
+test answers_are_bit_deterministic_and_repeatable ... ok
+test the_needle_is_archived_addressed_voted_and_replayed ... ok
+test streaming_ingest_answers_identically ... ok
+test the_needle_is_found_at_the_paper_geometry_4k ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-pd/c1dce6c07048b464/out/deepinfer_pd-c1dce6c07048b464)
+
+running 35 tests
+test codec::tests::truncation_and_caps_fail_closed ... ok
+test codec::tests::roundtrip_scalars_and_vectors ... ok
+test frame::tests::roundtrip_and_streaming ... ok
+test frame::tests::oversize_declaration_fails_without_reading_body ... ok
+test frame::tests::slow_drip_reader_works ... ok
+test frame::tests::truncated_body_is_an_error ... ok
+test geometry::tests::paged_roundtrip_and_validation ... ok
+test geometry::tests::snapshot_roundtrip_and_validation ... ok
+test link::tests::cancel_reaches_the_server ... ok
+test link::tests::dropping_the_server_falls_everything_back ... ok
+test link::tests::end_to_end_happy_path_over_duplex ... ok
+test link::tests::geometry_mismatch_is_refused ... ok
+test link::tests::server_abort_falls_back_on_client ... ok
+test link::tests::tcp_loopback_link_roundtrip ... ok
+test msg::tests::control_messages_roundtrip ... ok
+test msg::tests::hostile_payloads_fail_closed ... ok
+test msg::tests::unit_message_roundtrip ... ok
+test session::tests::happy_path_assembles_in_order ... ok
+test session::tests::prefill_side_admission_control ... ok
+test session::tests::protocol_violations_are_hard_errors ... ok
+test session::tests::reject_abort_and_bye_fall_back ... ok
+test shipper::tests::abort_reaches_the_decode_side ... ok
+test shipper::tests::dead_link_discards_without_wedging ... ok
+test shipper::tests::interleave_enqueue_with_arrival ... ok
+test shipper::tests::ships_units_in_order_and_seals ... ok
+test shipper::tests::stop_flushes_pending_items_first ... ok
+test transport::tests::addr_parse_and_display ... ok
+test transport::tests::duplex_carries_bytes_both_ways ... ok
+test transport::tests::tcp_loopback_carries_bytes_and_half_close ... ok
+test transport::tests::unix_socket_carries_bytes ... ok
+test unit::tests::paged_block_roundtrip_and_geometry_validation ... ok
+test unit::tests::snapshot_roundtrip_and_validation ... ok
+test worker::tests::worker_driven_transfer_completes ... ok
+test worker::tests::worker_failure_aborts_and_falls_back ... ok
+test link::tests::ping_is_ponged_and_shutdown_is_orderly ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-prof/8e154d6fb9b1fb66/out/deepinfer_prof-8e154d6fb9b1fb66)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/prof_test.rs (target/release/build/deepinfer-prof/8e49a246101c38d7/out/prof_test-8e49a246101c38d7)
+
+running 11 tests
+test disabled_spans_are_noops ... ok
+test b200_gemv_decode_op_hits_the_memory_wall ... ok
+test h100_and_mi300x_fall_back_to_fp8_for_int4 ... ok
+test ledger_totals_and_ranking ... ok
+test prefill_gemm_is_compute_bound_on_b200 ... ok
+test presets_match_the_pinned_proofline_constants ... ok
+test record_event_is_a_noop_when_disabled ... ok
+test step_markers_are_sequential_user_annotations ... ok
+test spans_record_categories_names_and_durations ... ok
+test tiny_ops_hit_the_launch_floor ... ok
+test threads_get_distinct_tids_and_valid_json ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-qwen4/96682698026181e5/out/deepinfer_qwen4-96682698026181e5)
+
+running 6 tests
+test ple::tests::hash_is_exact_and_eos_resets ... ok
+test qsa::tests::tail_and_visibility_geometry ... ok
+test requant::tests::fp16_roundtrip_is_close ... ok
+test rope::tests::rms_and_l2_forms ... ok
+test rope::tests::rope_identity_at_zero_and_pair_split ... ok
+test requant::tests::q4k_roundtrip_error_is_bounded ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/qwen4_synthetic.rs (target/release/build/deepinfer-qwen4/98450dc76c3357bc/out/qwen4_synthetic-98450dc76c3357bc)
+
+running 6 tests
+test expert_slab_cache_serves_identical_gemv ... ok
+test row_cache_hits_and_serves_identical_rows ... ok
+test synthetic_engine_generates_and_tokenizer_roundtrips ... ok
+test synthetic_model_forward_is_finite_and_bit_deterministic ... ok
+test tokenizer_specials_take_priority ... ok
+test speculative_decoding_matches_plain_greedy ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-runtime/6d4e3e17ea9ac8f4/out/deepinfer_runtime-6d4e3e17ea9ac8f4)
+
+running 133 tests
+test block_alloc::tests::block_allocator_adapter_buddy_lifecycle ... ok
+test block_alloc::tests::ascending_runs_decompose_like_upstream ... ok
+test block_alloc::tests::buddy_allocate_next_extends_runs ... ok
+test block_alloc::tests::buddy_batch_prefers_contiguity ... ok
+test block_alloc::tests::buddy_per_page_frees_converge_to_batch_free ... ok
+test block_alloc::tests::buddy_rejects_degenerate_geometry ... ok
+test block_alloc::tests::buddy_reserves_block_zero_and_remerges ... ok
+test block_alloc::tests::free_refcounted_freelist_frees_the_same_set ... ok
+test block_alloc::tests::free_refcounted_tail_groups_and_shared_splits ... ok
+test block_alloc::tests::freelist_allocate_next_is_pop ... ok
+test block_alloc::tests::freelist_free_batch_matches_singles ... ok
+test block_alloc::tests::freelist_matches_historical_vec ... ok
+test config::loop_tests::parse_loop_defaults_and_rejections ... ok
+test config::tests::from_json_defaults_on_empty_object ... ok
+test config::tests::from_json_parses_realistic_v41_flash_config ... ok
+test config::tests::from_json_rejects_absorbed_dim_mismatch ... ok
+test config::tests::from_json_rejects_bad_cache_dtype ... ok
+test config::tests::from_json_rejects_inconsistent_yoco_split ... ok
+test config::tests::layer_plan_parses_and_validates ... ok
+test config::tests::v41_tiny_fields ... ok
+test config::tests::validate_accepts_no_cross_layers ... ok
+test config::tests::validate_rejects_bad_configs ... ok
+test copy_stream::tests::plan_partitions_and_aligns ... ok
+test copy_stream::tests::plan_rejects_empty_and_overflow ... ok
+test copy_stream::tests::plan_single_small_goes_direct ... ok
+test copy_stream::tests::staging_prefix_mirror_matches_plan ... ok
+test device_model::tests::cache_format_mapping ... ok
+test device_model::tests::amd_mfma_matches_scalar ... ok
+test device_model::tests::decode_graph_replay_matches_eager ... ok
+test device_model::tests::decode_is_deterministic ... ok
+test device_model::tests::device_f32_matches_cpu_tiny ... ok
+test device_model::tests::device_fp4_cache_decode ... ok
+test device_model::tests::device_fp8_auto_smoke ... ok
+test device_model::tests::draft_step_fused_matches_host ... ok
+test device_model::tests::dtype_selection ... ok
+test device_model::tests::ep_topk_histogram_and_eplb_routing ... ok
+test device_model::tests::fp8_tiny_config_validates ... ok
+test device_model::tests::nvfp4_precision_end_to_end ... ok
+test device_model::tests::probe_device_is_callable_without_gpu ... ok
+test device_model::tests::reset_clears_state ... ok
+test device_model::tests::rollback_restores_exact_state ... ok
+test device_model::tests::serve_device_sampling ... ok
+test device_model::tests::serve_engine_multi_sequence ... ok
+test device_model::tests::serve_graph_replay_matches_eager ... ok
+test device_model::tests::serve_pd_export_import_roundtrip ... ok
+test device_model::tests::serve_pd_streamed_export_matches_whole ... ok
+test device_model::tests::serve_prefix_cache_pressure_valve ... ok
+test device_model::tests::serve_prefix_cache_reuse ... ok
+test device_model::tests::serve_prefix_l2_spill_and_page_in ... ok
+test device_model::tests::serve_spec_decode_surface ... ok
+test device_model::tests::serve_verify_greedy_slim_matches_host ... ok
+test device_model::tests::step_geometry_for_tiny_configs ... ok
+test device_model::tests::symmetric_ep_multirank_protocol ... ok
+test device_model::tests::symmetric_ep_fused_world1_protocol ... ok
+test device_model::tests::symmetric_ep_world1_protocol ... ok
+test device_model::tests::tcgen05_gemm_matches_portable ... ok
+test device_model::tests::tcgen05_grouped_gemm_matches_portable ... ok
+test device_model::tests::tcgen05_masked_grouped_gemm_matches_portable ... ok
+test device_model::tests::tcgen05_nvfp4_gemm_matches_portable ... ok
+test generate::tests::default_env_runs_mtp_path ... ok
+test generate::tests::eos_stops_generation ... ok
+test generate::tests::generate_validates_requests ... ok
+test generate::tests::batch_invariant_flag_is_a_documented_noop ... ok
+test generate::tests::mtp_path_exercises_rollback_safely ... ok
+test generate::tests::mtp_seeded_sampling_is_deterministic ... ok
+test generate::tests::penalized_generation_is_deterministic_and_history_sensitive ... ok
+test generate::tests::greedy_mtp_on_equals_mtp_off ... ok
+test generate::tests::penalized_greedy_mtp_on_equals_mtp_off ... ok
+test generate::tests::property_generation_always_terminates ... ok
+test generate::tests::structured_output_regex_digits ... ok
+test generate::tests::structured_output_prefix_never_dead ... ok
+test hc::tests::identity_n1_is_the_vanilla_residual_exactly ... ok
+test hc::tests::stored_layer_mapping_covers_loop_slots ... ok
+test hc::tests::two_stream_mix_shapes_and_mapping ... ok
+test loader::tests::config_json_exists_helper ... ok
+test loader::tests::draft_block_without_drafter_errors ... ok
+test loader::tests::load_checkpoint_block_drafter_head_tied_to_lm_head ... ok
+test generate::tests::tiny_generate_is_deterministic_across_runs ... ok
+test loader::tests::load_checkpoint_config_json_mismatch_errors ... ok
+test loader::tests::load_checkpoint_empty_dir_errors ... ok
+test loader::tests::load_checkpoint_block_drafter_round_trip ... ok
+test loader::tests::load_checkpoint_flat_names ... ok
+test loader::tests::load_checkpoint_missing_dir_errors_cleanly ... ok
+test loader::tests::load_checkpoint_missing_tensor_lists_names ... ok
+test loader::tests::load_checkpoint_looped_round_trip ... ok
+test loader::tests::load_checkpoint_round_trip_hf_names ... ok
+test loader::tests::load_checkpoint_without_block_drafter_keeps_chain_only ... ok
+test loader::tests::load_checkpoint_without_mtp_disables_speculation ... ok
+test loader::tests::load_checkpoint_wrong_shapes_error ... ok
+test model::tests::cross_attention_dense_is_causal_and_normalized ... ok
+test model::tests::cascade_mode_changes_selection_deterministically ... ok
+test model::tests::draft_step_matches_the_mtp_module ... ok
+test model::tests::default_layer_plan_is_bit_identical_to_all_dsa ... ok
+test model::tests::free_seq_with_page_recycling_roundtrip ... ok
+test model::tests::forward_is_bit_deterministic ... ok
+test model::tests::hc_stream_planes_are_refused_at_construction ... ok
+test model::tests::full_layer_equals_wide_swa_and_skips_the_indexer ... ok
+test model::tests::loop_k1_is_bit_identical_to_plain ... ok
+test model::tests::input_injection_changes_the_forward_deterministically ... ok
+test model::tests::loopspec_mapping_goldens ... ok
+test model::tests::looped_k2_matches_the_unrolled_reference ... ok
+test model::tests::moba_study_mode_runs_deterministically ... ok
+test model::tests::parallel_drafter_attaches_and_proposes ... ok
+test model::tests::prefill_decode_cache_growth ... ok
+test model::tests::mixed_plan_deterministic_and_rollback_exact ... ok
+test model::tests::prefill_decode_out_expose_hidden_anchor ... ok
+test model::tests::prefix_snapshot_of_head_and_validation ... ok
+test model::tests::prefix_snapshot_restore_is_bit_identical ... ok
+test model::tests::reset_clears_state ... ok
+test model::tests::rollback_restores_exact_state ... ok
+test model::tests::verify_tokens_rows_match_sequential_decodes ... ok
+test model::tests::vocab_bytes_helpers ... ok
+test model::tests::prefill_validates_inputs ... ok
+test pd_wire::tests::snapshot_roundtrip_restores_bit_identically ... ok
+test prefix_cache::tests::disabled_tree_is_inert ... ok
+test prefix_cache::tests::hash_chain_distinguishes_depths_and_blocks ... ok
+test prefix_cache::tests::ksf_segments_compose_the_prefix ... ok
+test prefix_cache::tests::lru_leaf_eviction_respects_budget ... ok
+test prefix_cache::tests::match_exact_partial_and_miss ... ok
+test prefix_cache::tests::pressure_valve_and_clear ... ok
+test prefix_cache::tests::restore_payload_and_endpoint_rings ... ok
+test prefix_cache::tests::rings_gate_the_match_endpoint ... ok
+test prefix_cache::tests::shared_blocks_and_reinsert_is_refused ... ok
+test roofline::tests::decode_step_reads_the_sparse_kv_budget ... ok
+test roofline::tests::format_scales_the_stream ... ok
+test roofline::tests::kv_format_doubles_the_read ... ok
+test roofline::tests::prefill_is_compute_bound_on_b200 ... ok
+test serve::graph_plan_tests::prefill_chunk_plan_is_the_bucket_ladder_when_graphs_on ... ok
+test weights::tests::matvec_matches_manual_reference ... ok
+test weights::tests::random_init_is_deterministic_and_shaped ... ok
+test weights::tests::random_init_is_seed_sensitive ... ok
+test weights::tests::random_init_rejects_oversized_configs ... ok
+test pd_wire::tests::hostile_payloads_fail_closed ... ok
+
+test result: ok. 133 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-sampler/89336ea99c913748/out/deepinfer_sampler-89336ea99c913748)
+
+running 41 tests
+test params::tests::validate_accepts_boundary_values ... ok
+test params::tests::default_params_match_spec ... ok
+test params::tests::validate_rejects_bad_logit_bias ... ok
+test params::tests::validate_rejects_bad_logprob_flags ... ok
+test params::tests::validate_rejects_bad_params ... ok
+test penalties::tests::combined_order_is_fixed ... ok
+test params::tests::validate_rejects_bad_penalties ... ok
+test penalties::tests::empty_tracker_is_identity ... ok
+test penalties::tests::deterministic_across_runs ... ok
+test penalties::tests::logit_bias_applies_first ... ok
+test penalties::tests::presence_and_frequency_math ... ok
+test penalties::tests::repetition_penalty_sign_rule ... ok
+test penalties::tests::rollback_truncates_exactly ... ok
+test pipeline::tests::batch_invariance_interleaving ... ok
+test pipeline::tests::degenerate_logits_error_or_never_sampled ... ok
+test pipeline::tests::deterministic_across_runs ... ok
+test pipeline::tests::greedy_consumes_no_rng ... ok
+test pipeline::tests::default_params_keep_full_support ... ok
+test pipeline::tests::greedy_info_is_softmax_of_masked_row ... ok
+test pipeline::tests::greedy_temperature_zero_is_argmax ... ok
+test pipeline::tests::info_top_k_window_and_mask_paths ... ok
+test pipeline::tests::mask_enforced_and_validated ... ok
+test pipeline::tests::info_mass_bounded_and_ranks_sorted ... ok
+test pipeline::tests::min_p_drops_tail ... ok
+test pipeline::tests::prop_greedy_matches_argmax ... ok
+test pipeline::tests::prop_mask_never_violated ... ok
+test pipeline::tests::prop_min_p_support ... ok
+test pipeline::tests::prop_distribution_skew ... ok
+test pipeline::tests::prop_top_p_minimal_prefix ... ok
+test pipeline::tests::row_info_reports_softmax_of_scaled_row ... ok
+test pipeline::tests::sample_rejects_invalid_params ... ok
+test pipeline::tests::sample_with_info_matches_sample_bitwise ... ok
+test pipeline::tests::seq_rng_derivation_golden_values ... ok
+test pipeline::tests::seq_rng_stream_properties ... ok
+test pipeline::tests::stochastic_info_matches_filtered_distribution ... ok
+test pipeline::tests::temperature_sharpens_or_flattens ... ok
+test pipeline::tests::top_k_restricts_support ... ok
+test pipeline::tests::top_k_then_top_p_pipeline_order ... ok
+test pipeline::tests::prop_top_k_support ... ok
+test pipeline::tests::top_p_hand_computed_prefixes ... ok
+test pipeline::tests::top_k_uniform_logits_uniform_draws ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-scheduler/c648b77f13118c5a/out/deepinfer_scheduler-c648b77f13118c5a)
+
+running 18 tests
+test tests::async_engine_completes_all_requests ... ok
+test tests::chunked_prefill_splits_long_prompts ... ok
+test tests::config_from_env_and_validate ... ok
+test tests::decode_priority_and_partial_chunks ... ok
+test tests::fcfs_and_eos_length_stops ... ok
+test tests::length_finish ... ok
+test tests::request_new_and_defaults ... ok
+test tests::reserved_blocks_mirrors_upstream ... ok
+test tests::running_cap_defers_admission ... ok
+test tests::schedule_sequence_is_deterministic ... ok
+test tests::skip_prefill_starts_admission_at_the_reuse_offset ... ok
+test tests::spec_requests_bill_depth_against_the_budget ... ok
+test tests::zos_abort_inflight_requires_flush ... ok
+test tests::zos_finished_during_prefill_is_collected_before_drain ... ok
+test tests::zos_inflight_accounting_across_chunks_and_first_decode ... ok
+test tests::async_engine_matches_sequential_execution ... ok
+test tests::zos_preempted_chunk_resets_inflight ... ok
+test tests::zos_off_matches_legacy_accounting ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-server/b760c9daf2237c70/out/deepinfer_server-b760c9daf2237c70)
+
+running 48 tests
+test api::tests::stop_matching ... ok
+test chat::tests::conversation_validation ... ok
+test chat::tests::delta_decoder_holds_partial_utf8 ... ok
+test api::tests::error_body_shape ... ok
+test chat::tests::template_matches_deepseek_layout ... ok
+test chat::tests::utf8_prefix_lengths ... ok
+test config::tests::default_validates ... ok
+test config::tests::bind_addr_formats ... ok
+test config::tests::env_topology_and_device_fields_parse ... ok
+test config::tests::json_round_trip_and_unknown_keys ... ok
+test engine::tests::abort_stops_generation_and_frees_slot ... ok
+test engine::tests::adaptive_spec_depth_tracks_acceptance ... ok
+test engine::tests::engine_streams_tokens_and_finishes ... ok
+test engine::tests::logprobs_ride_along_without_perturbing_the_stream ... ok
+test engine::tests::pd_disaggregated_matches_monolithic ... ok
+test engine::tests::pd_link_death_falls_back_and_stays_local ... ok
+test engine::tests::pd_multi_peer_routes_and_reroutes ... ok
+test engine::tests::pd_on_the_fly_streams_blocks_as_chunks_complete ... ok
+test engine::tests::pd_rejection_falls_back_locally ... ok
+test engine::tests::dropping_subscriber_aborts_request ... ok
+test engine::tests::pd_spec_decode_parity ... ok
+test engine::tests::prefix_cache_eviction_falls_back_to_cold ... ok
+test engine::tests::prefix_cache_multiturn_extension ... ok
+test engine::tests::real_cpu_model_end_to_end_stream ... ok
+test engine::tests::prefix_cache_reuses_prompt_state ... ok
+test engine::tests::real_cpu_model_penalties_match_generate ... ok
+test engine::tests::spec_eos_inside_prefix_stops_and_trims ... ok
+test engine::tests::spec_batch_invariance ... ok
+test engine::tests::spec_rejection_rolls_back_under_batching ... ok
+test engine::tests::spec_greedy_mode_forces_argmax_verification ... ok
+test engine::tests::spec_respects_max_tokens_exactly ... ok
+test engine::tests::spec_serving_matches_plain_and_offline_greedy ... ok
+test engine::tests::spec_serving_with_grammar_matches_plain ... ok
+test engine::tests::vocab_cap_confines_sampling_to_the_tokenizer_alphabet ... ok
+test http::tests::percent_decode_basics ... ok
+test http::tests::query_value_decodes_plus ... ok
+test http::tests::response_phrase_covers_api_statuses ... ok
+test metrics::tests::histogram_buckets_cumulate ... ok
+test metrics::tests::prometheus_render_contains_core_series ... ok
+test metrics::tests::route_index_maps ... ok
+test prefix::tests::lookup_exact_partial_and_miss ... ok
+test prefix::tests::lru_eviction_order_and_pruning ... ok
+test prefix::tests::replace_updates_accounting ... ok
+test prefix::tests::take_at_most_respects_limit_and_survives_eviction ... ok
+test spec::tests::mask_row_blanks_disallowed ... ok
+test spec::tests::masked_pick_argmax_ties_and_confidence ... ok
+test spec::tests::state_mask_clears_eos_at_non_accepting_states ... ok
+test engine::tests::spec_stochastic_serving_is_deterministic ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+     Running unittests src/bin/deepinfer-server.rs (target/release/build/deepinfer-server/279fc4b201c74c77/out/deepinfer_server-279fc4b201c74c77)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/foreign_proxy.rs (target/release/build/deepinfer-server/30888b753308dba8/out/foreign_proxy-30888b753308dba8)
+
+running 7 tests
+test compat_config_validation ... ok
+warning: unused workspace dependency `deepinfer-qwen4`
+  --> Cargo.toml:33:1
+   |
+33 | deepinfer-qwen4 = { path = "crates/qwen4" }
+   | ^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `deepinfer-qwen4`
+warning: workspace (manifest) generated 1 warning
+test compat_bad_endpoint_is_a_502_not_a_crash ... ok
+test ninfer_config_validation ... ok
+warning: unused workspace dependency `deepinfer-qwen4`
+  --> Cargo.toml:33:1
+   |
+33 | deepinfer-qwen4 = { path = "crates/qwen4" }
+   | ^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `deepinfer-qwen4`
+warning: workspace (manifest) generated 1 warning
+   Compiling deepinfer-core v0.1.0 (/home/z/my-project/deepinfer-rs/crates/core)
+   Compiling deepinfer-prof v0.1.0 (/home/z/my-project/deepinfer-rs/crates/prof)
+    Blocking waiting for file lock on build directory
+   Compiling deepinfer-sampler v0.1.0 (/home/z/my-project/deepinfer-rs/crates/sampler)
+   Compiling deepinfer-gpu v0.1.0 (/home/z/my-project/deepinfer-rs/crates/gpu)
+   Compiling deepinfer-gemm v0.1.0 (/home/z/my-project/deepinfer-rs/crates/gemm)
+   Compiling deepinfer-moe v0.1.0 (/home/z/my-project/deepinfer-rs/crates/moe)
+   Compiling deepinfer-kernels v0.1.0 (/home/z/my-project/deepinfer-rs/crates/kernels)
+   Compiling deepinfer-mtp v0.1.0 (/home/z/my-project/deepinfer-rs/crates/mtp)
+   Compiling deepinfer-swa v0.1.0 (/home/z/my-project/deepinfer-rs/crates/swa)
+   Compiling deepinfer-fp8 v0.1.0 (/home/z/my-project/deepinfer-rs/crates/fp8)
+   Compiling deepinfer-mla v0.1.0 (/home/z/my-project/deepinfer-rs/crates/mla)
+   Compiling deepinfer-dsa v0.1.0 (/home/z/my-project/deepinfer-rs/crates/dsa)
+   Compiling deepinfer-grammar v0.1.0 (/home/z/my-project/deepinfer-rs/crates/grammar)
+   Compiling deepinfer-graph v0.1.0 (/home/z/my-project/deepinfer-rs/crates/graph)
+   Compiling deepinfer-runtime v0.1.0 (/home/z/my-project/deepinfer-rs/crates/runtime)
+   Compiling deepinfer-pd v0.1.0 (/home/z/my-project/deepinfer-rs/crates/pd)
+   Compiling deepinfer-tessera v0.1.0 (/home/z/my-project/deepinfer-rs/crates/tessera)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 38.25s
+    Finished `dev` profile [optimized + debuginfo] target(s) in 38.24s
+mock-ninfer-serve: artifact models/qwen3_8_27b.ninfer as qwen3_8_27b on 127.0.0.1:46827
+mock-ninfer-serve: Broken pipe (os error 32)
+test ninfer_model_matched_requests_proxy ... ok
+test compat_endpoint_proxies_by_model ... ok
+test ninfer_streaming_relay ... ok
+test ninfer_native_model_requests_stay_native ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.47s
+
+     Running tests/server.rs (target/release/build/deepinfer-server/9a1ec6f20cb9fecb/out/server-9a1ec6f20cb9fecb)
+
+running 22 tests
+test chat_completion_matches_offline_generate ... ok
+test api_key_enforcement ... ok
+test chat_completion_stream_sse ... ok
+test chat_completion_nonstream_roundtrip ... ok
+test chat_completion_with_block_drafter_matches_offline_generate ... ok
+test chat_completion_with_speculation_matches_offline_generate ... ok
+test completions_endpoint_and_token_prompts ... ok
+test client_disconnect_aborts_generation ... ok
+test concurrent_requests_batch ... ok
+test config_file_round_trip ... ok
+test completions_penalties_logprobs_and_n ... ok
+test ebm_rerank_moves_the_lowest_energy_choice_first ... ok
+test engine_score_sequence_matches_the_model_nll ... ok
+test energy_telemetry_is_exposed_and_output_neutral ... ok
+test health_and_models_and_metrics ... ok
+test keep_alive_serves_two_requests ... ok
+test oversize_body_rejected ... ok
+test prefill_role_gates_generation ... ok
+test graceful_shutdown_drains ... ok
+test stop_string_truncates_completion ... ok
+test validation_errors ... ok
+test structured_output_json_schema ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running tests/tessera_proxy.rs (target/release/build/deepinfer-server/b14cd75a93484ea4/out/tessera_proxy-b14cd75a93484ea4)
+
+running 8 tests
+warning: unused workspace dependency `deepinfer-qwen4`
+  --> Cargo.toml:33:1
+   |
+33 | deepinfer-qwen4 = { path = "crates/qwen4" }
+   | ^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `deepinfer-qwen4`
+warning: workspace (manifest) generated 1 warning
+   Compiling deepinfer-tessera v0.1.0 (/home/z/my-project/deepinfer-rs/crates/tessera)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.57s
+test completions_route_proxies_too ... ok
+test dead_binary_fails_startup_fast ... ok
+test health_stays_native_with_a_sidecar ... ok
+test model_matched_requests_proxy_to_the_sidecar ... ok
+test native_model_requests_stay_native ... ok
+test a_sidecar_that_never_answers_fails_startup ... ok
+test route_all_proxies_every_model ... ok
+test streamed_requests_relay_as_sse ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-shm/929bebe08611faaa/out/deepinfer_shm-929bebe08611faaa)
+
+running 23 tests
+test error::tests::buffer_too_small_carries_sizes ... ok
+test error::tests::display_is_informative ... ok
+test ffi::tests::create_size_unlink_lifecycle_round_trip ... ok
+test ffi::tests::create_is_exclusive_and_attach_missing_fails ... ok
+test tests::attach_before_create_errors_descriptively ... ok
+test tests::attach_rejects_capacity_or_world_mismatch_via_st_size ... ok
+test tests::framing_decode_rejects_malformed_frames ... ok
+test tests::framing_round_trip_property ... ok
+test tests::geometry_validation_rejects_bad_configs ... ok
+test tests::message_queue_dequeue_into_validates_buffer ... ok
+test tests::message_queue_round_trips_empty_and_oversized_messages ... ok
+test tests::backpressure_blocks_writer_until_the_reader_catches_up ... ok
+test tests::multithread_messages_larger_than_the_ring ... ok
+test tests::multithread_two_readers_tiny_messages ... ok
+test tests::multithread_wrapping_copies_split_at_buf_end ... ok
+test tests::name_validation_rejects_bad_names_before_touching_dev_shm ... ok
+test tests::noop_queue_discards_sends_and_rejects_reads ... ok
+test tests::recv_into_validates_buffer_before_touching_the_ring ... ok
+test tests::required_bytes_layout ... ok
+test tests::role_checks_reject_cross_role_calls ... ok
+test tests::round_up_pow2_matches_upstream_formula ... ok
+test tests::unlink_is_idempotent_and_the_mapping_outlives_the_name ... ok
+test tests::multithread_seeded_battery_mirrors_upstream_four_process_test ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+
+     Running tests/multiproc.rs (target/release/build/deepinfer-shm/62a80f9a1c4ebfc9/out/multiproc-62a80f9a1c4ebfc9)
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+test four_process_broadcast_mirrors_upstream_gloo_test ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+test four_process_broadcast_mirrors_upstream_gloo_test ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+test four_process_broadcast_mirrors_upstream_gloo_test ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+test four_process_broadcast_mirrors_upstream_gloo_test ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-strata/db5d3aa79a9140b5/out/deepinfer_strata-db5d3aa79a9140b5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/mock-strata-launch.rs (target/release/build/deepinfer-strata/eee045d02ab03a2c/out/mock_strata_launch-eee045d02ab03a2c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/strata_test.rs (target/release/build/deepinfer-strata/5a6bce9086124b1d/out/strata_test-5a6bce9086124b1d)
+
+running 32 tests
+test block_math_matches_the_engine_static_asserts ... ok
+test dequant_iq4_goldens ... ok
+test dequant_k_quants_goldens ... ok
+test dequant_mxfp4_and_nvfp4_goldens ... ok
+test dequant_q2_0_prismml_ternary ... ok
+test dequant_q4_0_q4_1_q5_0_goldens ... ok
+test dequant_q8_0_golden ... ok
+test dequant_sf4_and_mx8_rows ... ok
+test dequant_sk_s1_5_ternary_and_s1_25_lattice ... ok
+test dequant_sk_s2k_and_s8k ... ok
+test dequant_sk_s3k_s4k_s5k_s6k_sub_bits ... ok
+test float8_scales_decode_like_ggml ... ok
+test fp16_and_bf16_decode ... ok
+test fingerprints_parse_the_real_catalog ... ok
+test gguf_expert_header_parses ... ok
+test gguf_error_shapes ... ok
+test gguf_roundtrip_all_value_types_and_tensors ... ok
+test launch_reply_shapes ... ok
+test model_families_map_and_refuse ... ok
+test gguf_shard_names_and_missing_shards_error ... ok
+test q2_0_is_225_bpw_like_the_fingerprint_says ... ok
+test row_bytes_requires_block_multiples ... ok
+test scan_identifies_builds_missing_files_and_custom ... ok
+test plan_dry_run_parses ... ok
+test sidecar_api_key_env_contract ... ok
+test sk_code_block_math ... ok
+test sources_parse_the_release_switch ... ok
+test strata_container_4k_layout_roundtrip ... ok
+test strata_container_vram_order_and_16k_layout ... ok
+test strata_header_error_shapes ... ok
+test unsupported_dequants_are_structured ... ok
+test sidecar_lifecycle_plan_serve_chat_stream_status_stop ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-swa/c4a253fcb7d3dce7/out/deepinfer_swa-c4a253fcb7d3dce7)
+
+running 31 tests
+test attention::tests::deterministic_across_runs ... ok
+test attention::tests::duplicate_positions_are_both_attended ... ok
+test attention::tests::future_keys_never_leak ... ok
+test attention::tests::heads_are_independent_slices ... ok
+test attention::tests::no_valid_keys_yields_zero_rows ... ok
+test attention::tests::two_key_softmax_hand_computed ... ok
+test attention::tests::uniform_sliding_selection_is_exact ... ok
+test attention::tests::validates_shapes_positions_and_overflow ... ok
+test attention::tests::window_boundary_included_at_minus_one_excluded_at_window ... ok
+test planner::tests::all_positive_widths_share_one_ring_size ... ok
+test planner::tests::compress_ring_size_mirrors_upstream ... ok
+test attention::tests::property_matches_dense_reference ... ok
+test planner::tests::from_env_contract ... ok
+test planner::tests::planner_modes ... ok
+test planner::tests::property_reserve_and_ring_invariants ... ok
+test planner::tests::replay_len_saturates_for_hand_built_plans ... ok
+test planner::tests::property_planner_invariants ... ok
+test planner::tests::reserve_derives_from_env_contract ... ok
+test planner::tests::runtime_backtracking_reserve_mirrors_upstream_layout ... ok
+test planner::tests::swa_layers_never_dropped_when_truncation_off ... ok
+test planner::tests::validate_accepts_and_rejects ... ok
+test planner::tests::yoco_layout_total ... ok
+test ring::tests::over_rollback_errors_and_preserves_state ... ok
+test ring::tests::push_evicts_oldest_beyond_window ... ok
+test ring::tests::push_wrong_dim_errors_and_preserves_state ... ok
+test ring::tests::rollback_after_eviction ... ok
+test ring::tests::rollback_to_empty_and_reuse ... ok
+test ring::tests::start_position_math ... ok
+test ring::tests::window_rows_are_oldest_to_newest ... ok
+test ring::tests::zero_window_drops_every_row ... ok
+test ring::tests::property_matches_vecdeque_model ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/build/deepinfer-tessera/520466ff5c5653cd/out/deepinfer_tessera-520466ff5c5653cd)
+
+running 45 tests
+test config_map::tests::coverage_report_json_shape ... ok
+test config_map::tests::max_context_is_capped_by_the_model_positions ... ok
+test config_map::tests::json_round_trip ... ok
+test config_map::tests::missing_field_is_an_error ... ok
+test config_map::tests::options_bounds_are_enforced ... ok
+test config_map::tests::rope_wider_than_row_has_no_split ... ok
+test config_map::tests::zero_geometry_is_rejected ... ok
+test config_map::tests::v41_defaults_map_onto_the_reference_geometry ... ok
+test kvhandoff::tests::descriptor_maps_kept_rows ... ok
+test kvhandoff::tests::bad_magic_and_version_rejected ... ok
+test kvhandoff::tests::frame_round_trip ... ok
+test kvhandoff::tests::geometry_mismatches_rejected ... ok
+test kvhandoff::tests::packed_rows_report_their_packing ... ok
+test kvhandoff::tests::scale_bytes_are_rejected_for_now ... ok
+test kvhandoff::tests::wraps_and_unwraps_against_the_geometry ... ok
+test kvhandoff::tests::truncated_and_trailing_bytes_rejected ... ok
+test manifest::tests::fused_experts_split_with_row_ranges ... ok
+test manifest::tests::indexer_bindings_name_the_block_reason ... ok
+test manifest::tests::malformed_manifest_is_rejected ... ok
+test manifest::tests::q_norm_binds_ones_for_v41 ... ok
+test manifest::tests::v41_manifest_is_complete ... ok
+test manifest::tests::validation_catches_missing_layer_bindings ... ok
+test ninfer::tests::compat_validates_fields ... ok
+test ninfer::tests::default_model_id_is_artifact_stem ... ok
+test ninfer::tests::host_port_parsing ... ok
+test ninfer::tests::options_resolve_model_id ... ok
+test route::tests::builtin_families_are_unique ... ok
+test route::tests::detection_never_fails ... ok
+test route::tests::forced_tessera_beats_native ... ok
+test route::tests::foreign_models_route_to_tessera_everywhere ... ok
+test route::tests::heterogeneous_pd_splits_engines ... ok
+test route::tests::native_maps_onto_tessera_elsewhere ... ok
+test route::tests::native_stays_native_on_nvidia ... ok
+test route::tests::recipes_resolve_through_aliases ... ok
+test route::tests::sidecar_specs_route_hardware_independently ... ok
+test route::tests::spec_errors ... ok
+test route::tests::spec_round_trip ... ok
+test route::tests::strata_specs_roundtrip_and_route ... ok
+test route::tests::unknown_recipe_is_a_config_time_error ... ok
+test sidecar::tests::bad_status_is_rejected ... ok
+test sidecar::tests::chunked_bodies_decode_incrementally ... ok
+test sidecar::tests::empty_chunked_body_is_complete ... ok
+test sidecar::tests::free_ports_are_distinct ... ok
+test sidecar::tests::status_line_and_headers_parse ... ok
+test manifest::tests::json_round_trip ... ok
+
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/bin/mock-ninfer-serve.rs (target/release/build/deepinfer-tessera/145551a9f5d504f7/out/mock_ninfer_serve-145551a9f5d504f7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/mock-tessera-serve.rs (target/release/build/deepinfer-tessera/cb960aca37f41a4c/out/mock_tessera_serve-cb960aca37f41a4c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/ninfer_test.rs (target/release/build/deepinfer-tessera/2adbf30ad831b64b/out/ninfer_test-2adbf30ad831b64b)
+
+running 8 tests
+test dead_binary_is_spawn_error ... ok
+test explicit_port_is_honored ... ok
+kill: (23094): No such process
+test dropping_the_sidecar_kills_it ... ok
+test model_id_defaults_to_artifact_stem ... ok
+test kill_is_final_and_idempotent ... ok
+test model_id_override_is_honored ... ok
+test spawns_becomes_healthy_and_answers ... ok
+test streams_sse_events ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/sidecar_test.rs (target/release/build/deepinfer-tessera/8f422f1ea764ba5e/out/sidecar_test-8f422f1ea764ba5e)
+
+running 6 tests
+test dead_binary_is_spawn_error ... ok
+test explicit_port_is_honored ... ok
+kill: (23112): No such process
+test dropping_the_sidecar_kills_it ... ok
+test kill_is_final_and_idempotent ... ok
+test spawns_becomes_healthy_and_answers ... ok
+test streams_sse_events ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+   Doc-tests deepinfer_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_cutile
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_dsa
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_ep
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_eplb
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_fp8
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_gemm
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_gpu
+
+running 1 test
+test crates/gpu/src/nvtx.rs - nvtx::scope (line 80) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests deepinfer_grammar
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_graph
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_kernels
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_m4
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_mla
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_moe
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_mtp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_notebank
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_pd
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_prof
+
+running 1 test
+test crates/prof/src/lib.rs - (line 37) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests deepinfer_qwen4
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_runtime
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_sampler
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_scheduler
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_shm
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_strata
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_swa
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests deepinfer_tessera
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+WORKSPACE_DONE rc=0

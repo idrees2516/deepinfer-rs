@@ -1,0 +1,14 @@
+loading /tmp/my-project/models/Q4KM-dense4k.gguf (pages 1000 MiB, experts 700 MiB, rows 32 MiB, ctx 1024, draft 3) ...
+loaded in 7.1s: 40 layers (30 GDN + 10 QSA), hc 4, 256 experts (8 active), vocab 248320, PLE true, MTP true
+prompt: 23 tokens
+<think></think>Here are [tok 4: rss 2912300kB, pages 999 MiB (16003), experts 699 MiB (31440/0), rows 0 MiB (182/392)]
+ three tips to help [tok 8: rss 2941280kB, pages 999 MiB (16003), experts 699 MiB (35448/0), rows 0 MiB (255/394)]
+ you stay productive while [tok 12: rss 2961828kB, pages 999 MiB (16003), experts 699 MiB (39456/0), rows 0 MiB (329/395)]
+ working from home: [tok 16: rss 2995276kB, pages 999 MiB (16003), experts 699 MiB (43464/0), rows 0 MiB (402/397)]
+
+
+1. ** [tok 20: rss 2998024kB, pages 999 MiB (16003), experts 699 MiB (49440/0), rows 0 MiB (511/399)]
+
+
+[20 tokens in 476.6s = 0.042 tok/s | tier: 632340 hits / 133891 misses, 43487 MiB read, 999 MiB pages, 515 MiB pinned | experts: 54336 hits / 0 misses, 699 MiB slabs | rows: 597 hits / 402 misses]
+[spec: 7 rounds, 21 drafted / 13 accepted = 0.62 accepted/round, mean 2.86 tokens/round, 3 rollbacks]

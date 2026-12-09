@@ -1,0 +1,7 @@
+loading /tmp/my-project/models/Q4KM-dense4k.gguf (pages 1400 MiB, experts 0 MiB, rows 0 MiB, ctx 1024, draft 3) ...
+loaded in 6.6s: 40 layers (30 GDN + 10 QSA), hc 4, 256 experts (8 active), vocab 248320, PLE true, MTP false
+prompt: 23 tokens
+<think></think>Here are: 3.
+1.1. Create a dedicated workspace: Set up
+
+[20 tokens in 570.1s = 0.035 tok/s | tier: 943654 hits / 686556 misses, 43403 MiB read, 1399 MiB pages, 515 MiB pinned | experts: 0 hits / 902656 misses, 0 MiB slabs | rows: 0 hits / 0 misses]
