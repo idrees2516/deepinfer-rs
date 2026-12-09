@@ -1,0 +1,13 @@
+# Silicon-shaped build flags (the deepinfer-rs engine targets the host it
+# is built on: measure the silicon, then compile for it). `native` lets
+# LLVM lower the safe-Rust kernels to the full width the CPU measured —
+# AVX-512 zmm lanes, VNNI, AVX-512 BF16 — which the tier's dequant+GEMV
+# loops and the lane-16 dot kernels are shaped to use. FP semantics stay
+# bit-exact (Rust compiles without fast-math), so determinism contracts
+# hold on the wider code.
+#
+# Building for another machine? Override with:
+#   CARGO_ENCODED_RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build ...
+# (v3 = AVX2+FMA, v4 = AVX-512, or leave unset for a portable SSE2 build.)
+[build]
+rustflags = ["-C", "target-cpu=native"]

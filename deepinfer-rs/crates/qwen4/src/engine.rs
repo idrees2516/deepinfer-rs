@@ -28,8 +28,16 @@ pub const PREFILL_CHUNK: usize = 64;
 const MTP_CATCHUP_CHUNK: usize = 32;
 
 /// The expert-slab budget held during prefill (raised to the configured
-/// value once the prefill's GEMM transients are through).
-const EXPERT_PREFILL_BUDGET: usize = 96 * 1024 * 1024;
+/// value once the prefill's GEMM transients are through). One prompt
+/// chunk's per-layer routed union runs ~400-500 MiB (23 tokens x top-8
+/// over 256 experts ≈ 130-200 distinct experts x ~2.65 MiB); a budget
+/// under the union thrashed **inside a single layer's sweep** and
+/// re-read slabs the same layer wanted again (measured 28.1 GiB of
+/// prefill reads at 96 MiB, 23.6 GiB at 384 MiB — the union itself is
+/// the floor). 512 MiB holds one layer's union resident until the layer
+/// completes, with headroom for the ~64 MiB GEMM transients on 3.9 GiB
+/// of RAM.
+const EXPERT_PREFILL_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Load options.
 #[derive(Debug, Clone)]
@@ -108,6 +116,9 @@ pub struct SpecStats {
     pub emitted: usize,
     /// Partial-accept rounds (state rolled back and replayed).
     pub rollbacks: usize,
+    /// Verification rounds per draft depth (index = depth; `[0]` counts
+    /// the plain greedy rounds the controller fell back to).
+    pub depth_rounds: [usize; 5],
 }
 
 impl SpecStats {
@@ -276,6 +287,16 @@ impl Qwen4Engine {
     /// restore + a state-only replay of the accepted tokens). The emitted
     /// sequence is identical to plain greedy decoding.
     ///
+    /// The **draft depth adapts** (basalt's spec-controller shape): every
+    /// round picks the depth whose measured tokens-per-cost EMA is best
+    /// — probing each depth once before exploiting, re-probing on a slow
+    /// rotation as the context grows — with depth 0 (the plain greedy
+    /// anchor round) always in the running, so speculation self-disables
+    /// when the verify batch's expert union stops paying for itself on
+    /// this box. The MTP catch-up runs **lazily**: committed tokens wait
+    /// in a pending buffer that flushes (in bounded chunks) only when a
+    /// drafting round actually needs the head's state.
+    ///
     /// # Errors
     /// Tokenizer and forward errors.
     fn generate_spec(
@@ -328,10 +349,16 @@ impl Qwen4Engine {
             }
         }
 
-        let n_draft = head.draft;
+        let mut ctl = SpecCtl::new();
+        // The lazy catch-up: committed tokens (with their pairing h
+        // rows) not yet replayed through the head.
+        let mut pend_toks: Vec<u32> = Vec::new();
+        let mut pend_h: Vec<f32> = Vec::new();
+        let mut pend_pos = prompt.len();
         let mut stats = SpecStats::default();
         let mut emitted = 0usize;
         while emitted < opts.max_tokens {
+            let t_round = std::time::Instant::now();
             // --- the anchor token: the trunk's own greedy sample -----------
             let id_last = argmax(&logits);
             if id_last == eos {
@@ -344,10 +371,37 @@ impl Qwen4Engine {
             emitted += 1;
             model.prefetch_token_paths(state, id_last);
 
+            let n_draft = ctl.next_k(head.draft);
+            // The deferred catch-up flushes only when this round drafts.
+            if n_draft > 0 && !pend_toks.is_empty() {
+                let mut local = 0usize;
+                let mut pos = pend_pos;
+                for chunk in pend_toks.chunks(MTP_CATCHUP_CHUNK) {
+                    let h_chunk = &pend_h[local * hcd..(local + chunk.len()) * hcd];
+                    mtp::forward_chunk(
+                        &model.tier,
+                        &head.w,
+                        &model.cfg,
+                        &mut head.st,
+                        &mut head.sc,
+                        &model.embed,
+                        &model.rope,
+                        chunk,
+                        h_chunk,
+                        pos,
+                    )?;
+                    local += chunk.len();
+                    pos += chunk.len();
+                }
+                pend_toks.clear();
+                pend_h.clear();
+                pend_pos = pos;
+            }
+
             // --- draft: n tokens off the MTP head ---------------------------
             let q = state.len();
+            let h_pair = h_anchor.clone();
             let mut drafts = Vec::with_capacity(n_draft);
-            let entry_anchor = h_anchor.clone();
             let mut h_cur = h_anchor;
             let mut tok_cur = id_last;
             for pos in q..q + n_draft {
@@ -411,6 +465,7 @@ impl Qwen4Engine {
             stats.drafted += n_draft;
             stats.accepted += a;
             stats.emitted = emitted;
+            stats.depth_rounds[n_draft.min(4)] += 1;
             if a < n_draft {
                 stats.rollbacks += 1;
             }
@@ -427,26 +482,19 @@ impl Qwen4Engine {
                 model.forward_ex(state, &replay, scratch, LogitsMode::None)?;
             }
 
-            // --- the MTP catch-up over the committed tokens -----------------
+            // --- the lazy catch-up buffer grows by the committed tokens ----
             // [id_last@q, d_0@q+1 .. d_{a-1}@q+a] pair with
             // [h(q-1), h(q) .. h(q+a-1)].
-            let mut h_catch = entry_anchor;
+            pend_h.extend_from_slice(&h_pair);
             for r in 0..a {
-                h_catch.extend_from_slice(&out.h_all[r * hcd..(r + 1) * hcd]);
+                pend_h.extend_from_slice(&out.h_all[r * hcd..(r + 1) * hcd]);
             }
-            let committed: Vec<u32> = batch[..a + 1].to_vec();
-            mtp::forward_chunk(
-                &model.tier,
-                &head.w,
-                &model.cfg,
-                &mut head.st,
-                &mut head.sc,
-                &model.embed,
-                &model.rope,
-                &committed,
-                &h_catch,
-                t0,
-            )?;
+            pend_toks.extend_from_slice(&batch[..a + 1]);
+
+            // The round's cost includes everything the depth paid for its
+            // tokens: the deferred catch-up flush, drafting, the verify
+            // batch and the rollback replay.
+            ctl.note(n_draft, t_round.elapsed().as_secs_f64() * 1e3, (a + 1) as f64);
         }
         self.spec = stats;
         Ok(())
@@ -477,6 +525,84 @@ fn argmax(logits: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+/// The adaptive speculative-depth controller (basalt's spec controller,
+/// sized to what this box can measure directly): per-depth round-cost
+/// and tokens-committed EMAs feed a best tokens-per-cost choice, with
+/// every depth probed once before exploiting and a slow re-probe
+/// rotation keeping the estimates fresh as the context grows and the
+/// cache tiers shift. Depth 0 — the plain greedy anchor round — is always
+/// in the running, so speculation self-disables when the verify batch's
+/// expert union stops paying for itself (the CPU-spilled MoE cost curve:
+/// a T-token verify costs superlinearly more than one token).
+struct SpecCtl {
+    /// Round wall-milliseconds per depth (EMA; index = draft depth).
+    cost: [f64; 5],
+    /// Tokens committed per round at that depth (EMA).
+    tok: [f64; 5],
+    /// Rounds measured per depth.
+    seen: [u32; 5],
+    /// Rounds run.
+    round: usize,
+}
+
+/// The cost EMA weight (fast: the tiers move with the context).
+const SPEC_ALPHA_COST: f64 = 0.30;
+/// The tokens-per-round EMA weight (slow: acceptance drifts).
+const SPEC_ALPHA_TOK: f64 = 0.15;
+/// Re-probe a rotating depth every this many rounds.
+const SPEC_REPROBE: usize = 12;
+
+impl SpecCtl {
+    fn new() -> SpecCtl {
+        SpecCtl { cost: [0.0; 5], tok: [0.0; 5], seen: [0; 5], round: 0 }
+    }
+
+    /// The depth the next round drafts (0 = the plain anchor round).
+    fn next_k(&mut self, cap: usize) -> usize {
+        self.round += 1;
+        let cap = cap.min(4);
+        // Unmeasured depths first (the shallow drafts that pay on spilled
+        // experts probed before the deeper ones, plain last).
+        for &d in &[1usize, 2, 3, 4, 0] {
+            if d <= cap && self.seen[d] == 0 {
+                return d;
+            }
+        }
+        // A slow re-probe rotation keeps every depth's estimate warm.
+        if self.round % SPEC_REPROBE == 0 {
+            return (self.round / SPEC_REPROBE) % (cap + 1);
+        }
+        // Exploit: the best measured tokens-per-cost, ties to the
+        // shallower depth.
+        let mut best = 0usize;
+        let mut best_rate = f64::INFINITY;
+        for d in 0..=cap {
+            if self.seen[d] == 0 {
+                continue;
+            }
+            let rate = self.cost[d] / self.tok[d].max(1e-9);
+            if rate < best_rate {
+                best_rate = rate;
+                best = d;
+            }
+        }
+        best
+    }
+
+    /// Records one round at depth `k`: `ms` wall time, `tokens` committed.
+    fn note(&mut self, k: usize, ms: f64, tokens: f64) {
+        let k = k.min(4);
+        if self.seen[k] == 0 {
+            self.cost[k] = ms;
+            self.tok[k] = tokens;
+        } else {
+            self.cost[k] += SPEC_ALPHA_COST * (ms - self.cost[k]);
+            self.tok[k] += SPEC_ALPHA_TOK * (tokens - self.tok[k]);
+        }
+        self.seen[k] += 1;
+    }
 }
 
 /// Deterministic sampling: greedy at `temperature <= 0`, else

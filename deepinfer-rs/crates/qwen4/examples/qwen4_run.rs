@@ -28,10 +28,11 @@ fn main() -> Result<()> {
     let mut temp = 0.0f32;
     let mut top_p = 1.0f32;
     let mut chat = true;
-    // Speculation defaults off: on the 3.9 GB sandbox the verify batch's
-    // expert union cannot fit the slab cache (measured net-negative); pass
-    // --spec on machines with expert-cache headroom.
-    let mut spec = false;
+    // Speculation defaults on with the adaptive controller: it probes
+    // depth 0 (plain greedy) alongside the draft depths and keeps
+    // whichever measured best, so a box where the verify batch's expert
+    // union does not pay self-disables drafting.
+    let mut spec = true;
     let mut draft = 3usize;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -161,13 +162,14 @@ fn main() -> Result<()> {
     if has_mtp {
         let s = engine.spec;
         println!(
-            "[spec: {} rounds, {} drafted / {} accepted = {:.2} accepted/round, mean {:.2} tokens/round, {} rollbacks]",
+            "[spec: {} rounds, {} drafted / {} accepted = {:.2} accepted/round, mean {:.2} tokens/round, {} rollbacks | depths (plain,1,2,3,4): {:?}]",
             s.rounds,
             s.drafted,
             s.accepted,
             if s.drafted > 0 { s.accepted as f32 / s.drafted as f32 } else { 0.0 },
             s.mean_len(),
             s.rollbacks,
+            s.depth_rounds,
         );
     }
     Ok(())

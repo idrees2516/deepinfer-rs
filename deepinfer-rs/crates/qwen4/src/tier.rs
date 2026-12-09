@@ -58,6 +58,11 @@ const ROW_PREFETCH_MAX: usize = 64;
 /// approximate decay so a hot expert cools off when routing shifts).
 const EXPERT_HEAT_HALVE: u64 = 1 << 18;
 
+/// The second-chance keep floor: an expert noted at least this many
+/// times (i.e. re-selected across tokens — routing locality) survives
+/// eviction sweeps while one-touch newcomers leave first.
+const HEAT_KEEP_MIN: u8 = 2;
+
 /// A lightweight handle to one matrix (or row block of one) in a shard:
 /// where it is, its quant type and its row geometry.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,10 +240,15 @@ impl Cache {
 }
 
 /// The expert-slab cache: routed MoE experts resident as whole-region
-/// slabs, LRU-ordered. A slab serves GEMV exactly like a pinned region
-/// (every block, one buffer), is read exactly once (the prefetch worker
-/// prewarms it or the compute admits it on first touch), and its traffic
-/// never touches the page cache.
+/// slabs under **heat-aware second-chance** replacement. A slab serves
+/// GEMV exactly like a pinned region (every block, one buffer), is read
+/// exactly once (the prefetch worker prewarms it or the compute admits
+/// it on first touch), and its traffic never touches the page cache.
+/// Eviction consults the admission sketch: an expert the sketch has seen
+/// [`HEAT_KEEP_MIN`] or more times (re-selected — routing locality) is
+/// rotated to the back and survives, a one-touch newcomer leaves first —
+/// the frequency-aware keep that plain LRU cannot express, so a burst of
+/// cold experts cannot flush the hot working set.
 struct ExpertCache {
     map: HashMap<RegionId, Page>,
     lru: VecDeque<RegionId>,
@@ -260,21 +270,48 @@ impl ExpertCache {
         Some(Arc::clone(p))
     }
 
-    fn insert(&mut self, id: RegionId, data: Page, evictions: &mut usize) {
+    fn insert(&mut self, id: RegionId, data: Page, evictions: &mut usize, heat: &Heat) {
         let n = data.len();
         if self.budget == 0 || n > self.budget || self.map.contains_key(&id) {
             return;
         }
-        while self.bytes + n > self.budget {
+        self.bytes += n;
+        self.lru.push_back(id);
+        self.map.insert(id, data);
+        if self.bytes > self.budget {
+            self.evict_to(self.budget, evictions, heat);
+        }
+    }
+
+    /// The second-chance sweep: hot (re-selected) entries rotate to the
+    /// back and stay; cold entries leave, front first. At most one full
+    /// rotation of the ring — the budget is a hard bound, so when every
+    /// entry is hot the least-recently-used still leaves.
+    fn evict_to(&mut self, budget: usize, evictions: &mut usize, heat: &Heat) {
+        let cap = self.lru.len().saturating_mul(2).max(1);
+        let mut scanned = 0usize;
+        while self.bytes > budget && scanned < cap {
+            let Some(front) = self.lru.front().copied() else { return };
+            if heat.count_of(&front) >= HEAT_KEEP_MIN {
+                self.lru.pop_front();
+                self.lru.push_back(front);
+                scanned += 1;
+                continue;
+            }
+            self.lru.pop_front();
+            if let Some(p) = self.map.remove(&front) {
+                self.bytes -= p.len();
+                *evictions += 1;
+            }
+        }
+        // Still over (everything hot): the frontmost leaves regardless.
+        while self.bytes > budget {
             let Some(v) = self.lru.pop_front() else { return };
             if let Some(p) = self.map.remove(&v) {
                 self.bytes -= p.len();
                 *evictions += 1;
             }
         }
-        self.bytes += n;
-        self.lru.push_back(id);
-        self.map.insert(id, data);
     }
 }
 
@@ -305,6 +342,12 @@ impl Heat {
 
     fn known(&self, id: &RegionId) -> bool {
         self.counts.contains_key(id)
+    }
+
+    /// The sketch count of one region (0 when never noted) — the
+    /// eviction sweep's keep-or-leave signal.
+    fn count_of(&self, id: &RegionId) -> u8 {
+        self.counts.get(id).copied().unwrap_or(0)
     }
 }
 
@@ -406,6 +449,9 @@ struct Inner {
     row_hits: Mutex<usize>,
     row_misses: Mutex<usize>,
     row_evictions: Mutex<usize>,
+    /// The whole-slab reads in flight (single-flight claims: an expert
+    /// is read from storage exactly once no matter who asks first).
+    in_flight: Mutex<std::collections::HashSet<RegionId>>,
     /// The async prefetch lane (the MFlashKV read-ahead): a queue of
     /// region reads a background worker warms into the CLOCK cache
     /// while the compute threads crunch the current block.
@@ -474,6 +520,7 @@ impl WeightTier {
             row_hits: Mutex::new(0),
             row_misses: Mutex::new(0),
             row_evictions: Mutex::new(0),
+            in_flight: Mutex::new(std::collections::HashSet::new()),
             prefetch: Mutex::new(VecDeque::new()),
             prefetched: Mutex::new(0),
         });
@@ -723,9 +770,16 @@ impl WeightTier {
         (p, page_idx as usize * bpp, covers)
     }
 
-    /// The slab of a routed expert: the resident slab if there is one, else
-    /// (budget permitting) one synchronous whole-region read admitted to
-    /// the cache. `None` when the slab budget is off or too small.
+    /// The slab of a routed expert: the resident slab if there is one,
+    /// else (budget permitting) one whole-region read admitted to the
+    /// cache — **single-flighted**: whoever arrives first (the prefetch
+    /// worker prewarming ahead of the compute, or the compute itself)
+    /// claims the read in `in_flight`, every other waiter polls until the
+    /// winner publishes the slab, so an expert is read from storage
+    /// exactly once (before the claim, a racing compute thread could
+    /// re-read a slab the worker was mid-fetching — measured as ~2x the
+    /// bytes on the wire). `None` when the slab budget is off or too
+    /// small, or the read fails.
     fn slab_of(&self, id: &RegionId) -> Option<Page> {
         let need = id.len as usize;
         {
@@ -737,18 +791,52 @@ impl WeightTier {
                 return Some(p);
             }
         }
+        if !self.claim_expert_read(id) {
+            // Another thread is fetching this exact slab: poll for its
+            // publication (a slab read is ~13 ms), and take the read over
+            // only if the claimant released without publishing.
+            loop {
+                {
+                    let mut ex = self.inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(p) = ex.get(id) {
+                        return Some(p);
+                    }
+                }
+                if self.claim_expert_read(id) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(400));
+            }
+        }
         let mut buf = vec![0u8; need];
-        if self.inner.files[id.shard].read_exact_at(&mut buf, id.start).is_err() {
+        let ok = self.inner.files[id.shard].read_exact_at(&mut buf, id.start).is_ok();
+        self.release_expert_read(id);
+        if !ok {
             return None;
         }
         *self.inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += need as u64;
         let p = Page::new(buf);
         {
+            // Lock order (everywhere): heat before expert — the sweep's
+            // keep-or-leave reads the sketch under both.
+            let h = self.inner.heat.lock().unwrap_or_else(|p| p.into_inner());
             let mut ex = self.inner.expert.lock().unwrap_or_else(|p| p.into_inner());
             let mut ev = self.inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner());
-            ex.insert(*id, Arc::clone(&p), &mut ev);
+            ex.insert(*id, Arc::clone(&p), &mut ev, &h);
         }
         Some(p)
+    }
+
+    /// Claims `id` for a whole-slab read: `true` to the one caller that
+    /// wins the claim, `false` when a fetch is already in flight.
+    fn claim_expert_read(&self, id: &RegionId) -> bool {
+        let mut fl = self.inner.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        fl.insert(*id)
+    }
+
+    /// Releases the claim (after the read finished, published or not).
+    fn release_expert_read(&self, id: &RegionId) {
+        self.inner.in_flight.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     }
 
     /// Quantized GEMV: `y = W x` over the region's rows (`W` is `[out, in]`,
@@ -776,7 +864,11 @@ impl WeightTier {
             region.out_len,
             region.in_len
         );
-        if region.out_len < 2048 {
+        // Both cores on the decode sweep: the dense projections of one
+        // layer (512..2048 rows) dwarf a task's overhead, so the row split
+        // (bit-identical by the disjoint-row contract) runs them alongside
+        // the prefetch lane's reads. Anything smaller stays sequential.
+        if region.out_len < 512 {
             return self.gemv(region, x, y);
         }
         let tier = self.clone();
@@ -796,7 +888,66 @@ impl WeightTier {
         y.copy_from_slice(&g);
         Ok(())
     }
+}
 
+/// The machine-code dot: 16 parallel lane accumulators. Chunk boundaries
+/// are 16-aligned **global** row positions — the decode GEMV accumulates
+/// one call per quant block (every ggml block quant's `elements_per_block`
+/// is a multiple of 16: Q4_K/Q5_K/Q6_K 256, Q8_0/IQ4_NL 32) and the
+/// prefill GEMM makes one call over the whole row — so both assign every
+/// product to the same lane and stay **bit-identical**, while the pure
+/// fixed-index loop body lowers to one AVX-512 zmm (or ymm pair) pass per
+/// chunk: 16 multiplies and 16 adds, no FMA contraction, strict FP — the
+/// same bits on every target.
+#[inline]
+fn dot_lane16(a: &[f32], b: &[f32], base: usize, lane: &mut [f32; 16]) {
+    if base & 15 == 0 {
+        dot_lane16_aligned(a, b, lane);
+        return;
+    }
+    // The general (never real-geometry) form: fold each product by its
+    // global row position so any caller stays consistent with the
+    // aligned form's lane assignment.
+    let n = a.len();
+    for i in 0..n {
+        lane[(base + i) & 15] += a[i] * b[i];
+    }
+}
+
+/// The fixed-index kernel (the hot path): `a[0]` sits at a 16-aligned row
+/// position, so lane `t` receives exactly the products at positions
+/// `≡ t (mod 16)`; the tail (n % 16, impossible for the block geometries
+/// but kept exact for arbitrary lengths) folds with the same assignment.
+#[inline]
+fn dot_lane16_aligned(a: &[f32], b: &[f32], lane: &mut [f32; 16]) {
+    let n = a.len();
+    let n16 = n & !15;
+    let mut c = 0;
+    while c < n16 {
+        for t in 0..16 {
+            lane[t] += a[c + t] * b[c + t];
+        }
+        c += 16;
+    }
+    while c < n {
+        let t = (c - n16) & 15;
+        lane[t] += a[c] * b[c];
+        c += 1;
+    }
+}
+
+/// The fixed left-to-right reduction of the lane accumulators (the row
+/// total; a strict sequential fold, never a tree, so every target agrees).
+#[inline]
+fn lane16_total(lane: &[f32; 16]) -> f32 {
+    let mut t = 0.0f32;
+    for v in lane {
+        t += v;
+    }
+    t
+}
+
+impl WeightTier {
     /// Rows `[row0, row0 + rows)` of the GEMV (the shared sequential kernel).
     fn gemv_rows(&self, region: &Region, x: &[f32], y: &mut [f32], row0: usize, rows: usize) -> Result<()> {
         ensure!(
@@ -818,7 +969,7 @@ impl WeightTier {
         let mut cur = Page::from(Vec::new());
         for (ri, yv) in y.iter_mut().enumerate() {
             let row = row0 + ri;
-            let mut acc = 0.0f32;
+            let mut lane = [0.0f32; 16];
             for b in 0..bpr {
                 let block = row * bpr + b;
                 if !(cur_first..cur_first.saturating_add(cur_count)).contains(&block) {
@@ -832,14 +983,9 @@ impl WeightTier {
                     continue; // tail-page padding, never addressed by valid regions
                 }
                 region.ty.dequant_row(&cur[off..off + bb], &mut scratch, vpb as u64)?;
-                let xs = &x[b * vpb..(b + 1) * vpb];
-                let mut partial = 0.0f32;
-                for (s, xv) in scratch.iter().zip(xs.iter()) {
-                    partial += s * xv;
-                }
-                acc += partial;
+                dot_lane16(&scratch, &x[b * vpb..(b + 1) * vpb], b * vpb, &mut lane);
             }
-            *yv = acc;
+            *yv = lane16_total(&lane);
         }
         Ok(())
     }
@@ -1073,8 +1219,18 @@ pub fn project(
     if scratch.len() != need {
         *scratch = vec![0.0; need];
     }
-    tier.dequant_region_par(region, &mut scratch[..])?;
-    let y = gemm_nt_par(x, &scratch[..], t_count, region.out_len, in_len)?;
+    tier.dequant_region_par(region, scratch)?;
+    // Hand the dequantized rows to the GEMM as the moved buffer itself
+    // (a whole dense region is 16-64 MiB of f32 — re-copying it per
+    // layer chunk was measurable prefill overhead); the Arc comes back
+    // with refcount 1 and unwraps for free into the reused scratch.
+    let b: Arc<Vec<f32>> = Arc::new(std::mem::take(scratch));
+    let a: Arc<Vec<f32>> = Arc::new(x.to_vec());
+    let y = gemm_nt_shared(&a, &b, t_count, region.out_len, in_len)?;
+    *scratch = match Arc::try_unwrap(b) {
+        Ok(v) => v,
+        Err(shared) => (*shared).clone(),
+    };
     out.copy_from_slice(&y);
     Ok(())
 }
@@ -1172,12 +1328,24 @@ fn prefetch_worker(weak: Weak<Inner>) {
                         ex.map.contains_key(&task.id)
                     };
                     if !already {
-                        let mut buf = vec![0u8; region.len as usize];
-                        if tier.inner.files[region.shard].read_exact_at(&mut buf, region.start).is_ok() {
-                            *inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += region.len;
-                            let mut ex = inner.expert.lock().unwrap_or_else(|p| p.into_inner());
-                            let mut ev = inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner());
-                            ex.insert(task.id, Arc::new(buf), &mut ev);
+                        // Single-flight: skip when the compute thread is
+                        // already mid-read on this exact slab (it will
+                        // publish); claim otherwise, read, publish, release.
+                        let claimed = WeightTier { inner: Arc::clone(&inner) }.claim_expert_read(&task.id);
+                        if claimed {
+                            let mut buf = vec![0u8; region.len as usize];
+                            let ok = tier.inner.files[region.shard]
+                                .read_exact_at(&mut buf, region.start)
+                                .is_ok();
+                            WeightTier { inner: Arc::clone(&inner) }.release_expert_read(&task.id);
+                            if ok {
+                                *inner.bytes_read.lock().unwrap_or_else(|p| p.into_inner()) += region.len;
+                                // Heat before expert (the sweep consults the sketch).
+                                let h = inner.heat.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut ex = inner.expert.lock().unwrap_or_else(|p| p.into_inner());
+                                let mut ev = inner.expert_evictions.lock().unwrap_or_else(|p| p.into_inner());
+                                ex.insert(task.id, Arc::new(buf), &mut ev, &h);
+                            }
                         }
                     }
                     *inner.prefetched.lock().unwrap_or_else(|p| p.into_inner()) += 1;
@@ -1220,11 +1388,11 @@ pub fn gemm_nt_shared(a: &Arc<Vec<f32>>, b: &Arc<Vec<f32>>, m: usize, n: usize, 
                 let brow = &b[nb * k..(nb + 1) * k];
                 for mi in 0..m {
                     let arow = &a[mi * k..(mi + 1) * k];
-                    let mut acc = 0.0f32;
-                    for (av, bv) in arow.iter().zip(brow.iter()) {
-                        acc += av * bv;
-                    }
-                    local[mi * stripe + ni] = acc;
+                    // The same lane-16 dot the decode GEMV uses (base 0,
+                    // whole row): prefill and decode stay bit-identical.
+                    let mut lane = [0.0f32; 16];
+                    dot_lane16(arow, brow, 0, &mut lane);
+                    local[mi * stripe + ni] = lane16_total(&lane);
                 }
             }
             let mut g = out.lock().unwrap_or_else(|p| p.into_inner());
