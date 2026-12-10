@@ -710,7 +710,8 @@ pub struct HotSlab {
 }
 
 impl LamqLinear {
-    /// A shallow clone for registration (the Arcs share).
+    /// A shallow clone for registration (the Arcs share, the NVFP4
+    /// parts carry over).
     fn clone_shallow(&self) -> LamqLinear {
         LamqLinear {
             fmt: self.fmt.clone(),
@@ -724,7 +725,12 @@ impl LamqLinear {
             row_scale: self.row_scale.clone(),
             lora_a: self.lora_a.clone(),
             lora_b: self.lora_b.clone(),
-            nv: None,
+            nv: self.nv.as_ref().map(|v| Nvfp4 {
+                codes: Arc::clone(&v.codes),
+                block_scales: Arc::clone(&v.block_scales),
+                outer: v.outer,
+                s_blk: v.s_blk,
+            }),
         }
     }
 }
