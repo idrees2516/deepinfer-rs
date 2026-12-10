@@ -265,7 +265,7 @@ pub fn fwht(x: &mut [f32]) -> Result<()> {
 /// # Errors
 /// As [`fwht`].
 pub fn rht_in(x: &mut [f32], signs: &[f32]) -> Result<()> {
-    ensure!(signs.len() >= x.len(), InvalidArgument, "rht_in: {0} signs for {} values", signs.len());
+    ensure!(signs.len() >= x.len(), InvalidArgument, "rht_in: {} signs for {} values", signs.len(), x.len());
     for (v, s) in x.iter_mut().zip(signs.iter()) {
         *v *= s;
     }

@@ -53,7 +53,7 @@ pub fn forward_chunk(
         let r = crate::moe::route(&router_logits[t * cfg.n_expert..(t + 1) * cfg.n_expert], cfg.n_expert_used);
         // The gu input rotation is shared by every expert of the layer.
         xr_gu.copy_from_slice(xt);
-        lf::rht_in(&mut xr_gu, &m.gu_s_in)?;
+        lf::rht_in(&mut xr_gu, &m.gu_s_in).map_err(|e| deepinfer_core::Error::invalid(format!("moe gu rot: {e}")))?;
         let mut acc = vec![0.0f32; d];
         for (k, &e) in r.experts.iter().enumerate() {
             let wgt = r.weights[k];
@@ -130,7 +130,7 @@ fn expert_dn(m: &LamqMoe, e: usize, store: &LamqStore, hidden: &[f32], wrow: &mu
         // The dn input rotation is per expert.
         let mut xr = hidden.to_vec();
         if let Some(all) = &fmt.s_in {
-            lf::rht_in(&mut xr, &all[slot as usize])?;
+            lf::rht_in(&mut xr, &all[slot as usize]).map_err(|e| deepinfer_core::Error::invalid(format!("moe dn hot rot: {e}")))?;
         }
         decode_slab_rows_dn(fmt, slot as usize, &xr, wrow, y, store)?;
         if let Some(all) = &fmt.s_out {
