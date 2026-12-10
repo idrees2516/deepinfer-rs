@@ -20,3 +20,18 @@ fetches + set-assoc-style row cache (basalt ple_reader), adaptive draft
 depth with probes and cost EMAs (basalt spec/draft_policy + controller),
 B=2-first draft preference (silicon-shaped MTP-1 lossless verify),
 prefill expert-union budget sizing (basalt resident-experts).
+
+## LAMQ session (the LookAtMyQuant pack, 2026-12-10)
+
+- The 3.5-10.6GB split (18.56 GB on disk, 2.9 GB hot set) loads and
+  runs end-to-end on the InstaBox "ade" machine (4 vCPU EPYC with
+  AVX-512, 8 GB): `loaded in 1.9-16.5s`, RSS 4.13 GB, 23-token chat
+  prompts, prefill + decode through the packed codecs, the PLE
+  n-gram reader, and the hot/cold MoE.
+- The codec layer is bit-exact against the reference NumPy (11 oracle
+  fixtures committed; 27 tests green).
+- Remaining before quality parity: the generated text is incoherent —
+  one or more LAMQ wiring mappings (hc mixer formula, the PLE layer's
+  gating, or an expert-side rotation) differs from the reference; the
+  next step is a per-layer diff harness against lookatmyquant's
+  runtime (their numpy codec needs no torch for the linear paths).
