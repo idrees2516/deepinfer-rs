@@ -396,6 +396,9 @@ pub fn load(dir: &Path, opts: &LamqOptions, tier: &WeightTier) -> Result<Qwen4Mo
         let table = PleTable::open(dir, luts_owned, opts.ple_pin_bytes)?;
         let num_rows = table.num_rows;
         let tdim = table.dim;
+        // The module's row width is the table's own (128), not the
+        // embedding dim the HF config names.
+        cfg.ple.as_mut().map(|p| p.head_dim = tdim);
         let slot = store.push(LamqTensor::Ple(Arc::new(std::sync::Mutex::new(table))));
         ple = Some(PleWeights {
             key: vregion(key.1, key.0.m, key.0.n),
