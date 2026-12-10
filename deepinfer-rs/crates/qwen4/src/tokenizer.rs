@@ -209,11 +209,15 @@ impl Qwen4Tokenizer {
         let text = std::str::from_utf8(&raw).map_err(|_| Error::invalid("tokenizer.json is not utf8"))?;
 
         // The vocab: scan `"piece":id` pairs inside the model's vocab
-        // object, in file order.
-        let vocab_start = text
-            .find("\"vocab\":{")
-            .ok_or_else(|| Error::invalid("tokenizer.json has no vocab"))?
-            + "\"vocab\":".len();
+        // object, in file order (the file may be pretty-printed, so the
+        // brace may sit on a later line).
+        let vocab_at = text
+            .find("\"vocab\"")
+            .ok_or_else(|| Error::invalid("tokenizer.json has no vocab"))?;
+        let vocab_start = text[vocab_at..]
+            .find('{')
+            .map(|o| vocab_at + o + 1)
+            .ok_or_else(|| Error::invalid("tokenizer.json vocab has no object"))?;
         let mut piece_to_id = HashMap::new();
         let mut id_to_piece: Vec<String> = Vec::new();
         {
@@ -221,24 +225,30 @@ impl Qwen4Tokenizer {
             // Grow to the full vocab by two passes: collect (id, piece)
             // then place.
             let mut pairs: Vec<(u32, String)> = Vec::new();
-            while text[i..].starts_with("\"") || text[i..].starts_with(",") {
-                if text.as_bytes()[i] == b',' {
+            loop {
+                // Skip whitespace and separators.
+                while i < text.len() && (text.as_bytes()[i] == b',' || text.as_bytes()[i].is_ascii_whitespace()) {
                     i += 1;
-                    continue;
+                }
+                if i >= text.len() || text.as_bytes()[i] == b'}' {
+                    break;
                 }
                 // Read the key string.
                 let (key, next) = read_json_string(text, i)?;
                 i = next;
-                // Skip ':'.
+                // Skip to the ':' then the number.
                 while i < text.len() && text.as_bytes()[i] != b':' {
                     i += 1;
                 }
                 i += 1;
-                // Read the number.
-                let num_start = i;
-                while i < text.len() && (text.as_bytes()[i].is_ascii_digit()) {
+                while i < text.len() && text.as_bytes()[i].is_ascii_whitespace() {
                     i += 1;
                 }
+                let num_start = i;
+                while i < text.len() && text.as_bytes()[i].is_ascii_digit() {
+                    i += 1;
+                }
+                ensure!(i > num_start, InvalidArgument, "tokenizer.json vocab id missing");
                 let id: u32 = text[num_start..i]
                     .parse()
                     .map_err(|_| Error::invalid("tokenizer.json vocab id"))?;
@@ -256,8 +266,8 @@ impl Qwen4Tokenizer {
 
         // The merges: `["a b", ...]` inside model.merges.
         let mut merges = HashMap::new();
-        if let Some(mpos) = text.find("\"merges\":[") {
-            let mut i = mpos + "\"merges\":[".len();
+        if let Some(mpos) = text.find("\"merges\"").and_then(|m| text[m..].find('[').map(|o| m + o + 1)) {
+            let mut i = mpos;
             let mut rank = 0usize;
             loop {
                 if i >= text.len() {
@@ -287,8 +297,8 @@ impl Qwen4Tokenizer {
 
         // The added tokens (specials).
         let mut specials: Vec<(String, u32)> = Vec::new();
-        if let Some(apos) = text.find("\"added_tokens\":[") {
-            let mut i = apos;
+        if let Some(apos) = text.find("\"added_tokens\"").and_then(|m| text[m..].find('[').map(|o| m + o + 1)) {
+            let mut i = apos - 1;
             // Scan objects of the array for "id" and "content" pairs.
             while let Some(obj) = text[i..].find("{") {
                 let obj_start = i + obj;
