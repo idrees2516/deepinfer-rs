@@ -315,14 +315,16 @@ impl Qwen4Tokenizer {
                     None => break,
                 };
                 let body = &text[obj_start..obj_end];
-                let id = body
-                    .find("\"id\":")
-                    .and_then(|p| body[p + 5..].split(|c: char| !c.is_ascii_digit()).next())
-                    .and_then(|n| n.parse::<u32>().ok());
-                let content = body.find("\"content\":\"").and_then(|p| {
-                    let rest = &body[p + 11..];
-                    let end = rest.find('"')?;
-                    Some(rest[..end].to_string())
+                let id = body.find("\"id\"").and_then(|p| {
+                    let rest = body[p + 4..].trim_start().strip_prefix(':')?.trim_start();
+                    let num: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    num.parse::<u32>().ok()
+                });
+                let content = body.find("\"content\"").and_then(|p| {
+                    let rest = body[p + 9..].trim_start();
+                    let rest = rest.strip_prefix(':')?.trim_start();
+                    let q = rest.find('"')?;
+                    read_json_string(rest, q).ok().map(|(v, _)| v)
                 });
                 if let (Some(id), Some(content)) = (id, content) {
                     specials.push((content, id));
@@ -347,6 +349,12 @@ impl Qwen4Tokenizer {
             bos: None,
             vocab,
         })
+    }
+
+    /// The first few specials (debugging).
+    #[must_use]
+    pub fn specials_head(&self) -> Vec<(String, u32)> {
+        self.specials.iter().take(6).cloned().collect()
     }
 
     /// The vocabulary size.
