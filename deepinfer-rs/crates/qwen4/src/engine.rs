@@ -220,9 +220,9 @@ impl Qwen4Engine {
     ///
     /// # Errors
     /// Pack and tokenizer errors.
-    fn load_lamq(dir: &Path, path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Qwen4Engine> {
-        let gf = GgufFile::open(path.as_ref())?;
-        let tok = Qwen4Tokenizer::from_gguf(&gf)?;
+    fn load_lamq(dir: &Path, _path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Qwen4Engine> {
+        let eos = 248_044;
+        let tok = Qwen4Tokenizer::from_tokenizer_json(&dir.join("tokenizer.json"), eos)?;
         let empty: [std::path::PathBuf; 0] = [];
         let tier = WeightTier::open(&empty, 16 * 1024 * 1024)?;
         let lopts = crate::lamq::loader::LamqOptions {

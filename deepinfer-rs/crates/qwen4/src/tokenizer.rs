@@ -32,6 +32,53 @@ pub struct Qwen4Tokenizer {
     vocab: usize,
 }
 
+
+/// Reads one JSON string at `text[start..]` (must point at `"`),
+/// returning the decoded value and the index just past the closing
+/// quote.
+fn read_json_string(text: &str, start: usize) -> Result<(String, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return Err(Error::invalid("expected a string"));
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Ok((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                match bytes.get(i) {
+                    Some(b'n') => out.push('\n'),
+                    Some(b't') => out.push('\t'),
+                    Some(b'r') => out.push('\r'),
+                    Some(b'"') => out.push('"'),
+                    Some(b'\\') => out.push('\\'),
+                    Some(b'/') => out.push('/'),
+                    Some(b'u') => {
+                        let hex = text.get(i + 1..i + 5).unwrap_or("");
+                        let cp = u32::from_str_radix(hex, 16).unwrap_or(0xFFFD);
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        i += 4;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            _ => {
+                // Copy raw utf8 bytes.
+                let ch_start = i;
+                while i < bytes.len() && bytes[i] & 0xC0 == 0x80 {
+                    i += 1;
+                }
+                out.push_str(&text[ch_start..=i.min(bytes.len() - 1).max(ch_start)]);
+                i += 1;
+            }
+        }
+    }
+    Err(Error::invalid("unterminated string"))
+}
+
 /// The GPT-2 `bytes_to_unicode` table (exact).
 fn byte_level_table() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u8> = Vec::new();
@@ -144,6 +191,143 @@ impl Qwen4Tokenizer {
             eos,
             bos,
             vocab: tokens.len(),
+        })
+    }
+
+
+    /// Builds the tokenizer from a Hugging Face `tokenizer.json` (the
+    /// LAMQ packs ship one instead of GGUF metadata). The vocab object's
+    /// insertion order defines the ids, so this reads the pairs with a
+    /// lightweight ordered scanner rather than a hash-keyed JSON parser.
+    ///
+    /// # Errors
+    /// [`Error::Io`] on read failure; [`Error::InvalidArgument`] when
+    /// the vocabulary or merges are missing.
+    pub fn from_tokenizer_json(path: &std::path::Path, eos: u32) -> Result<Qwen4Tokenizer> {
+        let raw = std::fs::read(path)
+            .map_err(|e| Error::Io(format!("read tokenizer.json: {e}")))?;
+        let text = std::str::from_utf8(&raw).map_err(|_| Error::invalid("tokenizer.json is not utf8"))?;
+
+        // The vocab: scan `"piece":id` pairs inside the model's vocab
+        // object, in file order.
+        let vocab_start = text
+            .find("\"vocab\":{")
+            .ok_or_else(|| Error::invalid("tokenizer.json has no vocab"))?
+            + "\"vocab\":".len();
+        let mut piece_to_id = HashMap::new();
+        let mut id_to_piece: Vec<String> = Vec::new();
+        {
+            let mut i = vocab_start;
+            // Grow to the full vocab by two passes: collect (id, piece)
+            // then place.
+            let mut pairs: Vec<(u32, String)> = Vec::new();
+            while text[i..].starts_with("\"") || text[i..].starts_with(",") {
+                if text.as_bytes()[i] == b',' {
+                    i += 1;
+                    continue;
+                }
+                // Read the key string.
+                let (key, next) = read_json_string(text, i)?;
+                i = next;
+                // Skip ':'.
+                while i < text.len() && text.as_bytes()[i] != b':' {
+                    i += 1;
+                }
+                i += 1;
+                // Read the number.
+                let num_start = i;
+                while i < text.len() && (text.as_bytes()[i].is_ascii_digit()) {
+                    i += 1;
+                }
+                let id: u32 = text[num_start..i]
+                    .parse()
+                    .map_err(|_| Error::invalid("tokenizer.json vocab id"))?;
+                pairs.push((id, key));
+            }
+            id_to_piece = vec![String::new(); pairs.len()];
+            for (id, key) in pairs {
+                if (id as usize) < id_to_piece.len() {
+                    id_to_piece[id as usize] = key.clone();
+                }
+                piece_to_id.insert(key, id);
+            }
+        }
+        ensure!(!id_to_piece.is_empty(), InvalidArgument, "the tokenizer vocabulary is empty");
+
+        // The merges: `["a b", ...]` inside model.merges.
+        let mut merges = HashMap::new();
+        if let Some(mpos) = text.find("\"merges\":[") {
+            let mut i = mpos + "\"merges\":[".len();
+            let mut rank = 0usize;
+            loop {
+                if i >= text.len() {
+                    break;
+                }
+                match text.as_bytes()[i] {
+                    b',' | b' ' | b'\n' => {
+                        i += 1;
+                        continue;
+                    }
+                    b']' => break,
+                    b'"' => {
+                        let (m, next) = read_json_string(text, i)?;
+                        i = next;
+                        if let Some((l, r)) = m.split_once(' ') {
+                            merges.insert((l.to_string(), r.to_string()), rank);
+                            rank += 1;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        ensure!(!merges.is_empty(), InvalidArgument, "tokenizer.json has no merges");
+
+        // The added tokens (specials).
+        let mut specials: Vec<(String, u32)> = Vec::new();
+        if let Some(apos) = text.find("\"added_tokens\":[") {
+            let mut i = apos;
+            // Scan objects of the array for "id" and "content" pairs.
+            while let Some(obj) = text[i..].find("{") {
+                let obj_start = i + obj;
+                let obj_end = match text[obj_start..].find("}") {
+                    Some(e) => obj_start + e,
+                    None => break,
+                };
+                let body = &text[obj_start..obj_end];
+                let id = body
+                    .find("\"id\":")
+                    .and_then(|p| body[p + 5..].split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|n| n.parse::<u32>().ok());
+                let content = body.find("\"content\":\"").and_then(|p| {
+                    let rest = &body[p + 11..];
+                    let end = rest.find('"')?;
+                    Some(rest[..end].to_string())
+                });
+                if let (Some(id), Some(content)) = (id, content) {
+                    specials.push((content, id));
+                }
+                i = obj_end;
+            }
+        }
+        let mut specials_by_len = specials.clone();
+        specials_by_len.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+
+        let (byte_to_piece, piece_to_byte) = byte_level_table();
+        let vocab = id_to_piece.len();
+        Ok(Qwen4Tokenizer {
+            piece_to_id,
+            id_to_piece,
+            specials,
+            specials_by_len,
+            byte_to_piece,
+            piece_to_byte,
+            merges,
+            eos,
+            bos: None,
+            vocab,
         })
     }
 
