@@ -143,7 +143,9 @@ fn head_gemv_par(
     let out = Arc::new(std::sync::Mutex::new(vec![0.0f32; h.vocab]));
     for bk in &h.buckets {
         let mut xr = x.to_vec();
-        lf::rht_in(&mut xr, &bk.s_in).map_err(|e| Error::invalid(format!("head bucket rot ({}): {e}", bk.fmt)))?;
+        if bk.fmt != "fp16" {
+            lf::rht_in(&mut xr, &bk.s_in)?;
+        }
         let xr = Arc::new(xr);
         let lut: Arc<Vec<f32>> = match &bk.lut {
             Some(l) => Arc::clone(l),

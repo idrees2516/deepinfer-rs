@@ -241,9 +241,12 @@ impl LamqHead {
                     .ok_or_else(|| Error::invalid(format!("no lut for head bucket {}", bk.fmt)))?
                     .as_slice(),
             };
-            // The input rotation is per bucket.
+            // The input rotation is per bucket (fp16 buckets are stored
+            // unrotated).
             let mut xr = x.to_vec();
-            lf::rht_in(&mut xr, &bk.s_in)?;
+            if bk.fmt != "fp16" {
+                lf::rht_in(&mut xr, &bk.s_in)?;
+            }
             for r in 0..bk.m {
                 if bk.fmt == "fp16" {
                     for (c, o) in wrow.iter_mut().enumerate() {
