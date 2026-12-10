@@ -42,6 +42,10 @@ const EXPERT_PREFILL_BUDGET: usize = 512 * 1024 * 1024;
 /// Load options.
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
+    /// A LookAtMyQuant pack directory (a `qwen4-packed-1-split`); when
+    /// set, the weights load from the pack instead of a GGUF and
+    /// `ple_table` / `cache_budget` apply to the pack's readers.
+    pub lamq: Option<PathBuf>,
     /// The `--ple` engram table override (another GGUF holding just
     /// `per_layer_token_embd`); the model's own table shard may be absent.
     pub ple_table: Option<PathBuf>,
@@ -66,6 +70,7 @@ pub struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> Self {
         LoadOptions {
+            lamq: None,
             ple_table: None,
             // The measured stack on the 3.9 GB sandbox: the dense sweep
             // (~1.15 GB) fits the page budget with the experts off the
@@ -170,6 +175,9 @@ impl Qwen4Engine {
     /// shape (see [`TensorMap::open`], [`config_from_gguf`],
     /// [`Qwen4Model::load`]).
     pub fn load(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Qwen4Engine> {
+        if let Some(dir) = &opts.lamq {
+            return Self::load_lamq(dir, path, opts);
+        }
         let map = match &opts.ple_table {
             Some(ple) => TensorMap::open_with_ple_table(path.as_ref(), ple)?,
             None => TensorMap::open(path.as_ref())?,
@@ -200,6 +208,37 @@ impl Qwen4Engine {
             tok,
             cfg,
             mtp,
+            state,
+            scratch: ModelScratch::default(),
+            expert_budget: opts.expert_cache,
+            spec: SpecStats::default(),
+        })
+    }
+
+    /// Loads a LookAtMyQuant pack (`dir`) — the GGUF `path` supplies only
+    /// the tokenizer (the packs ship the same tokenizer as the model).
+    ///
+    /// # Errors
+    /// Pack and tokenizer errors.
+    fn load_lamq(dir: &Path, path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Qwen4Engine> {
+        let gf = GgufFile::open(path.as_ref())?;
+        let tok = Qwen4Tokenizer::from_gguf(&gf)?;
+        let empty: [std::path::PathBuf; 0] = [];
+        let tier = WeightTier::open(&empty, 16 * 1024 * 1024)?;
+        let lopts = crate::lamq::loader::LamqOptions {
+            dir: dir.to_path_buf(),
+            router_mode: std::env::var("LAMQ_ROUTER").unwrap_or_else(|_| "stock".into()),
+            ple_pin_bytes: std::env::var("LAMQ_PLE_PIN_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mb| mb * 1024 * 1024).unwrap_or(256 * 1024 * 1024),
+            cold_cache_bytes: opts.expert_cache.max(256 * 1024 * 1024),
+        };
+        let model = crate::lamq::loader::load(dir, &lopts, &tier)?;
+        let cfg = model.cfg.clone();
+        let state = model.new_state(opts.context);
+        Ok(Qwen4Engine {
+            model,
+            tok,
+            cfg,
+            mtp: None,
             state,
             scratch: ModelScratch::default(),
             expert_budget: opts.expert_cache,

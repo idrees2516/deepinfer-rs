@@ -66,6 +66,7 @@ pub mod config;
 pub mod engine;
 pub mod gdn;
 pub mod hc;
+pub mod lamq;
 pub mod model;
 pub mod moe;
 pub mod mtp;

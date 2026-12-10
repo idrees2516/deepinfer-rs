@@ -19,6 +19,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut model = String::new();
     let mut ple = None;
+    let mut lamq = None;
     let mut prompt = "Give three tips for staying productive while working from home.".to_string();
     let mut max = 64usize;
     let mut budget_mb = 1000usize;
@@ -37,6 +38,7 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" | "-m" => model = args.next().unwrap_or_default(),
+            "--lamq" => lamq = args.next(),
             "--ple" => ple = args.next(),
             "--prompt" | "-p" => prompt = args.next().unwrap_or_default(),
             "--max" => max = args.next().and_then(|v| v.parse().ok()).unwrap_or(max),
@@ -64,6 +66,7 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     let opts = LoadOptions {
+        lamq: lamq.map(std::path::PathBuf::from),
         ple_table: ple.map(std::path::PathBuf::from),
         cache_budget: budget_mb * 1024 * 1024,
         expert_cache: expert_cache_mb * 1024 * 1024,

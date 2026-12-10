@@ -100,6 +100,8 @@ pub struct Qwen4Model {
     pub embed: Region,
     /// The rope.
     pub rope: ImRope,
+    /// The LAMQ MoE per layer (a packed model; empty on GGUF loads).
+    pub lamq_moe: Vec<std::sync::Arc<crate::lamq::loader::LamqMoe>>,
 }
 
 /// Reads a small tensor as f32 through the tier (norms, biases, tables).
@@ -267,7 +269,7 @@ impl Qwen4Model {
         if pin_head {
             tier.pin(&lm_head)?;
         }
-        Ok(Qwen4Model { cfg, tier, layers, gdn_slot, qsa_slot, ple, lm_head, head_mix, embed, rope })
+        Ok(Qwen4Model { cfg, tier, layers, gdn_slot, qsa_slot, ple, lm_head, head_mix, embed, rope, lamq_moe: Vec::new() })
     }
 
     /// Warms the next layer's dense weights (the sweep is deterministic —
@@ -467,7 +469,11 @@ impl Qwen4Model {
             // FFN mix → MoE → combine.
             lw.hc_ffn.mix_chunk(&self.tier, &sc.res, self.cfg.rms_eps, &mut sc.mixed, &mut sc.inject, &mut sc.hc)?;
             sc.block.fill(0.0);
-            moe_forward(&self.tier, &lw.moe, &self.cfg, &mut sc.moe, &sc.mixed, &mut sc.block)?;
+            if let Some(m) = self.lamq_moe.get(il) {
+                crate::lamq::moe::forward_chunk(&self.tier, m, &self.cfg, &mut sc.moe, &sc.mixed, &mut sc.block)?;
+            } else {
+                moe_forward(&self.tier, &lw.moe, &self.cfg, &mut sc.moe, &sc.mixed, &mut sc.block)?;
+            }
             for t in 0..t_count {
                 HcWeights::combine(
                     &mut sc.res[t * hcd..(t + 1) * hcd],

@@ -457,6 +457,8 @@ struct Inner {
     /// while the compute threads crunch the current block.
     prefetch: Mutex<VecDeque<PrefetchTask>>,
     prefetched: Mutex<u64>,
+    /// The LAMQ store (virtual regions), when a packed model is loaded.
+    lamq: Mutex<Option<Arc<crate::lamq::store::LamqStore>>>,
 }
 
 /// What the prefetch worker should warm a task into.
@@ -490,6 +492,21 @@ pub struct WeightTier {
 }
 
 impl WeightTier {
+    /// Attaches the LAMQ store (virtual regions dispatch onto it).
+    pub fn set_lamq(&self, store: Arc<crate::lamq::store::LamqStore>) {
+        *self.inner.lamq.lock().unwrap_or_else(|p| p.into_inner()) = Some(store);
+    }
+
+    fn lamq(&self) -> Option<Arc<crate::lamq::store::LamqStore>> {
+        self.inner.lamq.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The attached LAMQ store (packed models).
+    #[must_use]
+    pub fn lamq_model_store(&self) -> Option<Arc<crate::lamq::store::LamqStore>> {
+        self.lamq()
+    }
+
     /// Opens every shard file read-only and builds the cache with `budget`
     /// bytes of unpinned LRU space.
     ///
@@ -523,6 +540,7 @@ impl WeightTier {
             in_flight: Mutex::new(std::collections::HashSet::new()),
             prefetch: Mutex::new(VecDeque::new()),
             prefetched: Mutex::new(0),
+            lamq: Mutex::new(None),
         });
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
@@ -846,6 +864,11 @@ impl WeightTier {
     /// # Errors
     /// [`Error::DimensionMismatch`] on wrong lengths; dequant errors.
     pub fn gemv(&self, region: &Region, x: &[f32], y: &mut [f32]) -> Result<()> {
+        if region.shard == crate::lamq::store::LAMQ_SHARD {
+            if let Some(store) = self.lamq() {
+                return crate::lamq::exec::gemv(&store, region.start as usize, x, y);
+            }
+        }
         self.gemv_rows(region, x, y, 0, region.out_len)
     }
 
@@ -855,6 +878,11 @@ impl WeightTier {
     /// # Errors
     /// As [`WeightTier::gemv`].
     pub fn gemv_par(&self, region: &Region, x: &[f32], y: &mut [f32]) -> Result<()> {
+        if region.shard == crate::lamq::store::LAMQ_SHARD {
+            if let Some(store) = self.lamq() {
+                return crate::lamq::exec::gemv_par(&store, region.start as usize, x, y);
+            }
+        }
         ensure!(
             x.len() == region.in_len && y.len() == region.out_len,
             DimensionMismatch,
@@ -1089,6 +1117,11 @@ impl WeightTier {
     /// [`Error::InvalidArgument`] on an out-of-range row;
     /// [`Error::DimensionMismatch`] on a wrong buffer.
     pub fn gather_rows(&self, region: &Region, rows: &[u64], out: &mut [f32]) -> Result<()> {
+        if region.shard == crate::lamq::store::LAMQ_SHARD {
+            if let Some(store) = self.lamq() {
+                return crate::lamq::exec::gather_embed(&store, region.start as usize, rows, out);
+            }
+        }
         ensure!(
             out.len() == rows.len() * region.in_len,
             DimensionMismatch,
@@ -1213,7 +1246,17 @@ pub fn project(
         region.out_len
     );
     if t_count == 1 {
+        if region.shard == crate::lamq::store::LAMQ_SHARD {
+            if let Some(store) = tier.lamq() {
+                return crate::lamq::exec::project(&store, region.start as usize, x, t_count, out, scratch);
+            }
+        }
         return tier.gemv(region, x, out);
+    }
+    if region.shard == crate::lamq::store::LAMQ_SHARD {
+        if let Some(store) = tier.lamq() {
+            return crate::lamq::exec::project(&store, region.start as usize, x, t_count, out, scratch);
+        }
     }
     let need = region.out_len * in_len;
     if scratch.len() != need {
