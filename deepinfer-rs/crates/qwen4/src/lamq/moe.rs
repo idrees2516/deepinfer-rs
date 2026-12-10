@@ -96,8 +96,8 @@ pub fn forward_chunk(
 /// already-rotated input (the gu rotation is shared layer-wide).
 fn expert_gu(m: &LamqMoe, e: usize, store: &LamqStore, xr: &[f32], wrow: &mut [f32], gu: &mut [f32]) -> Result<()> {
     let slot = m.gu_slot[e];
-    let slab = &m.gu_slabs[slab_index(&m.gu_slabs, m.gu_fmt[e])?];
     if slot >= 0 {
+        let slab = &m.gu_slabs[slab_index(&m.gu_slabs, m.gu_fmt[e])?];
         decode_slab_rowset(slab, slot as usize, xr, wrow, gu, store)?;
         if let Some(all) = &slab.s_out {
             lf::rht_out(gu, &all[slot as usize])?;
@@ -125,8 +125,8 @@ fn expert_gu(m: &LamqMoe, e: usize, store: &LamqStore, xr: &[f32], wrow: &mut [f
 /// The dn half of expert `e` into `y` (`n_embd` values).
 fn expert_dn(m: &LamqMoe, e: usize, store: &LamqStore, hidden: &[f32], wrow: &mut [f32], y: &mut [f32]) -> Result<()> {
     let slot = m.dn_slot[e];
-    let fmt = &m.dn_slabs[slab_index(&m.dn_slabs, m.dn_fmt[e])?];
     if slot >= 0 {
+        let fmt = &m.dn_slabs[slab_index(&m.dn_slabs, m.dn_fmt[e])?];
         // The dn input rotation is per expert.
         let mut xr = hidden.to_vec();
         if let Some(all) = &fmt.s_in {
