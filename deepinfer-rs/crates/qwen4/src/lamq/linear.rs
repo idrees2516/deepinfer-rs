@@ -226,6 +226,7 @@ impl LamqLinear {
             return lf::block16_rht_in(x, &nv.s_blk);
         }
         lf::rht_in(x, &self.s_in)
+            .map_err(|e| Error::invalid(format!("rotate_in({} m={} n={} x={}): {e}", self.fmt, self.m, self.n, x.len())))
     }
 
     /// The output transform and the stage-4 corrections.
