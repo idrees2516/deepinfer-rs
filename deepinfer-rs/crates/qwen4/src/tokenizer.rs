@@ -66,13 +66,21 @@ fn read_json_string(text: &str, start: usize) -> Result<(String, usize)> {
                 i += 1;
             }
             _ => {
-                // Copy raw utf8 bytes.
+                // Copy one complete utf-8 char (the lead byte's width).
                 let ch_start = i;
-                while i < bytes.len() && bytes[i] & 0xC0 == 0x80 {
-                    i += 1;
-                }
-                out.push_str(&text[ch_start..=i.min(bytes.len() - 1).max(ch_start)]);
-                i += 1;
+                let lead = bytes[i];
+                let len = if lead < 0x80 {
+                    1
+                } else if lead & 0xE0 == 0xC0 {
+                    2
+                } else if lead & 0xF0 == 0xE0 {
+                    3
+                } else {
+                    4
+                };
+                let end = (ch_start + len).min(bytes.len());
+                out.push_str(&text[ch_start..end]);
+                i = end;
             }
         }
     }
