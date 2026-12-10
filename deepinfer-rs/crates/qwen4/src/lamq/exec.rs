@@ -149,10 +149,12 @@ fn head_gemv_par(
         let xr = Arc::new(xr);
         let lut: Arc<Vec<f32>> = match &bk.lut {
             Some(l) => Arc::clone(l),
-            None => Arc::clone(
-                luts.get(&bk.fmt)
-                    .ok_or_else(|| Error::invalid(format!("no lut for head bucket {}", bk.fmt)))?,
-            ),
+            None => match luts.get(&bk.fmt) {
+                Some(l) => Arc::clone(l),
+                // fp16 buckets carry their own payload, no codebook.
+                None if bk.fmt == "fp16" => Arc::new(Vec::new()),
+                None => return Err(Error::invalid(format!("no lut for head bucket {}", bk.fmt))),
+            },
         };
         let codes = Arc::clone(&bk.codes);
         let scales = Arc::clone(&bk.scales);
