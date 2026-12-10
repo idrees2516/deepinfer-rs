@@ -324,11 +324,11 @@ pub fn load(dir: &Path, opts: &LamqOptions, tier: &WeightTier) -> Result<Qwen4Mo
             gdn,
             qsa,
             moe: MoeWeights {
-                router: dense_region(&mut store, Vec::new(), 0, 0),
+                router: dense_region(&mut store, vec![0.0], 1, 1),
                 gate_exps: None,
                 up_exps: None,
                 gate_up_exps: None,
-                down_exps: vregion(usize::MAX - 2, 0, 0),
+                down_exps: dense_region(&mut store, vec![0.0], 1, 1),
                 shexp_router: sh_gate,
                 sh_gate: vregion(sg.1, sg.0.m, sg.0.n),
                 sh_up: vregion(su.1, su.0.m, su.0.n),

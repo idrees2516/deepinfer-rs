@@ -556,6 +556,9 @@ impl WeightTier {
     /// whether or not they were prefetched. Small-row regions (the engram
     /// table, the embedding) warm the row cache instead of pages.
     pub fn prefetch(&self, region: &Region, row_off: usize, rows: usize) {
+        if region.shard == crate::lamq::store::LAMQ_SHARD {
+            return; // virtual regions never warm the page cache
+        }
         let kind = if region.row_cacheable() && rows <= ROW_PREFETCH_MAX && self.row_budget() > 0 {
             PrefetchKind::Rows
         } else {
@@ -583,6 +586,9 @@ impl WeightTier {
     /// transient under the CLOCK. GEMV then reads either the slab (like a
     /// pinned region) or the warmed pages — identical values either way.
     pub fn prefetch_expert(&self, region: &Region) {
+        if region.shard == crate::lamq::store::LAMQ_SHARD {
+            return;
+        }
         {
             let mut h = self.inner.heat.lock().unwrap_or_else(|p| p.into_inner());
             h.note(RegionId { shard: region.shard, start: region.start, len: region.len });
