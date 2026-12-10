@@ -319,6 +319,11 @@ fn project(
         out.len(),
         region.out_len
     );
+    if region.shard == crate::lamq::store::LAMQ_SHARD {
+        if let Some(store) = tier.lamq_model_store() {
+            return crate::lamq::exec::project(&store, region.start as usize, x, t_count, out, scratch);
+        }
+    }
     if t_count == 1 {
         return tier.gemv(region, x, out);
     }
